@@ -9,6 +9,7 @@ const { execFileSync, spawnSync } = require('child_process');
 
 const CLI = path.join(__dirname, '..', 'bin', 'tdd-flow');
 const { parseSpec, parseTasks, parseTaskTable, compact, kebab, onMergeSummary, setSpecStatus, shapeOf, specTitle } = require(CLI);
+const { checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend } = require(CLI);
 
 const SPEC = `- Source: https://github.com/o/r/issues/12
 - Slug: 12-csv
@@ -2672,4 +2673,42 @@ test('palette: an independent conversion of the printed colours confirms every W
       assert.ok(r >= min - 0.005, `seed ${s} ${mode} ${a}/${b} ${r}`);
     }
   }
+});
+
+const EPIC = { key: 'E1', short: 'Gmail', title: 'EPIC: Gmail integration - inquiries', body: 'Why.', phase: 7, dependsOn: [],
+  children: [{ key: 'E1a', summary: 'connect mailboxes', area: 'backend', goal: 'Connect.', scope: ['Poll the label'], outOfScope: [], dependsOn: ['#36'] },
+             { key: 'E1b', summary: 'web | queue', area: 'web', goal: 'Show.', scope: ['Queue page'], outOfScope: ['Push'], dependsOn: ['E1a'] }] };
+
+test('checkPlan refuses duplicate keys, unknown dependencies, cycles and a bad area', () => {
+  checkPlan({ repo: 'o/r', epics: [EPIC] });
+  const bad = (change, re) => assert.throws(() => checkPlan(change(structuredClone({ repo: 'o/r', epics: [EPIC] }))), re);
+  bad((p) => { p.repo = 'r'; return p; }, /repo must be "owner\/name"/);
+  bad((p) => { p.epics[0].children[1].key = 'E1a'; return p; }, /key E1a is used twice/);
+  bad((p) => { p.epics[0].children[1].dependsOn = ['E9']; return p; }, /E1b depends on unknown E9/);
+  bad((p) => { p.epics[0].children[0].dependsOn = ['E1b']; return p; }, /dependency cycle: E1a → E1b → E1a/);
+  bad((p) => { p.epics[0].children[0].area = 'db'; return p; }, /E1a: area must be backend, web or both/);
+});
+
+test('child title, code and body follow symple-crm #77', () => {
+  assert.strictEqual(childCode(EPIC, 0), 'Ga');
+  assert.strictEqual(childTitle(EPIC, 76, 0, EPIC.children[0]), 'Gmail #76a: connect mailboxes (epic #76)');
+  assert.strictEqual(childBody(76, 'Ga', ['#36', '#27'], EPIC.children[0]),
+    '**Epic:** #76 · **Epic child:** Ga · **Depends on:** #36, #27\n\n## Goal\nConnect.\n\n## Scope\n- Poll the label\n\n## Out of scope\n–\n');
+});
+
+test('render escapes pipes in table cells', () => {
+  const t = childrenTable(EPIC, [{ code: 'Ga', number: 77, depends: ['#36'] }, { code: 'Gb', number: 78, depends: ['#77'] }]);
+  assert.match(t, /\| 2 \| Gb web \\\| queue \| #78 \| #77 \|/);
+});
+
+test('roadmapAppend adds nodes, overview rows and a phase without changing existing lines', () => {
+  const fresh = roadmapBody([{ epic: EPIC, number: 76, children: [{ number: 77, summary: 'connect mailboxes', depends: ['#36'] }] }]);
+  assert.match(fresh, /^## Epic dependencies$/m);
+  assert.match(fresh, /E76\["#76 Gmail<br\/>\(phase 7\)"\]/);
+  assert.match(fresh, /^\| 1 \| #77 connect mailboxes \| 🔎 needs analysis \| #36 \|$/m);
+  const next = { ...EPIC, key: 'E2', short: 'Suppliers', phase: 8, dependsOn: ['#76'] };
+  const appended = roadmapAppend(fresh, [{ epic: next, number: 90, children: [{ number: 91, summary: 'firm roles', depends: [] }] }]);
+  for (const line of fresh.split('\n')) assert.ok(appended.split('\n').includes(line), line);
+  assert.match(appended, /E76 --> E90/);
+  assert.match(appended, /^## Phase 8 - #90 Suppliers$/m);
 });

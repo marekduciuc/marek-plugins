@@ -3106,6 +3106,164 @@ function palette(inp) {
   return { seed, primaryHue, accentHue, light: out.light, dark: out.dark, contrast };
 }
 
+// ---------- github-plan ----------
+
+const PLAN_AREAS = ['backend', 'web', 'both'];
+const PLAN_NEW_STATUS = '🔎 needs analysis';
+
+/** Escapes `|` so a value can sit in a markdown table cell. */
+function cell(text) {
+  return String(text).replace(/\|/g, '\\|');
+}
+
+/** Lists dependencies for display; `–` when there are none. */
+function dependList(depends) {
+  return depends.length ? depends.join(', ') : '–';
+}
+
+/**
+ * Validates a github-plan; throws on a missing owner/name repo, a key used twice (epics and
+ * children share one key space), an unknown dependsOn key, a dependency cycle, an epic without
+ * children or an area outside backend|web|both. A dependency on an epic key means all its children.
+ */
+function checkPlan(plan) {
+  if (!plan || typeof plan.repo !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(plan.repo)) throw new Error('repo must be "owner/name"');
+  const epics = plan.epics || [];
+  const seen = new Set();
+  const childrenOf = new Map();
+  for (const epic of epics) {
+    for (const key of [epic.key, ...(epic.children || []).map((c) => c.key)]) {
+      if (seen.has(key)) throw new Error(`key ${key} is used twice`);
+      seen.add(key);
+    }
+    if (!epic.children || !epic.children.length) throw new Error(`${epic.key}: epic has no children`);
+    childrenOf.set(epic.key, epic.children.map((c) => c.key));
+  }
+  const edges = new Map();
+  const resolve = (owner, deps) => {
+    const out = [];
+    for (const dep of deps || []) {
+      if (/^#\d+$/.test(dep)) continue;
+      if (!seen.has(dep)) throw new Error(`${owner} depends on unknown ${dep}`);
+      out.push(...(childrenOf.get(dep) || [dep]));
+    }
+    return out;
+  };
+  for (const epic of epics) {
+    const epicDeps = resolve(epic.key, epic.dependsOn);
+    for (const child of epic.children) {
+      if (!PLAN_AREAS.includes(child.area)) throw new Error(`${child.key}: area must be backend, web or both`);
+      edges.set(child.key, [...resolve(child.key, child.dependsOn), ...epicDeps]);
+    }
+  }
+  const state = new Map();
+  const visit = (key, trail) => {
+    if (state.get(key) === 'done') return;
+    if (state.get(key) === 'open') throw new Error(`dependency cycle: ${[...trail.slice(trail.indexOf(key)), key].join(' → ')}`);
+    state.set(key, 'open');
+    for (const next of edges.get(key) || []) visit(next, [...trail, key]);
+    state.set(key, 'done');
+  };
+  for (const key of edges.keys()) visit(key, []);
+}
+
+/** Child code: first letter of the epic's short name plus a letter for its position (Ga, Gb, ...). */
+function childCode(epic, index) {
+  return epic.short[0].toUpperCase() + 'abcdefghijklmnopqrstuvwxyz'[index];
+}
+
+/** Child issue title in the symple-crm shape: `Gmail #76a: summary (epic #76)`. */
+function childTitle(epic, epicNumber, index, child) {
+  return `${epic.short} #${epicNumber}${'abcdefghijklmnopqrstuvwxyz'[index]}: ${child.summary} (epic #${epicNumber})`;
+}
+
+/** Child issue body: header line, Goal, Scope and Out of scope sections. `depends` are `#<n>` strings. */
+function childBody(epicNumber, code, depends, child) {
+  const bullets = (items) => (items.length ? items.map((s) => `- ${s}`).join('\n') : '–');
+  return `**Epic:** #${epicNumber} · **Epic child:** ${code} · **Depends on:** ${dependList(depends)}\n\n`
+    + `## Goal\n${child.goal}\n\n## Scope\n${bullets(child.scope)}\n\n## Out of scope\n${bullets(child.outOfScope)}\n`;
+}
+
+/** The `## Children` table for an epic body; `rows` are `{code, number, depends}` in child order. */
+function childrenTable(epic, rows) {
+  const lines = rows.map((r, i) => `| ${i + 1} | ${cell(`${r.code} ${epic.children[i].summary}`)} | #${r.number} | ${cell(dependList(r.depends))} |`);
+  return ['## Children', '', '| Order | Child | Issue | Depends on |', '|---|---|---|---|', ...lines].join('\n') + '\n';
+}
+
+/** Mermaid node and edge lines for roadmap entries; plan keys and `#<n>` both resolve to epic numbers. */
+function roadmapGraph(entries) {
+  const numberOf = new Map(entries.map((e) => [e.epic.key, e.number]));
+  const nodes = entries.map((e) => `  E${e.number}["#${e.number} ${e.epic.short}<br/>(phase ${e.epic.phase})"]`);
+  const edges = [];
+  for (const e of entries) {
+    for (const dep of e.epic.dependsOn || []) {
+      const n = /^#(\d+)$/.exec(dep) ? Number(dep.slice(1)) : numberOf.get(dep);
+      if (n !== undefined) edges.push(`  E${n} --> E${e.number}`);
+    }
+  }
+  return [...nodes, ...edges];
+}
+
+/** Overview table row for one roadmap entry. */
+function roadmapOverviewRow(e) {
+  return `| ${e.epic.phase} | #${e.number} ${cell(e.epic.short)} | – |`;
+}
+
+/** Phase section (heading plus child table) for one roadmap entry. */
+function roadmapPhase(e) {
+  const rows = e.children.map((c, i) => `| ${i + 1} | #${c.number} ${cell(c.summary)} | ${PLAN_NEW_STATUS} | ${cell(dependList(c.depends))} |`);
+  return [`## Phase ${e.epic.phase} - #${e.number} ${e.epic.short}`, '', '| Order | Child | Status | Depends on |', '|---|---|---|---|', ...rows].join('\n');
+}
+
+/** Full roadmap issue body for a new roadmap: intro, legend, epic dependency graph, overview, phases. */
+function roadmapBody(entries) {
+  return [
+    'Roadmap of epics and their children. Each child links to its epic; order and dependencies are below.',
+    '',
+    `Status: ${PLAN_NEW_STATUS} = not analysed yet.`,
+    '',
+    '## Epic dependencies',
+    '',
+    '```mermaid',
+    'flowchart LR',
+    ...roadmapGraph(entries),
+    '```',
+    '',
+    '## Overview',
+    '',
+    '| Phase | Epic | When |',
+    '|---|---|---|',
+    ...entries.map(roadmapOverviewRow),
+    '',
+    entries.map(roadmapPhase).join('\n\n'),
+    '',
+  ].join('\n');
+}
+
+/**
+ * Adds entries to an existing roadmap body without changing any existing line: new nodes and edges
+ * before the closing fence of the first mermaid block (block added when none), new rows at the end
+ * of the Overview table, new phase sections at the end.
+ */
+function roadmapAppend(existing, entries) {
+  const lines = existing.replace(/\n$/, '').split('\n');
+  const graph = roadmapGraph(entries);
+  const open = lines.findIndex((l) => l.startsWith('```mermaid'));
+  const close = open < 0 ? -1 : lines.findIndex((l, i) => i > open && l.trim() === '```');
+  if (close >= 0) lines.splice(close, 0, ...graph);
+  else lines.push('', '## Epic dependencies', '', '```mermaid', 'flowchart LR', ...graph, '```');
+  const head = lines.findIndex((l) => /^## Overview\s*$/.test(l));
+  const rows = entries.map(roadmapOverviewRow);
+  if (head >= 0) {
+    let end = head + 1;
+    while (end < lines.length && !lines[end].startsWith('|') && lines[end].trim() === '') end++;
+    while (end < lines.length && lines[end].startsWith('|')) end++;
+    lines.splice(end, 0, ...rows);
+  } else lines.push('', '## Overview', '', '| Phase | Epic | When |', '|---|---|---|', ...rows);
+  lines.push('', entries.map(roadmapPhase).join('\n\n'));
+  return lines.join('\n') + '\n';
+}
+
 const COMMANDS = {
   plan, suite, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
@@ -3171,4 +3329,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, palette, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
