@@ -3305,24 +3305,46 @@ function checkCloneDir(dir) {
   if (top) throw new Error(`${dir} is inside the git repo ${top}: choose a folder outside it`);
 }
 
-/** Writes `files` into the fresh clone, commits them and pushes to origin main (the only push this command makes). */
+const PLAN_COMMIT = 'docs: product brief and design system';
+
+/** Throws when a `files` key would leave the repo folder. */
+function checkFileNames(files) {
+  const root = path.resolve('/plan-root');
+  for (const name of Object.keys(files || {})) {
+    const target = path.resolve(root, name);
+    if (path.isAbsolute(name) || !target.startsWith(root + path.sep)) throw new Error(`file ${name} is outside the repo: use a relative path inside it`);
+  }
+}
+
+/** Throws unless `dir` is a clone of `repo` whose history is empty or only plan commits. */
+function checkExistingClone(dir, repo) {
+  const top = gitOut('-C', dir, 'rev-parse', '--show-toplevel');
+  const origin = gitOut('-C', dir, 'remote', 'get-url', 'origin');
+  const same = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; } };
+  if (!top || !same(top, dir) || !(origin.endsWith(`${repo}.git`) || origin.endsWith(repo))) throw new Error(`${dir} is not empty and is not a clone of ${repo}: choose a new folder`);
+  const log = git('-C', dir, 'log', '--format=%s');
+  const subjects = log.code === 0 && log.out ? log.out.split('\n') : [];
+  if (subjects.some((s) => s !== PLAN_COMMIT)) throw new Error(`${repo} already exists: drop createRepo to add to it`);
+}
+
+/** Writes `files` into the clone, commits what changed and pushes to origin main (the only push this command makes). Safe to rerun. */
 function commitPlanFiles(dir, files) {
-  const names = Object.keys(files || {});
-  if (!names.length) return;
-  for (const name of names) {
+  const step = (...args) => {
+    const r = git('-C', dir, ...args);
+    if (r.code !== 0) throw new Error(`git ${args.includes('commit') ? 'commit' : args[0]} failed: ${(r.err || r.out).split('\n')[0]}`);
+    return r;
+  };
+  for (const name of Object.keys(files || {})) {
     const target = path.resolve(dir, name);
-    if (target !== dir && !target.startsWith(dir + path.sep)) throw new Error(`file ${name} is outside the repo`);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, files[name]);
   }
-  const step = (...args) => {
-    const r = git('-C', dir, ...args);
-    if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${(r.err || r.out).split('\n')[0]}`);
-  };
   step('add', '-A');
-  const ident = gitOut('-C', dir, 'config', 'user.email') ? [] : ['-c', 'user.name=tdd-flow', '-c', 'user.email=tdd-flow@users.noreply.github.com'];
-  step(...ident, 'commit', '-m', 'docs: product brief and design system');
-  step('push', 'origin', 'HEAD:main');
+  if (git('-C', dir, 'status', '--porcelain').out) {
+    const ident = gitOut('-C', dir, 'config', 'user.email') ? [] : ['-c', 'user.name=tdd-flow', '-c', 'user.email=tdd-flow@users.noreply.github.com'];
+    step(...ident, 'commit', '-m', PLAN_COMMIT);
+  }
+  if (git('-C', dir, 'rev-parse', '--verify', 'HEAD').code === 0) step('push', 'origin', 'HEAD:main');
 }
 
 /**
@@ -3333,6 +3355,7 @@ function githubPlan(inp) {
   const plan = inp.plan || (inp.file ? readJSON(inp.file) : null);
   if (!plan) throw new Error('github-plan needs {plan} or {file}');
   checkPlan(plan);
+  checkFileNames(plan.files);
   const repo = plan.repo;
   const auth = gh('auth', 'status');
   if (auth.code !== 0) throw new Error(ghError('gh auth status', auth));
@@ -3340,15 +3363,19 @@ function githubPlan(inp) {
   let exists = view.code === 0;
   if (!exists && !/could not resolve|not found|404/i.test(view.err)) throw new Error(ghError('gh repo view', view));
   const create = plan.createRepo;
-  if (create && exists) throw new Error(`${repo} already exists: drop createRepo to add to it`);
-  if (!create && !exists) throw new Error(`${repo} does not exist: add createRepo to create it`);
   let dir = null;
   if (create) {
     if (!create.dir) throw new Error('createRepo.dir is required');
     dir = path.resolve(create.dir);
-    checkCloneDir(dir);
-    ghOk('gh repo create', 'repo', 'create', repo, create.private === false ? '--public' : '--private', '--description', create.description || '');
-    ghOk('gh repo clone', 'repo', 'clone', repo, dir);
+    if (exists && fs.existsSync(dir) && fs.readdirSync(dir).length) checkExistingClone(dir, repo);
+    else checkCloneDir(dir);
+  } else if (!exists) throw new Error(`${repo} does not exist: add createRepo to create it`);
+  if (create) {
+    if (!exists) ghOk('gh repo create', 'repo', 'create', repo, create.private === false ? '--public' : '--private', '--description', create.description || '');
+    if (!fs.existsSync(dir) || !fs.readdirSync(dir).length) {
+      ghOk('gh repo clone', 'repo', 'clone', repo, dir);
+      if (exists) checkExistingClone(dir, repo);
+    }
     commitPlanFiles(dir, plan.files);
   }
 

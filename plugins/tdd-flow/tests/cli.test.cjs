@@ -2723,11 +2723,16 @@ test('roadmapAppend adds nodes, overview rows and a phase without changing exist
  */
 function fakeGhStore(init = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghstore-'));
+  // pre-receive hook: with FAIL_PUSH_ONCE set the first push is rejected
+  const hookText = `#!/bin/sh\nif [ -n "$FAIL_PUSH_ONCE" ] && [ ! -f "${d}/push-failed" ]; then touch "${d}/push-failed"; echo rejected >&2; exit 1; fi\n`;
+  const hook = (bare) => fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), hookText, { mode: 0o755 });
   const storeFile = path.join(d, 'store.json');
   const repos = {};
   for (const name of new Set([...(init.repos || []), ...Object.keys(init.issues || {})])) {
-    const bare = path.join(d, `${name.replace('/', '_')}.git`);
-    execFileSync('git', ['init', '--bare', '-b', 'main', bare], { stdio: 'ignore' });
+    const bare = path.join(d, `${name}.git`);
+    fs.mkdirSync(path.dirname(bare), { recursive: true });
+    execFileSync('git', ['init', '--bare', '-q', '-b', 'main', bare], { stdio: 'ignore' });
+    hook(bare);
     repos[name] = { bare, issues: ((init.issues || {})[name] || []).map((i) => ({ ...i, url: `https://github.test/${name}/issues/${i.number}` })) };
   }
   fs.writeFileSync(storeFile, JSON.stringify({ repos }));
@@ -2740,7 +2745,7 @@ const arg = (n) => a[a.indexOf(n) + 1]; const fail = (m) => { process.stderr.wri
 const repoName = () => arg('-R') || a[2];
 if (a[0] === 'auth') process.exit(0);
 if (a[0] === 'repo' && a[1] === 'view') { if (!db.repos[a[2]]) fail('GraphQL: Could not resolve to a Repository with the name ' + a[2]); console.log(JSON.stringify({ name: a[2].split('/')[1] })); }
-else if (a[0] === 'repo' && a[1] === 'create') { const bare = path.join(path.dirname(file), a[2].replace('/', '_') + '.git'); execFileSync('git', ['init', '--bare', '-b', 'main', bare], { stdio: 'ignore' }); db.repos[a[2]] = { bare, issues: [] }; save(); console.log('https://github.test/' + a[2]); }
+else if (a[0] === 'repo' && a[1] === 'create') { const bare = path.join(path.dirname(file), a[2] + '.git'); fs.mkdirSync(path.dirname(bare), { recursive: true }); execFileSync('git', ['init', '--bare', '-q', '-b', 'main', bare], { stdio: 'ignore' }); fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), ${JSON.stringify(hookText)}, { mode: 0o755 }); db.repos[a[2]] = { bare, issues: [] }; save(); console.log('https://github.test/' + a[2]); }
 else if (a[0] === 'repo' && a[1] === 'clone') { execFileSync('git', ['clone', '-q', db.repos[a[2]].bare, a[3]], { stdio: 'ignore' }); }
 else if (a[0] === 'issue' && a[1] === 'list') { const r = db.repos[arg('-R')]; if (!r) fail('no repo'); console.log(JSON.stringify(r.issues)); }
 else if (a[0] === 'issue' && a[1] === 'create') {
@@ -2793,8 +2798,38 @@ test('github-plan appends to an existing roadmap without changing its lines', ()
 test('github-plan refuses before any gh write: not logged in, createRepo for an existing repo, a bad plan', () => {
   assert.match(run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/a', epics: [EPIC] } }, fakeGh(null)).error, /gh: not logged in/);
   const { env, store } = fakeGhStore({ repos: ['o/a'] });
-  const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/a', createRepo: { private: true, description: '', dir: '/tmp/x' }, epics: [EPIC] } }, env);
+  const seed = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-seed-'));
+  execFileSync('git', ['clone', '-q', store().repos['o/a'].bare, seed], { stdio: 'ignore' });
+  execFileSync('git', ['-C', seed, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init']);
+  execFileSync('git', ['-C', seed, 'push', '-q', 'origin', 'HEAD:main']);
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-new-')), 'a');
+  const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/a', createRepo: { private: true, description: '', dir }, files: { 'DESIGN.md': 'x' }, epics: [EPIC] } }, env);
   assert.match(out.error, /o\/a already exists: drop createRepo to add to it/);
   assert.deepStrictEqual(store().repos['o/a'].issues, []);
   assert.match(run(os.tmpdir(), 'github-plan', { plan: { repo: 'bad', epics: [EPIC] } }, env).error, /repo must be "owner\/name"/);
+});
+
+test('github-plan finishes a createRepo run whose push failed: one plan commit, no duplicate issue', () => {
+  const { env, store } = fakeGhStore();
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-new-')), 'fridge');
+  const plan = { repo: 'o/fridge', createRepo: { private: true, description: 'Fridge', dir }, files: { 'DESIGN.md': '# Design system\n' }, epics: [EPIC] };
+  const first = run(os.tmpdir(), 'github-plan', { plan }, { ...env, FAIL_PUSH_ONCE: '1' });
+  assert.strictEqual(first.ok, false);
+  assert.deepStrictEqual(store().repos['o/fridge'].issues, []);
+  const second = run(os.tmpdir(), 'github-plan', { plan }, { ...env, FAIL_PUSH_ONCE: '1' });
+  assert.strictEqual(second.ok, true, second.error);
+  const bare = store().repos['o/fridge'].bare;
+  assert.deepStrictEqual(execFileSync('git', ['-C', bare, 'log', '--format=%s', 'main']).toString().trim().split('\n'), ['docs: product brief and design system']);
+  assert.strictEqual(execFileSync('git', ['-C', bare, 'show', 'main:DESIGN.md']).toString(), '# Design system\n');
+  const titles = store().repos['o/fridge'].issues.map((i) => i.title);
+  assert.strictEqual(new Set(titles).size, titles.length);
+  assert.strictEqual(titles.length, 4);
+});
+
+test('github-plan refuses a files key outside the repo before any gh write', () => {
+  const { env, store } = fakeGhStore();
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-new-')), 'x');
+  const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/x', createRepo: { private: true, description: '', dir }, files: { '../x': 'a' }, epics: [EPIC] } }, env);
+  assert.match(out.error, /file \.\.\/x is outside the repo/);
+  assert.deepStrictEqual(Object.keys(store().repos), []);
 });
