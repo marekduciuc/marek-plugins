@@ -3136,7 +3136,9 @@ function checkPlan(plan) {
       if (seen.has(key)) throw new Error(`key ${key} is used twice`);
       seen.add(key);
     }
+    if (!epic.short) throw new Error(`${epic.key}: short is required`);
     if (!epic.children || !epic.children.length) throw new Error(`${epic.key}: epic has no children`);
+    if (epic.children.length > 26) throw new Error(`${epic.key}: at most 26 children (has ${epic.children.length})`);
     childrenOf.set(epic.key, epic.children.map((c) => c.key));
   }
   const edges = new Map();
@@ -3218,9 +3220,9 @@ function roadmapPhase(e) {
 /** Full roadmap issue body for a new roadmap: intro, legend, epic dependency graph, overview, phases. */
 function roadmapBody(entries) {
   return [
-    'Roadmap of epics and their children. Each child links to its epic; order and dependencies are below.',
+    'Order in which the epics and their children are implemented. Update this issue when an item is merged or the order changes.',
     '',
-    `Status: ${PLAN_NEW_STATUS} = not analysed yet.`,
+    `**Legend:** ✅ merged · 🔨 in progress (autopilot) · 📋 spec approved, waiting · ${PLAN_NEW_STATUS} · ⏸ blocked by a dependency`,
     '',
     '## Epic dependencies',
     '',

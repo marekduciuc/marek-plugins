@@ -2687,6 +2687,8 @@ test('checkPlan refuses duplicate keys, unknown dependencies, cycles and a bad a
   bad((p) => { p.epics[0].children[1].dependsOn = ['E9']; return p; }, /E1b depends on unknown E9/);
   bad((p) => { p.epics[0].children[0].dependsOn = ['E1b']; return p; }, /dependency cycle: E1a → E1b → E1a/);
   bad((p) => { p.epics[0].children[0].area = 'db'; return p; }, /E1a: area must be backend, web or both/);
+  bad((p) => { delete p.epics[0].short; return p; }, /E1: short is required/);
+  bad((p) => { p.epics[0].children = Array.from({ length: 27 }, (_, i) => ({ ...EPIC.children[0], key: `K${i}`, dependsOn: [] })); return p; }, /E1: at most 26 children \(has 27\)/);
 });
 
 test('child title, code and body follow symple-crm #77', () => {
@@ -2704,6 +2706,8 @@ test('render escapes pipes in table cells', () => {
 test('roadmapAppend adds nodes, overview rows and a phase without changing existing lines', () => {
   const fresh = roadmapBody([{ epic: EPIC, number: 76, children: [{ number: 77, summary: 'connect mailboxes', depends: ['#36'] }] }]);
   assert.match(fresh, /^## Epic dependencies$/m);
+  assert.match(fresh, /^\*\*Legend:\*\* ✅ merged · 🔨 in progress \(autopilot\) · 📋 spec approved, waiting · 🔎 needs analysis · ⏸ blocked by a dependency$/m);
+  assert.ok(fresh.startsWith('Order in which the epics and their children are implemented. Update this issue when an item is merged or the order changes.\n'));
   assert.match(fresh, /E76\["#76 Gmail<br\/>\(phase 7\)"\]/);
   assert.match(fresh, /^\| 1 \| #77 connect mailboxes \| 🔎 needs analysis \| #36 \|$/m);
   const next = { ...EPIC, key: 'E2', short: 'Suppliers', phase: 8, dependsOn: ['#76'] };
