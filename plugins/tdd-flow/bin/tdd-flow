@@ -3266,10 +3266,164 @@ function roadmapAppend(existing, entries) {
   return lines.join('\n') + '\n';
 }
 
+/** First line of a failed gh call, for an error message. */
+function ghError(what, r) {
+  return `${what} failed: ${(r.err || r.out || `exit ${r.code}`).split('\n')[0]}`;
+}
+
+/** Runs gh; throws with gh's first stderr line when it fails. */
+function ghOk(what, ...args) {
+  const r = gh(...args);
+  if (r.code !== 0) throw new Error(ghError(what, r));
+  return r;
+}
+
+/** Runs a gh call that needs a body: the text goes through a temp file, never the command line. */
+function ghWithBody(what, build, body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-body-'));
+  const file = path.join(dir, 'body.md');
+  try {
+    fs.writeFileSync(file, body);
+    return ghOk(what, ...build(file));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Nearest existing ancestor of a path (the path itself when it exists). */
+function existingAncestor(p) {
+  let cur = path.resolve(p);
+  while (!fs.existsSync(cur)) cur = path.dirname(cur);
+  return cur;
+}
+
+/** Throws unless `dir` is missing or empty and outside any git work tree. */
+function checkCloneDir(dir) {
+  if (fs.existsSync(dir) && (!fs.statSync(dir).isDirectory() || fs.readdirSync(dir).length)) throw new Error(`${dir} exists and is not empty: choose a new folder`);
+  const base = fs.existsSync(dir) ? dir : existingAncestor(path.dirname(dir));
+  const top = gitOut('-C', base, 'rev-parse', '--show-toplevel');
+  if (top) throw new Error(`${dir} is inside the git repo ${top}: choose a folder outside it`);
+}
+
+/** Writes `files` into the fresh clone, commits them and pushes to origin main (the only push this command makes). */
+function commitPlanFiles(dir, files) {
+  const names = Object.keys(files || {});
+  if (!names.length) return;
+  for (const name of names) {
+    const target = path.resolve(dir, name);
+    if (target !== dir && !target.startsWith(dir + path.sep)) throw new Error(`file ${name} is outside the repo`);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, files[name]);
+  }
+  const step = (...args) => {
+    const r = git('-C', dir, ...args);
+    if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${(r.err || r.out).split('\n')[0]}`);
+  };
+  step('add', '-A');
+  const ident = gitOut('-C', dir, 'config', 'user.email') ? [] : ['-c', 'user.name=tdd-flow', '-c', 'user.email=tdd-flow@users.noreply.github.com'];
+  step(...ident, 'commit', '-m', 'docs: product brief and design system');
+  step('push', 'origin', 'HEAD:main');
+}
+
+/**
+ * Writes a plan to GitHub: optional new repo with files, an issue per epic and child (found by exact title first),
+ * the Children tables and the Roadmap. Safe to rerun after a failure: nothing found by title is created again.
+ */
+function githubPlan(inp) {
+  const plan = inp.plan || (inp.file ? readJSON(inp.file) : null);
+  if (!plan) throw new Error('github-plan needs {plan} or {file}');
+  checkPlan(plan);
+  const repo = plan.repo;
+  const auth = gh('auth', 'status');
+  if (auth.code !== 0) throw new Error(ghError('gh auth status', auth));
+  const view = gh('repo', 'view', repo, '--json', 'name');
+  let exists = view.code === 0;
+  if (!exists && !/could not resolve|not found|404/i.test(view.err)) throw new Error(ghError('gh repo view', view));
+  const create = plan.createRepo;
+  if (create && exists) throw new Error(`${repo} already exists: drop createRepo to add to it`);
+  if (!create && !exists) throw new Error(`${repo} does not exist: add createRepo to create it`);
+  let dir = null;
+  if (create) {
+    if (!create.dir) throw new Error('createRepo.dir is required');
+    dir = path.resolve(create.dir);
+    checkCloneDir(dir);
+    ghOk('gh repo create', 'repo', 'create', repo, create.private === false ? '--public' : '--private', '--description', create.description || '');
+    ghOk('gh repo clone', 'repo', 'clone', repo, dir);
+    commitPlanFiles(dir, plan.files);
+  }
+
+  const listed = ghOk('gh issue list', 'issue', 'list', '-R', repo, '--state', 'all', '--limit', '1000', '--json', 'number,title,body,url');
+  const issues = JSON.parse(listed.out || '[]');
+  const byTitle = new Map();
+  for (const i of issues) if (!byTitle.has(i.title)) byTitle.set(i.title, i);
+  /** Finds an issue by exact title or creates it; returns {number, url, created, body}. */
+  const ensure = (title, body) => {
+    const found = byTitle.get(title);
+    if (found) return { number: found.number, url: found.url, created: false, body: found.body || '' };
+    const r = ghWithBody('gh issue create', (f) => ['issue', 'create', '-R', repo, '--title', title, '--body-file', f], body);
+    const url = r.out.split('\n').pop().trim();
+    const number = Number(url.split('/').pop());
+    if (!Number.isInteger(number)) throw new Error(`gh issue create printed no issue URL: ${r.out.split('\n')[0]}`);
+    const made = { number, url, created: true, body };
+    byTitle.set(title, { number, url, body });
+    return made;
+  };
+
+  const epics = plan.epics.map((epic) => ({ epic, issue: ensure(epic.title, epic.body || '') }));
+  const numberOfKey = new Map();
+  for (const e of epics) numberOfKey.set(e.epic.key, e.issue.number);
+
+  // Children in plan order, but a child waits until the children it depends on have numbers.
+  const pending = [];
+  epics.forEach((e) => e.epic.children.forEach((child, index) => pending.push({ e, child, index, title: childTitle(e.epic, e.issue.number, index, child) })));
+  for (const p of pending) { const found = byTitle.get(p.title); if (found) numberOfKey.set(p.child.key, found.number); }
+  const childrenOfEpic = new Map(plan.epics.map((epic) => [epic.key, epic.children.map((c) => c.key)]));
+  const dependsOf = (child) => (child.dependsOn || []).flatMap((d) => (/^#\d+$/.test(d) ? [d] : (childrenOfEpic.get(d) || [d]).map((k) => `#${numberOfKey.get(k)}`)));
+  const ready = (child) => (child.dependsOn || []).every((d) => /^#\d+$/.test(d) || (childrenOfEpic.get(d) || [d]).every((k) => numberOfKey.has(k)));
+  const done = new Map();
+  let left = pending.slice();
+  while (left.length) {
+    const next = left.find((p) => ready(p.child));
+    if (!next) throw new Error('children cannot be ordered by their dependencies');
+    const depends = dependsOf(next.child);
+    const issue = ensure(next.title, childBody(next.e.issue.number, childCode(next.e.epic, next.index), depends, next.child));
+    numberOfKey.set(next.child.key, issue.number);
+    done.set(next.child.key, { issue, depends });
+    left = left.filter((p) => p !== next);
+  }
+
+  // Epic bodies get the Children table once the children have numbers.
+  for (const e of epics) {
+    const rows = e.epic.children.map((c, i) => ({ code: childCode(e.epic, i), number: done.get(c.key).issue.number, depends: done.get(c.key).depends }));
+    if (/^## Children\s*$/m.test(e.issue.body)) continue;
+    const body = `${e.issue.body.replace(/\s+$/, '')}\n\n${childrenTable(e.epic, rows)}`.replace(/^\n+/, '');
+    ghWithBody('gh issue edit', (f) => ['issue', 'edit', String(e.issue.number), '-R', repo, '--body-file', f], body);
+  }
+
+  const entries = epics.map((e) => ({ epic: e.epic, number: e.issue.number, children: e.epic.children.map((c) => ({ number: done.get(c.key).issue.number, summary: c.summary, depends: done.get(c.key).depends })) }));
+  const existing = byTitle.get('Roadmap');
+  let roadmap;
+  if (!existing) roadmap = ensure('Roadmap', roadmapBody(entries));
+  else {
+    roadmap = { number: existing.number, url: existing.url, created: false };
+    const body = existing.body || '';
+    const fresh = entries.filter((e) => !body.split('\n').includes(`## Phase ${e.epic.phase} - #${e.number} ${e.epic.short}`));
+    if (fresh.length) ghWithBody('gh issue edit', (f) => ['issue', 'edit', String(existing.number), '-R', repo, '--body-file', f], roadmapAppend(body, fresh));
+  }
+  const pick = (i, key) => ({ key, number: i.number, url: i.url, created: i.created });
+  return {
+    repo,
+    created: Boolean(create),
+    roadmap: { number: roadmap.number, url: roadmap.url, created: roadmap.created },
+    epics: epics.map((e) => pick(e.issue, e.epic.key)),
+    children: pending.map((p) => pick(done.get(p.child.key).issue, p.child.key)),
+  };
+}
+
 const COMMANDS = {
   plan, suite, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan,
 };
 
 async function main(argv) {
