@@ -3012,10 +3012,104 @@ async function suite(inp) {
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...running };
 }
 
+// ---------- palette ----------
+
+// Random, accessible colour scheme as shadcn 4 tokens in OKLCH. Every text pair reaches WCAG 4.5:1, every UI pair 3:1,
+// in light and dark; a failing pair is nudged in lightness, and if that cannot work the command throws.
+const PALETTE_TOKENS = ['background', 'foreground', 'card', 'card-foreground', 'popover', 'popover-foreground', 'primary', 'primary-foreground', 'secondary', 'secondary-foreground', 'muted', 'muted-foreground', 'accent', 'accent-foreground', 'destructive', 'border', 'input', 'ring', 'chart-1', 'chart-2', 'chart-3', 'chart-4', 'chart-5'];
+// [first, second, min ratio, which token the fix-up moves]
+const PALETTE_PAIRS = [
+  ['foreground', 'background', 4.5, 0], ['card-foreground', 'card', 4.5, 0], ['popover-foreground', 'popover', 4.5, 0], ['primary-foreground', 'primary', 4.5, 1],
+  ['secondary-foreground', 'secondary', 4.5, 0], ['muted-foreground', 'muted', 4.5, 0], ['muted-foreground', 'background', 4.5, 0], ['accent-foreground', 'accent', 4.5, 0],
+  ['background', 'destructive', 4.5, 1], ['border', 'background', 3, 0], ['input', 'background', 3, 0], ['ring', 'background', 3, 0], ['primary', 'background', 3, 0], ['destructive', 'background', 3, 0],
+];
+
+function paletteRng(seed) {
+  let h = 2166136261; // FNV-1a
+  for (const ch of Buffer.from(seed, 'utf8')) h = Math.imul(h ^ ch, 16777619) >>> 0;
+  return () => { // mulberry32
+    h = (h + 0x6D2B79F5) >>> 0;
+    let t = h;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// OKLCH -> linear sRGB (Ottosson); null when a channel is outside [0, 1].
+function oklchToLinear(L, C, H) {
+  const a = C * Math.cos((H * Math.PI) / 180), b = C * Math.sin((H * Math.PI) / 180);
+  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3, m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3, s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+  const rgb = [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s];
+  return rgb.every((v) => v >= -1e-9 && v <= 1 + 1e-9) ? rgb.map((v) => Math.min(1, Math.max(0, v))) : null;
+}
+
+const round = (v, d) => Number(v.toFixed(d));
+// A colour with L and C rounded as printed and C lowered until it is inside sRGB; the printed value is what is checked.
+function paletteColor(L, C, H) {
+  L = round(Math.min(1, Math.max(0, L)), 3);
+  H = round(((H % 360) + 360) % 360, 1);
+  C = round(C, 3);
+  let rgb = oklchToLinear(L, C, H);
+  while (!rgb && C > 0) { C = round(Math.max(0, C - 0.005), 3); rgb = oklchToLinear(L, C, H); }
+  return { L, C, H, lum: 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] };
+}
+const paletteRatio = (x, y) => (Math.max(x.lum, y.lum) + 0.05) / (Math.min(x.lum, y.lum) + 0.05);
+const paletteCss = (c) => `oklch(${c.L.toFixed(3)} ${c.C.toFixed(3)} ${c.H.toFixed(1)})`;
+
+/**
+ * palette({seed?}) - a random accessible colour scheme (shadcn 4 tokens as oklch() strings, light and dark).
+ * Input: seed (string or number, optional: same seed, same scheme; without it one is picked and returned).
+ * Refuses (throws) when a contrast pair cannot reach its minimum after the lightness fix-up.
+ * Returns {seed, primaryHue, accentHue, light, dark, contrast: [{mode, pair, ratio, min, pass}]}.
+ */
+function palette(inp) {
+  const seed = String((inp || {}).seed ?? crypto.randomBytes(4).readUInt32BE().toString(36));
+  const rand = paletteRng(seed);
+  let primaryHue = Math.floor(rand() * 3200) / 10; // [0, 320) then skip the default-blue band 235-275
+  if (primaryHue >= 235) primaryHue += 40.1;
+  primaryHue = round(primaryHue % 360, 1);
+  const accentHue = round((primaryHue + [30, -30, 180][Math.floor(rand() * 3)] + 360) % 360, 1);
+
+  const spec = (mode) => {
+    const d = mode === 'dark', h = primaryHue;
+    const bg = d ? [0.17, 0.01, h] : [0.99, 0.005, h], fg = d ? [0.96, 0.01, h] : [0.20, 0.02, h], sec = d ? [0.27, 0.02, h] : [0.95, 0.02, h];
+    const prim = d ? [0.72, 0.14, h] : [0.55, 0.15, h], surf = d ? [0.21, 0.01, h] : bg;
+    const t = {
+      background: bg, foreground: fg, card: surf, 'card-foreground': fg, popover: surf, 'popover-foreground': fg,
+      primary: prim, 'primary-foreground': d ? [0.18, 0.02, h] : [0.99, 0.01, h],
+      secondary: sec, 'secondary-foreground': fg, muted: sec, 'muted-foreground': d ? [0.72, 0.02, h] : [0.48, 0.02, h],
+      accent: [sec[0], sec[1], accentHue], 'accent-foreground': fg,
+      destructive: d ? [0.65, 0.19, 27] : [0.55, 0.20, 27], border: d ? [0.52, 0.02, h] : [0.62, 0.02, h], input: d ? [0.52, 0.02, h] : [0.62, 0.02, h], ring: prim,
+    };
+    for (let i = 0; i < 5; i++) t[`chart-${i + 1}`] = [d ? 0.70 : 0.62, 0.14, h + 72 * i];
+    return t;
+  };
+
+  const out = { light: {}, dark: {} }, contrast = [];
+  for (const mode of ['light', 'dark']) {
+    const colors = {};
+    for (const [k, v] of Object.entries(spec(mode))) colors[k] = paletteColor(...v);
+    for (const [a, b, min, move] of PALETTE_PAIRS) {
+      const key = move ? b : a;
+      let steps = 0;
+      while (paletteRatio(colors[a], colors[b]) < min && steps++ < 60) {
+        const c = colors[key];
+        colors[key] = paletteColor(c.L + (mode === 'dark' ? 0.01 : -0.01), c.C, c.H);
+      }
+      const ratio = paletteRatio(colors[a], colors[b]);
+      if (ratio < min) throw new Error(`palette: ${mode} ${a}/${b} cannot reach ${min}:1 (seed ${seed})`);
+      contrast.push({ mode, pair: `${a}/${b}`, ratio: Math.floor(ratio * 100) / 100, min, pass: true });
+    }
+    for (const t of PALETTE_TOKENS) out[mode][t] = paletteCss(colors[t]);
+  }
+  return { seed, primaryHue, accentHue, light: out.light, dark: out.dark, contrast };
+}
+
 const COMMANDS = {
   plan, suite, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette,
 };
 
 async function main(argv) {
@@ -3077,4 +3171,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, palette, COMMANDS };

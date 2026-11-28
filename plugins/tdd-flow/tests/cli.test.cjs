@@ -2611,3 +2611,33 @@ test('open-session turns a refused Automation permission and a failed osascript 
   const broken = openSession({ attach }, { osascriptBody: 'echo "syntax error" >&2; exit 1' });
   assert.match(broken.out.error, /osascript for iTerm failed: syntax error/);
 });
+
+// ---------- palette (0.40.0) ----------
+
+const { palette } = require(CLI);
+const TOKENS = ['background','foreground','card','card-foreground','popover','popover-foreground','primary','primary-foreground','secondary','secondary-foreground','muted','muted-foreground','accent','accent-foreground','destructive','border','input','ring','chart-1','chart-2','chart-3','chart-4','chart-5'];
+
+test('palette: every contrast pair passes for 500 seeds, in light and dark', () => {
+  for (let s = 0; s < 500; s++) {
+    const p = palette({ seed: s });
+    assert.deepStrictEqual(Object.keys(p.light).sort(), [...TOKENS].sort());
+    assert.deepStrictEqual(Object.keys(p.dark).sort(), [...TOKENS].sort());
+    assert.strictEqual(p.contrast.length, 28, `seed ${s}`); // 14 pairs × 2 modes
+    for (const c of p.contrast) assert.ok(c.pass && c.ratio >= c.min, `seed ${s} ${c.mode} ${c.pair} ${c.ratio}`);
+  }
+});
+
+test('palette: the same seed gives the same scheme, and the primary hue avoids the default-blue band', () => {
+  assert.deepStrictEqual(palette({ seed: 'fridge' }), palette({ seed: 'fridge' }));
+  const hues = Array.from({ length: 500 }, (_, s) => palette({ seed: s }).primaryHue);
+  assert.ok(hues.every((h) => h < 235 || h > 275));
+  assert.ok(new Set(hues.map((h) => Math.floor(h / 30))).size >= 9); // spread over the wheel
+});
+
+test('palette: without a seed it picks one and returns it; values are oklch()', () => {
+  const p = palette({});
+  assert.match(p.seed, /^[0-9a-z]+$/);
+  assert.deepStrictEqual(palette({ seed: p.seed }).light, p.light);
+  assert.match(p.light.primary, /^oklch\(0\.\d{3} 0\.\d{3} \d{1,3}\.\d\)$/);
+  assert.strictEqual(run(os.tmpdir(), 'palette', { seed: 7 }).result.seed, '7');
+});
