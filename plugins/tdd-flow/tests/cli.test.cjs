@@ -2641,3 +2641,35 @@ test('palette: without a seed it picks one and returns it; values are oklch()', 
   assert.match(p.light.primary, /^oklch\(0\.\d{3} 0\.\d{3} \d{1,3}\.\d\)$/);
   assert.strictEqual(run(os.tmpdir(), 'palette', { seed: 7 }).result.seed, '7');
 });
+
+// Independent reference: parse the printed oklch() strings, convert with the published Ottosson matrices (as matrices,
+// not the folded coefficients of the CLI), go through sRGB gamma and back with the WCAG formula, and recompute every pair.
+function refLuminance(css) {
+  const [L, C, H] = css.match(/^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/).slice(1).map(Number);
+  const lab = [L, C * Math.cos((H * Math.PI) / 180), C * Math.sin((H * Math.PI) / 180)];
+  const M2inv = [[1, 0.3963377774, 0.2158037573], [1, -0.1055613458, -0.0638541728], [1, -0.0894841775, -1.2914855480]];
+  const M1inv = [[4.0767416621, -3.3077115913, 0.2309699292], [-1.2684380046, 2.6097574011, -0.3413193965], [-0.0041960863, -0.7034186147, 1.7076147010]];
+  const mul = (M, v) => M.map((row) => row[0] * v[0] + row[1] * v[1] + row[2] * v[2]);
+  const rgb = mul(M1inv, mul(M2inv, lab).map((x) => x ** 3));
+  const srgb = rgb.map((v) => Math.min(1, Math.max(0, v))).map((v) => (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055));
+  const [r, g, b] = srgb.map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+const refRatio = (a, b) => { const [x, y] = [refLuminance(a), refLuminance(b)]; return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+const REF_PAIRS = [
+  ['foreground', 'background', 4.5], ['card-foreground', 'card', 4.5], ['popover-foreground', 'popover', 4.5], ['primary-foreground', 'primary', 4.5], ['secondary-foreground', 'secondary', 4.5],
+  ['muted-foreground', 'muted', 4.5], ['muted-foreground', 'background', 4.5], ['accent-foreground', 'accent', 4.5], ['background', 'destructive', 4.5],
+  ['border', 'background', 3], ['input', 'background', 3], ['ring', 'background', 3], ['primary', 'background', 3], ['destructive', 'background', 3],
+];
+
+test('palette: an independent conversion of the printed colours confirms every WCAG pair for 500 seeds', () => {
+  assert.ok(Math.abs(refLuminance('oklch(0.628 0.258 29.23)') - 0.2126) < 0.002); // sRGB red
+  assert.ok(Math.abs(refLuminance('oklch(1.000 0.000 0.0)') - 1) < 0.002);
+  for (let s = 0; s < 500; s++) {
+    const p = palette({ seed: s });
+    for (const mode of ['light', 'dark']) for (const [a, b, min] of REF_PAIRS) {
+      const r = refRatio(p[mode][a], p[mode][b]);
+      assert.ok(r >= min - 0.005, `seed ${s} ${mode} ${a}/${b} ${r}`);
+    }
+  }
+});
