@@ -2,7 +2,7 @@
 
 Date: 28.11.2026. Target: tdd-flow 0.40.0.
 
-Status: implemented in tdd-flow 0.40.0. Deviations from this design: the palette hue skip is +40.1 (hues 235-275.1 are avoided); `github-plan` with `createRepo` accepts an existing repo whose history is empty or only the plan commit (a rerun after a failed clone or push finishes) and checks file names before any `gh` call; the plan check also requires `short` and at most 26 children per epic; analyze-requirements MAX_AGENTS 27 → 29; the committed plan copy omits its own `files` key.
+Status: implemented in tdd-flow 0.40.0. Deviations from this design: the palette hue skip is +40.1 (hues 235-275.1 are avoided); `github-plan` with `createRepo` accepts an existing repo whose history is empty or only the plan commit (a rerun after a failed clone or push finishes) and checks file names before any `gh` call; the plan check also requires `short` and at most 26 children per epic; analyze-requirements MAX_AGENTS 27 → 29; the committed plan copy omits its own `files` key. Known limitation, deferred: the design critic runs only on a recheck, a draft with a `ui` task or a `[ui]` line in tasks.md; a spec with a `## UI` section but no `[ui]` task gets none, because the workflow cannot read spec.md and drafts mark ui tasks with kind `ui`.
 
 ## Problem
 
