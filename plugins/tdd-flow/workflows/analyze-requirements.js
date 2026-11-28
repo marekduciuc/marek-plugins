@@ -32,10 +32,11 @@ const strs = { type: 'array', items: { type: 'string' } }
 const M = Object.assign({ worker: 'sonnet', strong: 'opus', light: 'haiku' }, (typeof args === 'object' && args && args.models) || {})
 // Agent limits. Override per run with args {maxAgents, maxParallel} (positive integers).
 const posInt = (v, d) => (Number.isInteger(v) && v > 0 ? v : d)
-// 27: context, stack-detector, stack-fill, fetch, triage, 3 drafts and synthesis are 9 on a first run with a
-// non-GitHub tracker; 7 critics, the revision, up to 7 critics again and the second revision are 16 more; the two
-// spare slots cover a relay retry without losing the last revision. A small change uses about 8.
-const MAX_AGENTS = posInt(opt.maxAgents, 27)
+// 29: context, stack-detector, stack-fill, fetch, triage, 3 drafts and synthesis are 9 on a first run with a
+// non-GitHub tracker; 8 critics (7, and design for a ui spec), the revision, up to 8 critics again and the second
+// revision are 18 more, 27 in all; the two spare slots cover a relay retry without losing the last revision.
+// A small change uses about 8.
+const MAX_AGENTS = posInt(opt.maxAgents, 29)
 const MAX_PARALLEL = posInt(opt.maxParallel, 2)
 const LIMIT = `tdd-flow: agent limit (${MAX_AGENTS}) reached`
 let spawned = 0, active = 0, limitHit = false
