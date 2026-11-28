@@ -3109,7 +3109,8 @@ function palette(inp) {
 // ---------- github-plan ----------
 
 const PLAN_AREAS = ['backend', 'web', 'both'];
-const PLAN_NEW_STATUS = '🔎 needs analysis';
+const PLAN_NEW_EMOJI = '🔎';
+const PLAN_NEW_STATUS = `${PLAN_NEW_EMOJI} needs analysis`;
 
 /** Escapes `|` so a value can sit in a markdown table cell. */
 function cell(text) {
@@ -3128,15 +3129,32 @@ function dependList(depends) {
  */
 function checkPlan(plan) {
   if (!plan || typeof plan.repo !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(plan.repo)) throw new Error('repo must be "owner/name"');
-  const epics = plan.epics || [];
+  if (!Array.isArray(plan.epics) || !plan.epics.length) throw new Error('epics must be a non-empty array');
+  const epics = plan.epics;
   const seen = new Set();
+  const titles = new Set();
+  const text = (who, field, value) => {
+    if (typeof value !== 'string' || !value.trim()) throw new Error(`${who}: ${field} is required`);
+    if (/[\r\n]/.test(value)) throw new Error(`${who}: ${field} must be one line`);
+  };
+  const strings = (who, field, value) => {
+    if (value !== undefined && !(Array.isArray(value) && value.every((v) => typeof v === 'string'))) throw new Error(`${who}: ${field} must be an array of strings`);
+  };
   const childrenOf = new Map();
   for (const epic of epics) {
     for (const key of [epic.key, ...(epic.children || []).map((c) => c.key)]) {
       if (seen.has(key)) throw new Error(`key ${key} is used twice`);
       seen.add(key);
     }
-    if (!epic.short) throw new Error(`${epic.key}: short is required`);
+    text(epic.key, 'title', epic.title);
+    if (epic.title === 'Roadmap') throw new Error(`${epic.key}: title must not be "Roadmap"`);
+    if (titles.has(epic.title)) throw new Error(`${epic.key}: title "${epic.title}" is used twice`);
+    titles.add(epic.title);
+    if (epic.body !== undefined && typeof epic.body !== 'string') throw new Error(`${epic.key}: body must be a string`);
+    if (!Number.isInteger(epic.phase) || epic.phase < 1) throw new Error(`${epic.key}: phase must be a positive integer`);
+    text(epic.key, 'short', epic.short);
+    if (epic.short.includes('"')) throw new Error(`${epic.key}: short must not contain "`);
+    strings(epic.key, 'dependsOn', epic.dependsOn);
     if (!epic.children || !epic.children.length) throw new Error(`${epic.key}: epic has no children`);
     if (epic.children.length > 26) throw new Error(`${epic.key}: at most 26 children (has ${epic.children.length})`);
     childrenOf.set(epic.key, epic.children.map((c) => c.key));
@@ -3154,6 +3172,9 @@ function checkPlan(plan) {
   for (const epic of epics) {
     const epicDeps = resolve(epic.key, epic.dependsOn);
     for (const child of epic.children) {
+      text(child.key, 'summary', child.summary);
+      text(child.key, 'goal', child.goal);
+      for (const field of ['scope', 'outOfScope', 'dependsOn']) strings(child.key, field, child[field]);
       if (!PLAN_AREAS.includes(child.area)) throw new Error(`${child.key}: area must be backend, web or both`);
       edges.set(child.key, [...resolve(child.key, child.dependsOn), ...epicDeps]);
     }
@@ -3181,7 +3202,7 @@ function childTitle(epic, epicNumber, index, child) {
 
 /** Child issue body: header line, Goal, Scope and Out of scope sections. `depends` are `#<n>` strings. */
 function childBody(epicNumber, code, depends, child) {
-  const bullets = (items) => (items.length ? items.map((s) => `- ${s}`).join('\n') : '–');
+  const bullets = (items = []) => (items.length ? items.map((s) => `- ${s}`).join('\n') : '–');
   return `**Epic:** #${epicNumber} · **Epic child:** ${code} · **Depends on:** ${dependList(depends)}\n\n`
     + `## Goal\n${child.goal}\n\n## Scope\n${bullets(child.scope)}\n\n## Out of scope\n${bullets(child.outOfScope)}\n`;
 }
@@ -3213,7 +3234,7 @@ function roadmapOverviewRow(e) {
 
 /** Phase section (heading plus child table) for one roadmap entry. */
 function roadmapPhase(e) {
-  const rows = e.children.map((c, i) => `| ${i + 1} | #${c.number} ${cell(c.summary)} | ${PLAN_NEW_STATUS} | ${cell(dependList(c.depends))} |`);
+  const rows = e.children.map((c, i) => `| ${i + 1} | ${cell(`#${c.number} ${c.summary} (${c.code})`)} | ${PLAN_NEW_EMOJI} | ${cell(dependList(c.depends))} |`);
   return [`## Phase ${e.epic.phase} - #${e.number} ${e.epic.short}`, '', '| Order | Child | Status | Depends on |', '|---|---|---|---|', ...rows].join('\n');
 }
 
@@ -3312,7 +3333,7 @@ function checkFileNames(files) {
   const root = path.resolve('/plan-root');
   for (const name of Object.keys(files || {})) {
     const target = path.resolve(root, name);
-    if (path.isAbsolute(name) || !target.startsWith(root + path.sep)) throw new Error(`file ${name} is outside the repo: use a relative path inside it`);
+    if (path.isAbsolute(name) || !target.startsWith(root + path.sep) || name.split(/[\\/]/).includes('.git')) throw new Error(`file ${name} is outside the repo: use a relative path inside it`);
   }
 }
 
@@ -3321,7 +3342,8 @@ function checkExistingClone(dir, repo) {
   const top = gitOut('-C', dir, 'rev-parse', '--show-toplevel');
   const origin = gitOut('-C', dir, 'remote', 'get-url', 'origin');
   const same = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; } };
-  if (!top || !same(top, dir) || !(origin.endsWith(`${repo}.git`) || origin.endsWith(repo))) throw new Error(`${dir} is not empty and is not a clone of ${repo}: choose a new folder`);
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!top || !same(top, dir) || !new RegExp(`(^|[/:])${escaped}(\\.git)?$`).test(origin)) throw new Error(`${dir} is not empty and is not a clone of ${repo}: choose a new folder`);
   const log = git('-C', dir, 'log', '--format=%s');
   const subjects = log.code === 0 && log.out ? log.out.split('\n') : [];
   if (subjects.some((s) => s !== PLAN_COMMIT)) throw new Error(`${repo} already exists: drop createRepo to add to it`);
@@ -3352,12 +3374,15 @@ function commitPlanFiles(dir, files) {
  * the Children tables and the Roadmap. Safe to rerun after a failure: nothing found by title is created again.
  */
 function githubPlan(inp) {
-  const plan = inp.plan || (inp.file ? readJSON(inp.file) : null);
+  let plan = inp.plan;
+  if (!plan && inp.file) {
+    try { plan = JSON.parse(fs.readFileSync(inp.file, 'utf8')); } catch (e) { throw new Error(`cannot read plan file ${inp.file}: ${e.message}`); }
+  }
   if (!plan) throw new Error('github-plan needs {plan} or {file}');
   checkPlan(plan);
   checkFileNames(plan.files);
   const repo = plan.repo;
-  const auth = gh('auth', 'status');
+  const auth = gh('auth', 'status', '--active', '--hostname', 'github.com');
   if (auth.code !== 0) throw new Error(ghError('gh auth status', auth));
   const view = gh('repo', 'view', repo, '--json', 'name');
   let exists = view.code === 0;
@@ -3382,6 +3407,7 @@ function githubPlan(inp) {
   const listed = ghOk('gh issue list', 'issue', 'list', '-R', repo, '--state', 'all', '--limit', '1000', '--json', 'number,title,body,url');
   const issues = JSON.parse(listed.out || '[]');
   const byTitle = new Map();
+  // gh lists newest first: the first exact-title match is the newest issue with that title
   for (const i of issues) if (!byTitle.has(i.title)) byTitle.set(i.title, i);
   /** Finds an issue by exact title or creates it; returns {number, url, created, body}. */
   const ensure = (title, body) => {
@@ -3427,7 +3453,7 @@ function githubPlan(inp) {
     ghWithBody('gh issue edit', (f) => ['issue', 'edit', String(e.issue.number), '-R', repo, '--body-file', f], body);
   }
 
-  const entries = epics.map((e) => ({ epic: e.epic, number: e.issue.number, children: e.epic.children.map((c) => ({ number: done.get(c.key).issue.number, summary: c.summary, depends: done.get(c.key).depends })) }));
+  const entries = epics.map((e) => ({ epic: e.epic, number: e.issue.number, children: e.epic.children.map((c, i) => ({ number: done.get(c.key).issue.number, code: childCode(e.epic, i), summary: c.summary, depends: done.get(c.key).depends })) }));
   const existing = byTitle.get('Roadmap');
   let roadmap;
   if (!existing) roadmap = ensure('Roadmap', roadmapBody(entries));
@@ -3437,13 +3463,13 @@ function githubPlan(inp) {
     const fresh = entries.filter((e) => !body.split('\n').includes(`## Phase ${e.epic.phase} - #${e.number} ${e.epic.short}`));
     if (fresh.length) ghWithBody('gh issue edit', (f) => ['issue', 'edit', String(existing.number), '-R', repo, '--body-file', f], roadmapAppend(body, fresh));
   }
-  const pick = (i, key) => ({ key, number: i.number, url: i.url, created: i.created });
+  const pick = (i, key, title) => ({ key, title, number: i.number, url: i.url, created: i.created });
   return {
     repo,
     created: Boolean(create),
     roadmap: { number: roadmap.number, url: roadmap.url, created: roadmap.created },
-    epics: epics.map((e) => pick(e.issue, e.epic.key)),
-    children: pending.map((p) => pick(done.get(p.child.key).issue, p.child.key)),
+    epics: epics.map((e) => pick(e.issue, e.epic.key, e.epic.title)),
+    children: pending.map((p) => pick(done.get(p.child.key).issue, p.child.key, p.title)),
   };
 }
 

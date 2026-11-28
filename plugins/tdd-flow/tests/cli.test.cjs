@@ -2691,6 +2691,47 @@ test('checkPlan refuses duplicate keys, unknown dependencies, cycles and a bad a
   bad((p) => { p.epics[0].children = Array.from({ length: 27 }, (_, i) => ({ ...EPIC.children[0], key: `K${i}`, dependsOn: [] })); return p; }, /E1: at most 26 children \(has 27\)/);
 });
 
+test('checkPlan refuses incomplete plans with a message naming key and field', () => {
+  const rows = [
+    [(p) => { p.epics = []; }, /epics must be a non-empty array/],
+    [(p) => { delete p.epics[0].children[0].summary; }, /E1a: summary is required/],
+    [(p) => { p.epics[0].children[0].summary = 'a\nb'; }, /E1a: summary must be one line/],
+    [(p) => { delete p.epics[0].children[1].goal; }, /E1b: goal is required/],
+    [(p) => { p.epics[0].children[0].scope = 'x'; }, /E1a: scope must be an array of strings/],
+    [(p) => { p.epics[0].children[0].outOfScope = [1]; }, /E1a: outOfScope must be an array of strings/],
+    [(p) => { p.epics[0].children[0].dependsOn = '#1'; }, /E1a: dependsOn must be an array of strings/],
+    [(p) => { p.epics[0].dependsOn = 5; }, /E1: dependsOn must be an array of strings/],
+    [(p) => { delete p.epics[0].title; }, /E1: title is required/],
+    [(p) => { p.epics[0].title = 'a\nb'; }, /E1: title must be one line/],
+    [(p) => { p.epics[0].title = 'Roadmap'; }, /E1: title must not be "Roadmap"/],
+    [(p) => { p.epics[0].body = 5; }, /E1: body must be a string/],
+    [(p) => { delete p.epics[0].phase; }, /E1: phase must be a positive integer/],
+    [(p) => { p.epics[0].phase = 0; }, /E1: phase must be a positive integer/],
+    [(p) => { p.epics[0].short = 'Gm"ail'; }, /E1: short must not contain "/],
+    [(p) => { p.epics[0].short = 'a\nb'; }, /E1: short must be one line/],
+    [(p) => { p.epics.push({ ...structuredClone(EPIC), key: 'E2', children: [{ ...EPIC.children[0], key: 'E2a' }] }); }, /E2: title "EPIC: Gmail integration - inquiries" is used twice/],
+  ];
+  for (const [change, re] of rows) {
+    const plan = structuredClone({ repo: 'o/r', epics: [EPIC] });
+    change(plan);
+    assert.throws(() => checkPlan(plan), re, String(re));
+  }
+});
+
+test('github-plan refuses an incomplete plan before any gh write', () => {
+  const { env, store } = fakeGhStore({ repos: ['o/a'] });
+  const epic = structuredClone(EPIC);
+  delete epic.children[0].summary;
+  const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/a', epics: [epic] } }, env);
+  assert.match(out.error, /E1a: summary is required/);
+  assert.deepStrictEqual(store().repos['o/a'].issues, []);
+});
+
+test('github-plan reports an unreadable plan file with its path', () => {
+  const out = run(os.tmpdir(), 'github-plan', { file: '/nonexistent/plan.json' }, {});
+  assert.match(out.error, /cannot read plan file \/nonexistent\/plan\.json: /);
+});
+
 test('child title, code and body follow symple-crm #77', () => {
   assert.strictEqual(childCode(EPIC, 0), 'Ga');
   assert.strictEqual(childTitle(EPIC, 76, 0, EPIC.children[0]), 'Gmail #76a: connect mailboxes (epic #76)');
@@ -2704,14 +2745,14 @@ test('render escapes pipes in table cells', () => {
 });
 
 test('roadmapAppend adds nodes, overview rows and a phase without changing existing lines', () => {
-  const fresh = roadmapBody([{ epic: EPIC, number: 76, children: [{ number: 77, summary: 'connect mailboxes', depends: ['#36'] }] }]);
+  const fresh = roadmapBody([{ epic: EPIC, number: 76, children: [{ number: 77, code: 'Ga', summary: 'connect mailboxes', depends: ['#36'] }] }]);
   assert.match(fresh, /^## Epic dependencies$/m);
   assert.match(fresh, /^\*\*Legend:\*\* ✅ merged · 🔨 in progress \(autopilot\) · 📋 spec approved, waiting · 🔎 needs analysis · ⏸ blocked by a dependency$/m);
   assert.ok(fresh.startsWith('Order in which the epics and their children are implemented. Update this issue when an item is merged or the order changes.\n'));
   assert.match(fresh, /E76\["#76 Gmail<br\/>\(phase 7\)"\]/);
-  assert.match(fresh, /^\| 1 \| #77 connect mailboxes \| 🔎 needs analysis \| #36 \|$/m);
+  assert.match(fresh, /^\| 1 \| #77 connect mailboxes \(Ga\) \| 🔎 \| #36 \|$/m);
   const next = { ...EPIC, key: 'E2', short: 'Suppliers', phase: 8, dependsOn: ['#76'] };
-  const appended = roadmapAppend(fresh, [{ epic: next, number: 90, children: [{ number: 91, summary: 'firm roles', depends: [] }] }]);
+  const appended = roadmapAppend(fresh, [{ epic: next, number: 90, children: [{ number: 91, code: 'Sa', summary: 'firm roles', depends: [] }] }]);
   for (const line of fresh.split('\n')) assert.ok(appended.split('\n').includes(line), line);
   assert.match(appended, /E76 --> E90/);
   assert.match(appended, /^## Phase 8 - #90 Suppliers$/m);
@@ -2743,11 +2784,11 @@ const file = ${JSON.stringify(storeFile)}; const a = process.argv.slice(2);
 const db = JSON.parse(fs.readFileSync(file, 'utf8')); const save = () => fs.writeFileSync(file, JSON.stringify(db));
 const arg = (n) => a[a.indexOf(n) + 1]; const fail = (m) => { process.stderr.write(m + '\\n'); process.exit(1); };
 const repoName = () => arg('-R') || a[2];
-if (a[0] === 'auth') process.exit(0);
+if (a[0] === 'auth') { if (a.join(' ') !== 'auth status --active --hostname github.com') fail('fake gh: unexpected ' + a.join(' ')); process.exit(0); }
 if (a[0] === 'repo' && a[1] === 'view') { if (!db.repos[a[2]]) fail('GraphQL: Could not resolve to a Repository with the name ' + a[2]); console.log(JSON.stringify({ name: a[2].split('/')[1] })); }
 else if (a[0] === 'repo' && a[1] === 'create') { const bare = path.join(path.dirname(file), a[2] + '.git'); fs.mkdirSync(path.dirname(bare), { recursive: true }); execFileSync('git', ['init', '--bare', '-q', '-b', 'main', bare], { stdio: 'ignore' }); fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), ${JSON.stringify(hookText)}, { mode: 0o755 }); db.repos[a[2]] = { bare, issues: [] }; save(); console.log('https://github.test/' + a[2]); }
 else if (a[0] === 'repo' && a[1] === 'clone') { execFileSync('git', ['clone', '-q', db.repos[a[2]].bare, a[3]], { stdio: 'ignore' }); }
-else if (a[0] === 'issue' && a[1] === 'list') { const r = db.repos[arg('-R')]; if (!r) fail('no repo'); console.log(JSON.stringify(r.issues)); }
+else if (a[0] === 'issue' && a[1] === 'list') { const r = db.repos[arg('-R')]; if (!r) fail('no repo'); console.log(JSON.stringify(r.issues.slice().reverse())); } // real gh lists newest first
 else if (a[0] === 'issue' && a[1] === 'create') {
   const name = arg('-R'); const r = db.repos[name]; const next = Math.max(0, ...r.issues.map((i) => i.number)) + 1;
   if (process.env.FAIL_CREATE_AT === String(next) && !db.failed) { db.failed = true; save(); fail('gh: HTTP 502 creating issue'); }
@@ -2832,6 +2873,9 @@ test('github-plan refuses a files key outside the repo before any gh write', () 
   const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/x', createRepo: { private: true, description: '', dir }, files: { '../x': 'a' }, epics: [EPIC] } }, env);
   assert.match(out.error, /file \.\.\/x is outside the repo/);
   assert.deepStrictEqual(Object.keys(store().repos), []);
+  const git = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/x', createRepo: { private: true, description: '', dir }, files: { '.git/hooks/pre-commit': 'a' }, epics: [EPIC] } }, env);
+  assert.match(git.error, /file \.git\/hooks\/pre-commit is outside the repo/);
+  assert.deepStrictEqual(Object.keys(store().repos), []);
 });
 
 test('designApplies is false for a spec without ui tasks, true with one, always in a recheck', () => {
@@ -2844,4 +2888,22 @@ test('designApplies is false for a spec without ui tasks, true with one, always 
   assert.strictEqual(designApplies(true, [], []), true);
   assert.match(src, /key: 'design'/);
   assert.match(src, /design: 'the spec line and the DESIGN\.md line, both quoted'/);
+});
+
+test('github-plan refuses a clone whose origin only ends with the repo name (xo/a is not o/a)', () => {
+  const { env, store } = fakeGhStore({ repos: ['o/a'] });
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-new-')), 'a');
+  execFileSync('git', ['init', '-q', '-b', 'main', dir]);
+  execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://github.com/xo/a.git']);
+  fs.writeFileSync(path.join(dir, 'f'), 'x');
+  const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/a', createRepo: { private: true, description: '', dir }, epics: [EPIC] } }, env);
+  assert.match(out.error, /is not empty and is not a clone of o\/a/);
+  assert.deepStrictEqual(store().repos['o/a'].issues, []);
+});
+
+test('github-plan results carry the issue titles', () => {
+  const { env } = fakeGhStore({ repos: ['o/app'] });
+  const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/app', epics: [EPIC] } }, env);
+  assert.strictEqual(out.result.epics[0].title, EPIC.title);
+  assert.deepStrictEqual(out.result.children.map((c) => c.title), ['Gmail #1a: connect mailboxes (epic #1)', 'Gmail #1b: web | queue (epic #1)']);
 });

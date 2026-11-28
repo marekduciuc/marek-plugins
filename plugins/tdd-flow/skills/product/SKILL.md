@@ -128,7 +128,7 @@ tdd-flow github-plan <<'TDD_FLOW_JSON'
 TDD_FLOW_JSON
 ```
 
-On `ok: false` show the `error`, fix the cause it names, and offer to run the same command with the same file again: a rerun finds what was already created by title and finishes the rest.
+On `ok: false` show the `error`, fix the cause it names, and offer to run the same command with the same file again: a rerun finds what was already created by title and finishes the rest. Every plan error is refused before the first write, so fix and rerun freely then. After a run that created anything, rerun the same file unchanged: never edit titles, `short`, `summary`, child order or `phase` between runs, an edited plan creates duplicates.
 
 ## 7. Hand over
 
