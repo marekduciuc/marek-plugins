@@ -7,7 +7,7 @@ export const meta = {
     { title: 'Triage', detail: 'is the requirement clear enough, and is the change small' },
     { title: 'Draft', detail: '1 analyst for a small change, 3 from different angles otherwise' },
     { title: 'Synthesize', detail: 'write spec.md + tasks.md from the drafts' },
-    { title: 'Critique', detail: 'small change: existing-tests, task-order and grounding critics, one revision; otherwise all seven critics, revise, then a second round' },
+    { title: 'Critique', detail: 'small change: existing-tests, task-order and grounding critics (and design for a ui spec), one revision; otherwise all seven critics and design (ui specs), revise, then a second round' },
   ],
 }
 
@@ -240,6 +240,8 @@ try {
   let spec = { specPath: `${dir}/spec.md`, tasksPath: `${dir}/tasks.md`, acCount: 0, tasks: [], openQuestions: [] }
   // The lane: "small" (one draft, three critics, one revision) or "full". `escalated` says why a small one became full.
   let lane = 'full', sizeReason = '', escalated = ''
+  // The drafts live outside the first-run block: the design critic below reads them, and a recheck has none.
+  let drafts = []
   if (!recheck) {
   // ---------- Triage ----------
   // One agent before any draft: a requirement too vague to specify comes back as questions (one agent instead of
@@ -307,7 +309,7 @@ try {
     'Exception: config, infrastructure or scaffolding work that no test can describe (docker-compose, Dockerfile, CI, manifests, installing the test framework) goes into tasks with kind "setup" (see "Task kinds" in your instructions); give each of their criteria a verify command. A task that changes what the user sees is kind "ui"; a criterion only a browser can show returns its check in `browserCheck`. All other tasks are kind "tdd". Do NOT write any files - return the draft only.',
     { agentType: A('requirements-analyst'), model: M.worker, schema: DRAFT, label: `analyst:${a.key}`, phase: 'Draft' },
   ))).then(ds => ds.filter(Boolean))
-  let drafts = await draft(lane === 'small' ? ANGLES.slice(0, 1) : ANGLES)
+  drafts = await draft(lane === 'small' ? ANGLES.slice(0, 1) : ANGLES)
   // A draft bigger than a small change is a wrong estimate: the other two angles are drafted too, and the full lane
   // goes on with all three. The draft is not told the limit, so it does not merge tasks to stay under it.
   // A size the caller gave holds: only an estimate is corrected. A failed single draft is replaced by the other two.
@@ -351,6 +353,14 @@ try {
 
   // ---------- Critique ----------
   phase('Critique')
+  // design critic: when it runs
+  // A spec that touches the user interface (a ui task in a draft, a [ui] line in tasks.md) gets the design critic.
+  // A recheck has no drafts and no task lines yet, so it always runs, and the critic itself finds nothing to say
+  // when the spec has no ui task and no ## UI section.
+  function designApplies(recheck, drafts, tasks) {
+    return recheck || drafts.some(d => (d.tasks || []).some(t => t.kind === 'ui')) || tasks.some(t => /\[ui\]/.test(t))
+  }
+  // end design critic
   const CRITICS = [
     { key: 'testability', ask: 'Check every AC: is it unambiguous, observable, and automatable with the repo\'s test framework? Flag vague words ("fast", "user-friendly"), hidden multiple behaviours in one AC, a "Must not" line a test cannot observe, and tasks too big for a few red-green cycles. Setup tasks ([setup] in tasks.md) are checked by verify commands instead of tests: flag a setup criterion without a Verify line or with a command that cannot tell pass from fail, and flag a setup task that contains logic a test could check (it must be a tdd task). A ui task ([ui]) may hold criteria with a "Check (browser)" line, which a browser checks instead of a test: flag such a line on a task that is not [ui], a browser check for something a DOM or component test could observe (text, role, name, state, keyboard), a criterion that says only "looks right" without saying what must be seen, a ui task that contains logic (validation, mapping, API calls), and a spec with ui tasks but no "## UI" section or no design reference and no open question about it.' },
     // No requirement text (a recheck of a spec written from prompt text): nothing to compare against.
@@ -391,6 +401,18 @@ try {
         'Give where = this spec\'s id and the other spec\'s slug and id (e.g. "AC-2 vs 12-csv AC-1"), problem = the contradiction, fix = the earlier decision that settles it, or the question for the user when none does.\n' +
         `Other specs:\n${JSON.stringify(otherSpecs)}\nEarlier decisions:\n${JSON.stringify(decisions)}`,
     }] : []),
+    ...(designApplies(recheck, drafts, spec.tasks) ? [{
+      key: 'design',
+      ask: 'Read DESIGN.md at the repo root BY MEANING: it may be in any language and structure, so find the screens, components, tokens (colours, type, spacing) and rules it describes whatever its headings are called. ' +
+        'No DESIGN.md: report one major issue, problem = "no DESIGN.md: the look is not settled", fix = an open question for the user (use an existing design reference, or write DESIGN.md first). ' +
+        'In a recheck, when the spec has no [ui] task and no "## UI" section: report no issues. ' +
+        'Otherwise check: (1) every screen or component the spec touches is described in DESIGN.md, or the spec marks it as new and names its primary action and its states; ' +
+        '(2) the empty, loading and error states of each screen are criteria or browser checks; (3) nothing on a screen that its primary action does not need; ' +
+        '(4) the browser checks name a mobile and a desktop viewport; (5) accessibility (focus order, labels, contrast, keyboard use) is in criteria a test can observe, where one can; ' +
+        '(6) colours, type and spacing come only from DESIGN.md tokens, no new values. ' +
+        'Do not repeat the testability critic\'s [ui] rules (Check (browser) lines on non-ui tasks, browser checks for what a DOM test sees, logic in a ui task, a missing ## UI section). ' +
+        'Give where = the AC or task id and the DESIGN.md line, problem = what the spec lacks or contradicts, fix = the criterion to add or the question for the user.',
+    }] : []),
   ]
   // A rechecked spec can be partly built (a spec the autopilot stopped with a decision): its commits must keep matching tasks.md.
   const DONE_TASKS = 'Tasks ticked "[x]" in tasks.md are implemented and committed: judge only the open tasks, and never change, merge, renumber or untick a ticked one; a change a ticked task needs goes into a new task.\n'
@@ -401,6 +423,7 @@ try {
   const PROOF = {
     testability: SPEC_LINE, consistency: 'both spec lines, quoted', completeness: 'the sentence of the requirement, quoted',
     'existing-tests': FILE_LINE, 'task-order': FILE_LINE, grounding: FILE_LINE, 'cross-spec': 'the other spec\'s slug and id, with its line quoted',
+    design: 'the spec line and the DESIGN.md line, both quoted',
   }
   const MAX_MAJOR = 3
   // A serious issue without proof, and a major one past the limit, counts as minor: it is logged, not revised.
@@ -450,7 +473,7 @@ try {
 
   // A small change gets the three critics that found the implementation questions in a replay of 8 approved specs.
   // A blocker from one of them means the spec has a real defect: the other critics run too and the full lane goes on.
-  const LIGHT = ['existing-tests', 'task-order', 'grounding']
+  const LIGHT = ['existing-tests', 'task-order', 'grounding', 'design']
   let round1 = await critique(lane === 'small' ? CRITICS.filter(c => LIGHT.includes(c.key)) : CRITICS)
   if (limitHit) throw new Error(LIMIT)
   if (lane === 'small' && !opt.size && round1.some(i => i.severity === 'blocker')) {

@@ -2833,3 +2833,15 @@ test('github-plan refuses a files key outside the repo before any gh write', () 
   assert.match(out.error, /file \.\.\/x is outside the repo/);
   assert.deepStrictEqual(Object.keys(store().repos), []);
 });
+
+test('designApplies is false for a spec without ui tasks, true with one, always in a recheck', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const block = src.match(/\/\/ design critic: when it runs[\s\S]*?\/\/ end design critic/)[0];
+  const designApplies = new Function(`${block}\nreturn designApplies;`)();
+  assert.strictEqual(designApplies(false, [{ tasks: [{ kind: 'tdd' }] }], ['- [ ] T-1 Export (AC-1)']), false);
+  assert.strictEqual(designApplies(false, [{ tasks: [{ kind: 'ui' }] }], []), true);
+  assert.strictEqual(designApplies(false, [], ['- [ ] T-2 Form (AC-2) [ui]']), true);
+  assert.strictEqual(designApplies(true, [], []), true);
+  assert.match(src, /key: 'design'/);
+  assert.match(src, /design: 'the spec line and the DESIGN\.md line, both quoted'/);
+});
