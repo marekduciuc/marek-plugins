@@ -304,7 +304,7 @@ function readStack() {
   return {
     testsNeed: needs.need, testsNeedInferred: needs.inferred, sharedPaths: shared.paths, sharedPathErrors: shared.errors,
     language: get('language(s)'), testAll: get('test command (all)', true), testSingle: get('test command (single file / filter)', true),
-    lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
+    testE2e: get('test command (e2e)', true), lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
     baseline: get('baseline test run'), generate: get('generate command', true), generatedFiles: get('generated files'),
     devServer: get('dev server command', true), devUrl: get('dev server url'),
   };
@@ -3001,13 +3001,15 @@ function setAside(inp) {
 
 /**
  * The full suite from stack.md, run here so a workflow need not trust an agent's report. ran = false: no test command.
- * Input: {phase?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
+ * Input: {phase?, e2e?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
+ * e2e: true runs `test command (e2e)` instead (implement-spec, before the push: too slow for the push-gate).
  */
 async function suite(inp) {
   if (inp.phase !== undefined) setPhase(inp.phase);
   const stack = readStack();
-  if (!stack || none(stack.testAll)) return { ran: false, pass: true, command: '', cached: false, summary: 'no test command in .tdd-flow/stack.md' };
-  const t = await runTests(stack.testAll);
+  const cmd = stack ? (inp.e2e ? stack.testE2e : stack.testAll) : '';
+  if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
+  const t = await runTests(cmd);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...running };
 }

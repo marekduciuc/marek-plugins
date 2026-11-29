@@ -240,6 +240,18 @@ test('suite runs the stack.md test command and reports a cache hit', () => {
   assert.strictEqual(run(dir, 'suite', {}).result.cached, true);
 });
 
+test('suite with e2e runs the stack.md e2e command, cached apart from the full suite, and ran false without one', () => {
+  const { dir, write } = repo();
+  assert.deepStrictEqual(run(dir, 'suite', { e2e: true }).result,
+    { ran: false, pass: true, command: '', cached: false, summary: 'no e2e test command in .tdd-flow/stack.md' });
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `node -e "process.exit(3)"`\ndefault branch: main\n');
+  assert.strictEqual(run(dir, 'suite', {}).result.pass, true);
+  const red = run(dir, 'suite', { e2e: true }).result;
+  assert.deepStrictEqual([red.ran, red.pass, red.command, red.cached], [true, false, 'node -e "process.exit(3)"', false]);
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): none (no e2e suite)\ndefault branch: main\n');
+  assert.strictEqual(run(dir, 'suite', { e2e: true }).result.ran, false);
+});
+
 test('compact keeps 3 lines on pass and strips ANSI codes', () => {
   assert.strictEqual(compact('a\nb\n\x1b[32mc\x1b[0m\nd\n', true), 'b\nc\nd');
 });

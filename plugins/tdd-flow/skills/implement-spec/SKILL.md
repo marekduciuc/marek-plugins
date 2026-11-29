@@ -136,6 +136,17 @@ Its findings are tagged **Important**, **Nit** or **Pre-existing**. Check each I
 
 If the skill is not available, or it returns no result, dispatch the `tdd-flow:code-reviewer` agent on `git diff <base>...HEAD` against the spec instead. Its blocker and major findings count as Important, its minor findings as Nit.
 
+**End-to-end tests.** The push-gate runs only `test command (all)`, so a slower e2e suite (`test command (e2e)` in `stack.md`) would first run in CI. Run it here, with the Bash tool and `timeout: 600000`; while the printed JSON has `"again": true`, run the identical command again (it continues the same run):
+
+```bash
+tdd-flow suite <<'TDD_FLOW_JSON'
+{"e2e": true}
+TDD_FLOW_JSON
+```
+
+- `ran: false` → there is no e2e suite; nothing to do here or in step 5.
+- `pass: false` → each failing test from `summary` is one Important finding for step 4, written as `"Important: <spec file>:<line> - the existing e2e test \"<test name>\" fails: <error line>. Expected: fix the code, or the test if the spec changed the behaviour it checks; do not add a new test. Check with: tdd-flow test -- <e2e command> <spec file>"`. When `summary` names no test, write one finding with its last lines.
+
 ## 4. One fix round
 
 If there are Important findings, run the workflow `tdd-flow:tdd-implement` once more with `{"feature": "<slug>", "findings": [...]}`. Write each finding as one string: `"Important: <file:line> - <issue>. Expected: <fix>"`.
@@ -160,8 +171,9 @@ Nit and Pre-existing findings are not fixed; they go into the PR body.
    - `conflict` → report blocked: "`<base>` conflicts in <files>: run `git merge origin/<base>` in the worktree, resolve, commit, then `/tdd-flow:autopilot <slug>`" (`reason` says which files). The merge is already aborted, so the branch is as it was.
    - `generateFailed` → report blocked with `reason`.
    - `merged` or `regenerated` → note it for the PR body (**Test plan**).
-3. `git push -u origin feature/<slug>`. The push-gate hook runs the type check, lint, tests and a secret scan first, after a merge on the merged code. If it blocks the push, report blocked with the gate's message. Never bypass it (`--no-verify`, `TDD_FLOW_PUSH_GATE=off`).
-4. With no open PR: `gh pr create --base <base> --head feature/<slug> --title "<type>(<slug>): <spec title>" --body-file <file>`. The spec title is its first `# ` heading. A spec without one takes the issue title (`gh issue view <n> --json title`) when `Source:` names an issue, else the first sentence of `## Goal`. `<type>` is `refactor` for a spec with `Source: tdd-flow simplify-codebase`, otherwise `feat`. (write the body to a file in the scratchpad or a temp directory). Body:
+3. If step 3 found an e2e suite, run `tdd-flow suite` with `{"e2e": true}` again, the same way (after the fix round and the merge; an unchanged tree is a cache hit). `pass: false` → report blocked: "e2e tests fail after the fix round: <failing tests from `summary`>". No second fix round, and no push of a red branch.
+4. `git push -u origin feature/<slug>`. The push-gate hook runs the type check, lint, tests and a secret scan first, after a merge on the merged code. If it blocks the push, report blocked with the gate's message. Never bypass it (`--no-verify`, `TDD_FLOW_PUSH_GATE=off`).
+5. With no open PR: `gh pr create --base <base> --head feature/<slug> --title "<type>(<slug>): <spec title>" --body-file <file>`. The spec title is its first `# ` heading. A spec without one takes the issue title (`gh issue view <n> --json title`) when `Source:` names an issue, else the first sentence of `## Goal`. `<type>` is `refactor` for a spec with `Source: tdd-flow simplify-codebase`, otherwise `feat`. (write the body to a file in the scratchpad or a temp directory). Body:
    - **Summary**: the spec's goal, with a link to the source issue if `spec.md` has `Source:` with an issue
    - **Acceptance criteria**: AC ids with one line each
    - **Tasks**: the commits from step 1 (`git log --oneline <base>..HEAD`), and refactor tasks skipped with their reason
@@ -172,9 +184,9 @@ Nit and Pre-existing findings are not fixed; they go into the PR body.
    - **Not verified here**: the `unverified` list from step 1 (verify commands and browser checks that could not run), if any
    - **Notes received**: every note read in step 1, word for word, and what you did about each, if any
    - **Session use**: the line printed by `node "${CLAUDE_PLUGIN_ROOT}/skills/review-run/scripts/transcript.cjs" cost <this session's transcript file>` (find the file with `transcript.cjs locate <slug>`; take the newest transcript). It gives shares of tokens, not money. Leave the section out if the command fails
-   - **Test plan**: the test command from `.tdd-flow/stack.md`, that the push-gate ran it before the push, and whether `sync-base` merged `<base>` or regenerated files
+   - **Test plan**: the test command from `.tdd-flow/stack.md`, that the push-gate ran it before the push, the e2e command and its result (step 3 and step 5) if there is one, and whether `sync-base` merged `<base>` or regenerated files
    - the attribution line your instructions give for PR descriptions
-5. Read the URL that `gh pr create` printed (or `gh pr view --json url`).
+6. Read the URL that `gh pr create` printed (or `gh pr view --json url`).
 
 ## 6. Record the result
 
