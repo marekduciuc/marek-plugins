@@ -587,6 +587,27 @@ function sharedRepo(paths) {
   return r;
 }
 
+test('worktree copies the ignored env files of the main checkout, once, and never over a file or a tracked one', () => {
+  const { dir, g, write } = trackedRepo();
+  write('.gitignore', '.env\n.env.local\nbuild/\n');
+  write('apps/web/keep.txt', 'x\n');
+  write('.env.example', 'A=\n');
+  g('add', '-A');
+  g('commit', '-qm', 'app');
+  write('.env', 'DATABASE_URL=main\n');
+  write('apps/web/.env.local', 'B=1\n');
+  write('build/.env', 'C=1\n');
+  const r = run(dir, 'worktree', { slug: '12-csv' }).result;
+  const wt = (p) => path.join(r.path, p);
+  assert.deepStrictEqual(r.notes, ['copied .env from the main checkout', 'copied apps/web/.env.local from the main checkout']);
+  assert.deepStrictEqual([fs.readFileSync(wt('.env'), 'utf8'), fs.readFileSync(wt('apps/web/.env.local'), 'utf8'), fs.existsSync(wt('build'))], ['DATABASE_URL=main\n', 'B=1\n', false]);
+  assert.strictEqual(execFileSync('git', ['status', '--porcelain'], { cwd: r.path }).toString(), '');
+  fs.writeFileSync(wt('.env'), 'DATABASE_URL=own\n');
+  fs.rmSync(wt('apps/web/.env.local'));
+  assert.deepStrictEqual(run(dir, 'worktree', { slug: '12-csv' }).result.notes, ['copied apps/web/.env.local from the main checkout']);
+  assert.strictEqual(fs.readFileSync(wt('.env'), 'utf8'), 'DATABASE_URL=own\n');
+});
+
 test('worktree links each shared path to the main checkout, excludes it, and keeps the worktree clean', () => {
   const { dir, write } = sharedRepo('./storage/postgres/, storage//uploads');
   write('storage/postgres/PG_VERSION', '18\n');

@@ -1946,7 +1946,27 @@ async function autopilotCheck(inp) {
   return { ok: !checks.some((c) => c.status === 'fail' || c.status === 'running'), parallel, testsNeed: need, checks, ...running };
 }
 
-/** Creates (or reuses) .claude/worktrees/<slug> on branch feature/<slug>. Input: {slug}. */
+const ENV_FILE = /^\.env(\.[\w.-]+)?$/;
+/**
+ * Copies the main checkout's git-ignored env files (`.env`, `.env.local`, also in subdirectories) into the worktree,
+ * where git did not put them: without them the first task stops on a missing DATABASE_URL. A copy, not a link (an
+ * env file is settings, not shared state). Never over an existing file, and not into a directory the worktree lacks.
+ */
+function copyEnvFiles(root, wtPath, sharedPaths) {
+  const ignored = exec('git', ['-C', root, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], undefined, true).out.split('\0').filter(Boolean);
+  const notes = [];
+  for (const p of ignored) {
+    if (p.endsWith('/') || !ENV_FILE.test(path.posix.basename(p))) continue;
+    if (p.startsWith(`${WORKTREES}/`) || sharedPaths.some((q) => p === q || p.startsWith(`${q}/`))) continue;
+    const to = path.join(wtPath, p);
+    if (fs.existsSync(to) || !fs.existsSync(path.dirname(to))) continue;
+    fs.copyFileSync(path.join(root, p), to, fs.constants.COPYFILE_EXCL);
+    notes.push(`copied ${p} from the main checkout`);
+  }
+  return notes;
+}
+
+/** Creates (or reuses) .claude/worktrees/<slug> on branch feature/<slug>. Input: {slug}. Env files come along (copyEnvFiles). */
 function worktree(inp) {
   const slug = checkSlug(inp.slug);
   const root = mainRoot();
@@ -1967,7 +1987,7 @@ function worktree(inp) {
   if (listed) {
     const forgot = forgetSharedLinks(root, abs, removed);
     const linked = linkShared(root, abs, stack.sharedPaths);
-    return { path: abs, branch, created: false, shared: linked.shared, notes: [...forgot, ...forgotElsewhere, ...linked.notes] };
+    return { path: abs, branch, created: false, shared: linked.shared, notes: [...forgot, ...forgotElsewhere, ...linked.notes, ...copyEnvFiles(root, abs, stack.sharedPaths)] };
   }
   if (fs.existsSync(abs)) throw new Error(`${rel} exists but is not a git worktree`);
   const hasBranch = git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0;
@@ -1978,7 +1998,7 @@ function worktree(inp) {
   const open = tasks == null ? undefined : parseTasks(tasks).find((t) => !t.done);
   writeJSON(path.join(abs, STATE), { feature: slug, phase: 'IDLE', task: open ? open.id : '' });
   const linked = linkShared(root, abs, stack.sharedPaths);
-  return { path: abs, branch, created: true, shared: linked.shared, notes: [...forgotElsewhere, ...linked.notes] };
+  return { path: abs, branch, created: true, shared: linked.shared, notes: [...forgotElsewhere, ...linked.notes, ...copyEnvFiles(root, abs, stack.sharedPaths)] };
 }
 
 /**
