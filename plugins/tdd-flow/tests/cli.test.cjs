@@ -259,6 +259,22 @@ test('suite runs a red suite once more: a pass is kept as flaky, a second failur
   assert.strictEqual(runs(), 4);
 });
 
+test('suite with e2e waits while another worktree holds the e2e turn, takes a stale one, and names files the run left', () => {
+  const { dir, write } = repo();
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `node -e "require(\'fs\').writeFileSync(\'report.html\', \'x\')"`\ndefault branch: main\n');
+  const turn = path.join(dir, '.git', 'tdd-flow', 'e2e-turn.json');
+  fs.mkdirSync(path.dirname(turn), { recursive: true });
+  fs.writeFileSync(turn, JSON.stringify({ owner: os.tmpdir(), at: Date.now() }));
+  const held = run(dir, 'suite', { e2e: true }, { TDD_FLOW_CALL_MS: '300' });
+  const waiting = held.result;
+  assert.deepStrictEqual([held.again, waiting.waiting, waiting.pass], [true, true, false]);
+  assert.match(waiting.summary, /^waiting: .* runs the e2e suite$/);
+  assert.strictEqual(fs.existsSync(path.join(dir, 'report.html')), false);
+  fs.writeFileSync(turn, JSON.stringify({ owner: os.tmpdir(), at: Date.now() - 3600000 }));
+  const r = run(dir, 'suite', { e2e: true }).result;
+  assert.deepStrictEqual([r.pass, r.wrote, r.wroteCount, fs.existsSync(turn)], [true, ['report.html'], 1, false]);
+});
+
 test('left-out commits new files a tracked file names, lists the others, and never takes a secret or tool output', () => {
   const { dir, g, write } = trackedRepo();
   write('src/ImportTest.java', 'class ImportTest { String f = "raynet-sample.json"; RaynetMapper m; String e = ".env.local"; }\n');

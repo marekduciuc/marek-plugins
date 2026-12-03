@@ -145,6 +145,8 @@ TDD_FLOW_JSON
 ```
 
 - `ran: false` → there is no e2e suite; nothing to do here or in step 5.
+- `waiting: true` (with `again`) → another worktree of this repo runs its e2e suite, and only one runs at a time: run the identical command again, it waits for its turn.
+- `wrote` → files the run left behind that git does not ignore (a report, traces). Do not commit them; name them in the PR body (**Test plan**) as "not git-ignored", since they keep the e2e pass from being cached.
 - `pass: false` → each failing test from `summary` is one Important finding for step 4, written as `"Important: <spec file>:<line> - the existing e2e test \"<test name>\" fails: <error line>. Expected: fix the code, or the test if the spec changed the behaviour it checks; do not add a new test. Check with: tdd-flow test -- <e2e command> <spec file>"`. When `summary` names no test, write one finding with its last lines.
 
 ## 4. One fix round

@@ -3086,19 +3086,55 @@ function setAside(inp) {
   return { setAside: true, patch: f, files, ...(left ? { left: left.split('\n') } : {}) };
 }
 
+// One e2e run per repo at a time: the worktrees of a repo share what an e2e suite binds (a fixed port, one e2e
+// database). <git common dir>/tdd-flow/e2e-turn.json names the worktree whose run it is; the owner renews it with
+// every call and removes it when its run ends. A turn not renewed for E2E_TURN_STALE_MS, or of a worktree that is
+// gone, is taken over.
+const E2E_TURN_STALE_MS = envMs('TDD_FLOW_E2E_TURN_STALE_MS', 900000);
+const E2E_TURN_POLL_MS = 2000;
+const e2eTurnFile = () => path.join(commonDir(), 'tdd-flow', 'e2e-turn.json');
+/** Takes or renews the e2e turn for worktree `me`; returns null, or the other worktree's path while it holds the turn. */
+function takeE2eTurn(me) {
+  const file = e2eTurnFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mine = JSON.stringify({ owner: me, at: Date.now() }) + '\n';
+  const cur = readJSON(file);
+  if (cur && cur.owner !== me && Date.now() - cur.at < E2E_TURN_STALE_MS && fs.existsSync(cur.owner)) return cur.owner;
+  if (cur) { writeAtomic(file, mine); return null; }
+  try { fs.writeFileSync(file, mine, { flag: 'wx' }); return null; } catch { return (readJSON(file) || {}).owner || 'another worktree'; }
+}
+function releaseE2eTurn(me) {
+  const cur = readJSON(e2eTurnFile());
+  if (cur && cur.owner === me) fs.rmSync(e2eTurnFile(), { force: true });
+}
+
 /**
  * The full suite from stack.md, run here so a workflow need not trust an agent's report. ran = false: no test command.
  * Input: {phase?, e2e?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
  * e2e: true runs `test command (e2e)` instead (implement-spec, before the push: too slow for the push-gate).
+ * One e2e run per repo at a time (`waiting` with `again` while another worktree's runs); `wrote`: new files the run left that git does not ignore.
  */
 async function suite(inp) {
   if (inp.phase !== undefined) setPhase(inp.phase);
   const stack = readStack();
   const cmd = stack ? (inp.e2e ? stack.testE2e : stack.testAll) : '';
   if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
+  const me = inp.e2e && !isCachedPass(cmd) ? realpath(gitOut('rev-parse', '--show-toplevel')) : '';
+  if (me) {
+    const deadline = Date.now() + CALL_MS;
+    let other = takeE2eTurn(me);
+    while (other && Date.now() + E2E_TURN_POLL_MS < deadline) { await sleep(E2E_TURN_POLL_MS); other = takeE2eTurn(me); }
+    if (other) return { ran: true, pass: false, command: cmd, cached: false, summary: `waiting: ${other} runs the e2e suite`, again: true, running: true, waiting: true, elapsedS: 0, idleS: 0 };
+  }
+  const newFiles = () => (me ? exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], undefined, true).out.split('\0').filter(Boolean) : []);
+  const before = newFiles();
   const t = await runTestsTwice(cmd);
+  if (me && !t.running) releaseE2eTurn(me);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
-  return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}), ...running };
+  // New files an e2e run leaves behind (a report, traces) that git does not ignore: they change the tree, so its pass is never cached.
+  const wrote = t.running ? [] : newFiles().filter((p) => !before.includes(p) && !p.startsWith('.tdd-flow/'));
+  return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}),
+    ...(wrote.length ? { wrote: wrote.slice(0, 10), wroteCount: wrote.length } : {}), ...running };
 }
 
 const LEFT_OUT_MAX = 50;
@@ -3130,14 +3166,19 @@ function leftOut(inp) {
   return { ...res, sha: gitOut('rev-parse', '--short', 'HEAD') };
 }
 
+/** True when `command` is in the PASS cache for the working tree as it is now. */
+function isCachedPass(command) {
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const cache = command && top ? testCache(command) : null;
+  const tree = cache ? worktreeHash(top) : '';
+  return !!tree && cache.entries.some((e) => e.key === cache.keyOf(tree));
+}
+
 /** Whether `test command (all)` already passed on the working tree as it is now (the PASS cache). For the push-gate, so the suite the commit step just ran is not run a second time before the push. */
 function testCached() {
   const stack = readStack();
   const command = stack && !none(stack.testAll) ? stack.testAll : '';
-  const top = gitOut('rev-parse', '--show-toplevel');
-  const cache = command && top ? testCache(command) : null;
-  const tree = cache ? worktreeHash(top) : '';
-  return { command, cached: !!tree && cache.entries.some((e) => e.key === cache.keyOf(tree)) };
+  return { command, cached: isCachedPass(command) };
 }
 
 const COMMANDS = {
