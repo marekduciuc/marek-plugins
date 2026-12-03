@@ -305,7 +305,7 @@ function readStack() {
     testsNeed: needs.need, testsNeedInferred: needs.inferred, sharedPaths: shared.paths, sharedPathErrors: shared.errors,
     language: get('language(s)'), testAll: get('test command (all)', true), testSingle: get('test command (single file / filter)', true),
     testE2e: get('test command (e2e)', true), lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
-    baseline: get('baseline test run'), generate: get('generate command', true), generatedFiles: get('generated files'),
+    baseline: get('baseline test run'), generate: get('generate command', true), generatedFiles: get('generated files'), appendOnlyFiles: get('append-only files'),
     devServer: get('dev server command', true), devUrl: get('dev server url'),
   };
 }
@@ -622,6 +622,32 @@ async function runTests(cmd) {
   return { command: cmd, pass, exitCode: r.code, timedOut: r.timedOut, cached: false, summary };
 }
 
+// A red suite at a gate (the commit, the review, the e2e run) runs once more on the same files before it counts: a
+// timeout or a lock under load from parallel sessions is not the task's fault. A pass on the second run is kept in
+// <git dir>/tdd-flow/flaky.json, so the PR names it and nothing is hidden. A hung run is not repeated.
+const flakyFile = () => path.join(gitDir(), 'tdd-flow', 'flaky.json');
+const FLAKY_KEEP = 20;
+async function runTestsTwice(cmd) {
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const keyNow = () => crypto.createHash('sha256').update([cmd, top ? worktreeHash(top) : ''].join('\0')).digest('hex');
+  const state = readJSON(flakyFile()) || {};
+  const save = (next) => { try { writeJSON(flakyFile(), next); } catch { /* the record is optional */ } };
+  let t = await runTests(cmd);
+  let first = state.retry && state.retry.key === keyNow() ? state.retry : null;
+  if (!t.running && !t.pass && !t.timedOut && !first && top) {
+    first = { key: keyNow(), summary: t.summary };
+    save({ ...state, retry: first });
+    t = await runTests(cmd);
+  }
+  if (t.running || !first) return t;
+  const runs = t.pass ? [{ command: cmd, at: new Date().toISOString(), summary: first.summary }, ...(state.runs || [])].slice(0, FLAKY_KEEP) : state.runs;
+  save({ ...(runs ? { runs } : {}) });
+  return t.pass ? { ...t, flaky: first.summary } : t;
+}
+
+/** Suite runs of this worktree that failed and then passed on the same files, newest first: {runs: [{command, at, summary}]}. */
+function flaky() { return { runs: (readJSON(flakyFile()) || {}).runs || [] }; }
+
 // ---------- spec and task parsing (formats from agents/requirements-analyst.md) ----------
 // "Status: <word>" line of spec.md. Lifecycle: draft -> approved -> implemented (tdd-implement) -> done (deploy close-out).
 const STATUS_LINE = /^([ \t]*[-*]?[ \t]*\**Status\**[ \t]*:[ \t]*\**[ \t]*)([A-Za-z]+)/mi;
@@ -905,7 +931,7 @@ async function commit(inp) {
   if (inp.runTests) {
     const stack = readStack();
     if (stack && !none(stack.testAll)) {
-      const t = await runTests(stack.testAll);
+      const t = await runTestsTwice(stack.testAll);
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
       if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `the full test suite (\`${t.command}\`) is still running` };
       if (!t.pass) return { committed: false, ticked, reason: `full test suite failed (\`${t.command}\`):\n${t.summary}` };
@@ -1522,6 +1548,40 @@ function generatedMatcher(list) {
 }
 const pathList = (out) => out.split('\n').map((l) => l.trim()).filter(Boolean);
 
+/** Files that only grow, so two branches that each add lines do not really conflict: CHANGELOG* and stack.md `append-only files`. */
+function appendOnlyMatcher(list) {
+  const listed = generatedMatcher(list);
+  return (file) => /^CHANGELOG[^/]*$/i.test(path.posix.basename(file)) || listed(file);
+}
+
+/** True when `side` is `base` with lines inserted and none changed or removed. */
+function onlyInsertsLines(base, side) {
+  const want = base.split('\n');
+  let i = 0;
+  for (const line of side.split('\n')) if (i < want.length && line === want[i]) i++;
+  return i === want.length;
+}
+
+/**
+ * Resolves a merge conflict in an append-only file by keeping the added lines of both sides (ours first). Only when
+ * all three versions are in the index and each side only inserted lines; returns false and leaves the file otherwise.
+ */
+function unionConflict(file) {
+  const stage = (n) => exec('git', ['show', `:${n}:${file}`], undefined, true);
+  const [base, ours, theirs] = [1, 2, 3].map(stage);
+  if ([base, ours, theirs].some((v) => v.code !== 0)) return false;
+  if (!onlyInsertsLines(base.out, ours.out) || !onlyInsertsLines(base.out, theirs.out)) return false;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-union-'));
+  try {
+    const names = ['ours', 'base', 'theirs'].map((n) => path.join(dir, n));
+    [ours, base, theirs].forEach((v, i) => fs.writeFileSync(names[i], v.out));
+    const m = exec('git', ['merge-file', '-p', '--union', ...names], undefined, true);
+    if (m.code !== 0) return false;
+    fs.writeFileSync(file, m.out);
+    return true;
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
 /**
  * Runs the generate command as a watched job and lists what it changed against the index: {ok, files (generated
  * files to stage), other (files outside `generated files` it changed), summary}, or {running, elapsedS, idleS} while
@@ -1544,10 +1604,11 @@ async function regenerate(cmd, isGenerated) {
 /**
  * Merges origin/<base> into the feature branch before the push (also with a PR open: no history rewrite, no
  * force-push), so parallel specs meet their conflicts here and not at merge time. Conflicts only in `generated files`
- * are resolved by taking the base's version and running `generate command`, in the same merge commit. Any other
- * conflict, or a failing generate, aborts the merge. With nothing to merge, the generate command still runs and its
+ * are resolved by taking the base's version and running `generate command`, in the same merge commit. Conflicts in
+ * append-only files (CHANGELOG*, `append-only files` in stack.md) where both sides only added lines keep both sides'
+ * lines (`unioned`). Any other conflict, or a failing generate, aborts the merge. With nothing to merge, the generate command still runs and its
  * output is committed. The push-gate reruns the suite on the result. Input: {base?}.
- * Output: {base, merged, upToDate, regenerated, conflict?, files?, generateFailed?, reason?}, plus `again` (and
+ * Output: {base, merged, upToDate, regenerated, unioned?, conflict?, files?, generateFailed?, reason?}, plus `again` (and
  * `running`) while the generate command still runs: the identical call resumes where this one stopped, with the
  * merge still in progress, without a new fetch.
  */
@@ -1572,8 +1633,10 @@ async function syncBase(inp) {
   const isGenerated = generatedMatcher(stack.generatedFiles);
   const res = { base, merged: false, upToDate: false, regenerated: [] };
   const ref = `origin/${base}`;
+  const isAppendOnly = appendOnlyMatcher(stack.appendOnlyFiles);
+  let unioned = resume ? resume.unioned || [] : [];
   const later = (g, conflicts) => {
-    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts });
+    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts, unioned });
     return { ...res, again: true, running: true, elapsedS: g.elapsedS, idleS: g.idleS };
   };
 
@@ -1597,12 +1660,14 @@ async function syncBase(inp) {
     const m = git('merge', '--no-commit', '--no-ff', ref);
     conflicts = pathList(gitOut('diff', '--name-only', '--diff-filter=U'));
     if (m.code !== 0 && !conflicts.length) { abort({}); throw new Error(`git merge ${ref} failed: ${m.err || m.out}`); }
-    const other = conflicts.filter((p) => !isGenerated(p));
+    unioned = conflicts.filter((p) => !isGenerated(p) && isAppendOnly(p) && unionConflict(p));
+    const other = conflicts.filter((p) => !isGenerated(p) && !unioned.includes(p));
     if (other.length) return abort({ conflict: true, files: conflicts, reason: `${ref} conflicts with this branch in ${other.join(', ')}` });
-    if (conflicts.length && !generate) return abort({ conflict: true, files: conflicts, reason: 'only generated files conflict, but stack.md has no generate command' });
-    if (conflicts.length) {
+    const toGenerate = conflicts.filter((p) => !unioned.includes(p));
+    if (toGenerate.length && !generate) return abort({ conflict: true, files: conflicts, reason: 'only generated files conflict, but stack.md has no generate command' });
+    if (toGenerate.length) {
       // The generator rebuilds these files from the merged sources, so either side will do as a starting point.
-      const co = git('checkout', '--theirs', '--', ...conflicts);
+      const co = git('checkout', '--theirs', '--', ...toGenerate);
       if (co.code !== 0) return abort({ conflict: true, files: conflicts, reason: `cannot take ${base}'s version: ${co.err || co.out}` });
     }
   }
@@ -1617,7 +1682,7 @@ async function syncBase(inp) {
   if (stage.length) git('add', '--', ...stage);
   const c = git('commit', '-q', '--no-edit');
   if (c.code !== 0) return abort({ reason: `merge commit failed: ${c.err || c.out}` });
-  return { ...res, merged: true, regenerated };
+  return { ...res, merged: true, regenerated, ...(unioned.length ? { unioned } : {}) };
 }
 
 // ---------- autopilot pre-flight ----------
@@ -1907,7 +1972,27 @@ async function autopilotCheck(inp) {
   return { ok: !checks.some((c) => c.status === 'fail' || c.status === 'running'), parallel, testsNeed: need, checks, ...running };
 }
 
-/** Creates (or reuses) .claude/worktrees/<slug> on branch feature/<slug>. Input: {slug}. */
+const ENV_FILE = /^\.env(\.[\w.-]+)?$/;
+/**
+ * Copies the main checkout's git-ignored env files (`.env`, `.env.local`, also in subdirectories) into the worktree,
+ * where git did not put them: without them the first task stops on a missing DATABASE_URL. A copy, not a link (an
+ * env file is settings, not shared state). Never over an existing file, and not into a directory the worktree lacks.
+ */
+function copyEnvFiles(root, wtPath, sharedPaths) {
+  const ignored = exec('git', ['-C', root, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], undefined, true).out.split('\0').filter(Boolean);
+  const notes = [];
+  for (const p of ignored) {
+    if (p.endsWith('/') || !ENV_FILE.test(path.posix.basename(p))) continue;
+    if (p.startsWith(`${WORKTREES}/`) || sharedPaths.some((q) => p === q || p.startsWith(`${q}/`))) continue;
+    const to = path.join(wtPath, p);
+    if (fs.existsSync(to) || !fs.existsSync(path.dirname(to))) continue;
+    fs.copyFileSync(path.join(root, p), to, fs.constants.COPYFILE_EXCL);
+    notes.push(`copied ${p} from the main checkout`);
+  }
+  return notes;
+}
+
+/** Creates (or reuses) .claude/worktrees/<slug> on branch feature/<slug>. Input: {slug}. Env files come along (copyEnvFiles). */
 function worktree(inp) {
   const slug = checkSlug(inp.slug);
   const root = mainRoot();
@@ -1928,7 +2013,7 @@ function worktree(inp) {
   if (listed) {
     const forgot = forgetSharedLinks(root, abs, removed);
     const linked = linkShared(root, abs, stack.sharedPaths);
-    return { path: abs, branch, created: false, shared: linked.shared, notes: [...forgot, ...forgotElsewhere, ...linked.notes] };
+    return { path: abs, branch, created: false, shared: linked.shared, notes: [...forgot, ...forgotElsewhere, ...linked.notes, ...copyEnvFiles(root, abs, stack.sharedPaths)] };
   }
   if (fs.existsSync(abs)) throw new Error(`${rel} exists but is not a git worktree`);
   const hasBranch = git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0;
@@ -1939,7 +2024,7 @@ function worktree(inp) {
   const open = tasks == null ? undefined : parseTasks(tasks).find((t) => !t.done);
   writeJSON(path.join(abs, STATE), { feature: slug, phase: 'IDLE', task: open ? open.id : '' });
   const linked = linkShared(root, abs, stack.sharedPaths);
-  return { path: abs, branch, created: true, shared: linked.shared, notes: [...forgotElsewhere, ...linked.notes] };
+  return { path: abs, branch, created: true, shared: linked.shared, notes: [...forgotElsewhere, ...linked.notes, ...copyEnvFiles(root, abs, stack.sharedPaths)] };
 }
 
 /**
@@ -2391,7 +2476,9 @@ function predictConflicts(slugs) {
   if (branches.length > MAX_CONFLICT_BRANCHES) return { skipped: `more than ${MAX_CONFLICT_BRANCHES} branches` };
   const stack = readStack();
   const isGenerated = generatedMatcher(stack ? stack.generatedFiles : '');
-  const real = (files) => files.filter((f) => !isGenerated(f));
+  // Append-only files count as no conflict here: sync-base keeps both sides' lines, and aborts if it cannot.
+  const isAppendOnly = appendOnlyMatcher(stack ? stack.appendOnlyFiles : '');
+  const real = (files) => files.filter((f) => !isGenerated(f) && !isAppendOnly(f));
   // The cache holds the paths as git reported them (the generated-files setting can differ per checkout and over
   // time) and never a failed check. Entries of another base or of a branch tip that is gone are dropped.
   const saved = readJSON(CONFLICTS_FILE());
@@ -2999,23 +3086,125 @@ function setAside(inp) {
   return { setAside: true, patch: f, files, ...(left ? { left: left.split('\n') } : {}) };
 }
 
+// One e2e run per repo at a time: the worktrees of a repo share what an e2e suite binds (a fixed port, one e2e
+// database). <git common dir>/tdd-flow/e2e-turn.json names the worktree whose run it is; the owner renews it with
+// every call and removes it when its run ends. A turn not renewed for E2E_TURN_STALE_MS, or of a worktree that is
+// gone, is taken over.
+const E2E_TURN_STALE_MS = envMs('TDD_FLOW_E2E_TURN_STALE_MS', 900000);
+const E2E_TURN_POLL_MS = 2000;
+const e2eTurnFile = () => path.join(commonDir(), 'tdd-flow', 'e2e-turn.json');
+/** Takes or renews the e2e turn for worktree `me`; returns null, or the other worktree's path while it holds the turn. */
+function takeE2eTurn(me) {
+  const file = e2eTurnFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mine = JSON.stringify({ owner: me, at: Date.now() }) + '\n';
+  const cur = readJSON(file);
+  if (cur && cur.owner !== me && Date.now() - cur.at < E2E_TURN_STALE_MS && fs.existsSync(cur.owner)) return cur.owner;
+  if (cur) { writeAtomic(file, mine); return null; }
+  try { fs.writeFileSync(file, mine, { flag: 'wx' }); return null; } catch { return (readJSON(file) || {}).owner || 'another worktree'; }
+}
+function releaseE2eTurn(me) {
+  const cur = readJSON(e2eTurnFile());
+  if (cur && cur.owner === me) fs.rmSync(e2eTurnFile(), { force: true });
+}
+
 /**
  * The full suite from stack.md, run here so a workflow need not trust an agent's report. ran = false: no test command.
  * Input: {phase?, e2e?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
  * e2e: true runs `test command (e2e)` instead (implement-spec, before the push: too slow for the push-gate).
+ * One e2e run per repo at a time (`waiting` with `again` while another worktree's runs); `wrote`: new files the run left that git does not ignore.
  */
 async function suite(inp) {
   if (inp.phase !== undefined) setPhase(inp.phase);
   const stack = readStack();
   const cmd = stack ? (inp.e2e ? stack.testE2e : stack.testAll) : '';
   if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
-  const t = await runTests(cmd);
+  const me = inp.e2e && !isCachedPass(cmd) ? realpath(gitOut('rev-parse', '--show-toplevel')) : '';
+  if (me) {
+    const deadline = Date.now() + CALL_MS;
+    let other = takeE2eTurn(me);
+    while (other && Date.now() + E2E_TURN_POLL_MS < deadline) { await sleep(E2E_TURN_POLL_MS); other = takeE2eTurn(me); }
+    if (other) return { ran: true, pass: false, command: cmd, cached: false, summary: `waiting: ${other} runs the e2e suite`, again: true, running: true, waiting: true, elapsedS: 0, idleS: 0 };
+  }
+  const newFiles = () => (me ? exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], undefined, true).out.split('\0').filter(Boolean) : []);
+  const before = newFiles();
+  const t = await runTestsTwice(cmd);
+  if (me && !t.running) releaseE2eTurn(me);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
-  return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...running };
+  // New files an e2e run leaves behind (a report, traces) that git does not ignore: they change the tree, so its pass is never cached.
+  const wrote = t.running ? [] : newFiles().filter((p) => !before.includes(p) && !p.startsWith('.tdd-flow/'));
+  return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}),
+    ...(wrote.length ? { wrote: wrote.slice(0, 10), wroteCount: wrote.length } : {}), ...running };
+}
+
+const LEFT_OUT_MAX = 50;
+/**
+ * New files no task commit took (a task commit stages new files only in the directories the task touched). Run before
+ * the push: a file a tracked file names (its file name, or its name without the extension as a word of 4+ characters:
+ * a fixture, a class) is needed by the code, so with {commit: true} these go into one commit; the others are only
+ * listed. Secret-looking files and .tdd-flow/ are never taken. More than LEFT_OUT_MAX new files are tool output, not
+ * forgotten sources: nothing is committed. Output: {referenced, other, sha?, tooMany?}.
+ */
+function leftOut(inp) {
+  const z = (...a) => exec('git', a, undefined, true).out.split('\0').filter(Boolean);
+  const files = z('ls-files', '--others', '--exclude-standard', '-z').filter((p) => !p.startsWith('.tdd-flow/') && !SECRET_FILE.test(p));
+  if (files.length > LEFT_OUT_MAX) return { referenced: [], other: files.slice(0, LEFT_OUT_MAX), tooMany: files.length };
+  const named = (word) => git('grep', '-q', '-w', '-F', '-e', word).code === 0;
+  const isReferenced = (p) => {
+    const name = path.posix.basename(p);
+    const stem = name.replace(/\.[^.]+$/, '');
+    return named(name) || (stem.length >= 4 && stem !== name && named(stem));
+  };
+  const referenced = files.filter(isReferenced);
+  const res = { referenced, other: files.filter((p) => !referenced.includes(p)) };
+  if (!inp.commit || !referenced.length) return res;
+  const slug = gitOut('branch', '--show-current').replace(/^feature\//, '');
+  const add = git('add', '--', ...referenced);
+  if (add.code !== 0) throw new Error(`git add failed: ${add.err || add.out}`);
+  const c = git('commit', '-q', '-m', `chore(${slug}): add files the task commits left out\n\n${referenced.join('\n')}`);
+  if (c.code !== 0) { git('reset', '-q', '--', ...referenced); throw new Error(`commit of the left-out files failed: ${c.err || c.out}`); }
+  return { ...res, sha: gitOut('rev-parse', '--short', 'HEAD') };
+}
+
+// The fixer (agents/fixer.md) gets a block before the user does, but not without end: one attempt per block (the same
+// step and reason on the same commit), FIX_ATTEMPTS_MAX per worktree. Kept in <git dir>/tdd-flow/fix-attempts.json.
+const FIX_ATTEMPTS_MAX = 5;
+/**
+ * Asks whether the fixer may try this block, and records the attempt when it may. Input: {step, reason}.
+ * Output: {allowed, attempt (number of this attempt in the worktree), why? (when not allowed)}.
+ */
+function fixAttempt(inp) {
+  const step = String(inp.step || '').trim();
+  const reason = String(inp.reason || '').trim();
+  if (!step || !reason) throw new Error('fix-attempt needs {step, reason}');
+  const file = path.join(gitDir(), 'tdd-flow', 'fix-attempts.json');
+  const attempts = (readJSON(file) || {}).attempts || [];
+  // Numbers (durations, ports, line numbers, pids) differ between two runs of the same failure.
+  const key = crypto.createHash('sha256').update([step.toLowerCase(), reason.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' '), gitOut('rev-parse', 'HEAD')].join('\0')).digest('hex').slice(0, 16);
+  if (attempts.some((a) => a.key === key)) return { allowed: false, attempt: attempts.length, why: 'the fixer already tried this block on this commit' };
+  if (attempts.length >= FIX_ATTEMPTS_MAX) return { allowed: false, attempt: attempts.length, why: `the fixer was used ${FIX_ATTEMPTS_MAX} times in this worktree` };
+  attempts.push({ key, step, reason: reason.slice(0, 500), at: new Date().toISOString() });
+  writeJSON(file, { attempts });
+  return { allowed: true, attempt: attempts.length };
+}
+
+/** True when `command` is in the PASS cache for the working tree as it is now. */
+function isCachedPass(command) {
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const cache = command && top ? testCache(command) : null;
+  const tree = cache ? worktreeHash(top) : '';
+  return !!tree && cache.entries.some((e) => e.key === cache.keyOf(tree));
+}
+
+/** Whether `test command (all)` already passed on the working tree as it is now (the PASS cache). For the push-gate, so the suite the commit step just ran is not run a second time before the push. */
+function testCached() {
+  const stack = readStack();
+  const command = stack && !none(stack.testAll) ? stack.testAll : '';
+  return { command, cached: isCachedPass(command) };
 }
 
 const COMMANDS = {
-  plan, suite, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
 };
