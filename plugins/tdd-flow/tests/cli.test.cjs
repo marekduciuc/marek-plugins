@@ -240,6 +240,27 @@ test('suite runs the stack.md test command and reports a cache hit', () => {
   assert.strictEqual(run(dir, 'suite', {}).result.cached, true);
 });
 
+test('left-out commits new files a tracked file names, lists the others, and never takes a secret or tool output', () => {
+  const { dir, g, write } = trackedRepo();
+  write('src/ImportTest.java', 'class ImportTest { String f = "raynet-sample.json"; RaynetMapper m; String e = ".env.local"; }\n');
+  g('add', '-A');
+  g('commit', '-qm', 'test');
+  g('switch', '-qc', 'feature/12-csv');
+  write('fixtures/raynet-sample.json', '{}\n');
+  write('lib/RaynetMapper.java', 'class RaynetMapper {}\n');
+  write('notes/scratch.txt', 'x\n');
+  write('.env.local', 'KEY=1\n');
+  assert.deepStrictEqual(run(dir, 'left-out', {}).result, { referenced: ['fixtures/raynet-sample.json', 'lib/RaynetMapper.java'], other: ['notes/scratch.txt'] });
+  const r = run(dir, 'left-out', { commit: true }).result;
+  assert.deepStrictEqual([r.referenced.length, r.other], [2, ['notes/scratch.txt']]);
+  assert.match(g('log', '-1', '--format=%s%n%b').toString(), /^chore\(12-csv\): add files the task commits left out\nfixtures\/raynet-sample\.json\nlib\/RaynetMapper\.java/);
+  assert.strictEqual(g('status', '--porcelain').toString(), '?? .env.local\n?? notes/\n');
+  assert.deepStrictEqual(run(dir, 'left-out', { commit: true }).result, { referenced: [], other: ['notes/scratch.txt'] });
+  for (let i = 0; i < 51; i++) write(`out/RaynetMapper${i}.log`, 'x\n');
+  const many = run(dir, 'left-out', { commit: true }).result;
+  assert.deepStrictEqual([many.referenced, many.tooMany, many.sha], [[], 52, undefined]);
+});
+
 test('suite with e2e runs the stack.md e2e command, cached apart from the full suite, and ran false without one', () => {
   const { dir, write } = repo();
   assert.deepStrictEqual(run(dir, 'suite', { e2e: true }).result,

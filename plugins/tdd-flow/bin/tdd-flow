@@ -3075,6 +3075,35 @@ async function suite(inp) {
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...running };
 }
 
+const LEFT_OUT_MAX = 50;
+/**
+ * New files no task commit took (a task commit stages new files only in the directories the task touched). Run before
+ * the push: a file a tracked file names (its file name, or its name without the extension as a word of 4+ characters:
+ * a fixture, a class) is needed by the code, so with {commit: true} these go into one commit; the others are only
+ * listed. Secret-looking files and .tdd-flow/ are never taken. More than LEFT_OUT_MAX new files are tool output, not
+ * forgotten sources: nothing is committed. Output: {referenced, other, sha?, tooMany?}.
+ */
+function leftOut(inp) {
+  const z = (...a) => exec('git', a, undefined, true).out.split('\0').filter(Boolean);
+  const files = z('ls-files', '--others', '--exclude-standard', '-z').filter((p) => !p.startsWith('.tdd-flow/') && !SECRET_FILE.test(p));
+  if (files.length > LEFT_OUT_MAX) return { referenced: [], other: files.slice(0, LEFT_OUT_MAX), tooMany: files.length };
+  const named = (word) => git('grep', '-q', '-w', '-F', '-e', word).code === 0;
+  const isReferenced = (p) => {
+    const name = path.posix.basename(p);
+    const stem = name.replace(/\.[^.]+$/, '');
+    return named(name) || (stem.length >= 4 && stem !== name && named(stem));
+  };
+  const referenced = files.filter(isReferenced);
+  const res = { referenced, other: files.filter((p) => !referenced.includes(p)) };
+  if (!inp.commit || !referenced.length) return res;
+  const slug = gitOut('branch', '--show-current').replace(/^feature\//, '');
+  const add = git('add', '--', ...referenced);
+  if (add.code !== 0) throw new Error(`git add failed: ${add.err || add.out}`);
+  const c = git('commit', '-q', '-m', `chore(${slug}): add files the task commits left out\n\n${referenced.join('\n')}`);
+  if (c.code !== 0) { git('reset', '-q', '--', ...referenced); throw new Error(`commit of the left-out files failed: ${c.err || c.out}`); }
+  return { ...res, sha: gitOut('rev-parse', '--short', 'HEAD') };
+}
+
 /** Whether `test command (all)` already passed on the working tree as it is now (the PASS cache). For the push-gate, so the suite the commit step just ran is not run a second time before the push. */
 function testCached() {
   const stack = readStack();
@@ -3086,7 +3115,7 @@ function testCached() {
 }
 
 const COMMANDS = {
-  plan, suite, 'test-cached': testCached, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, 'left-out': leftOut, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
 };
