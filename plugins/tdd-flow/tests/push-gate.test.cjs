@@ -123,3 +123,20 @@ test('push-gate blocks a command that skips the git hooks, unless the gate is of
   assert.strictEqual((await run('git commit -m "x"')).code, 0);
   assert.strictEqual((await run('git commit --no-verify -m "x"', { ...env, TDD_FLOW_PUSH_GATE: 'off' })).code, 0);
 });
+
+test('push-gate does not run the stack test command again when the tdd-flow CLI passed it on the same files', async () => {
+  const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gate-mark-')), 'runs');
+  const dir = repo(`test command (all): node -e "require('fs').appendFileSync(process.env.MARK, 'x')"\n`);
+  const runs = () => (fs.existsSync(mark) ? fs.readFileSync(mark, 'utf8').length : 0);
+  const e = { ...env, MARK: mark };
+  const cli = path.join(__dirname, '..', 'bin', 'tdd-flow');
+  execFileSync(process.execPath, [cli, 'test'], { cwd: dir, env: e, stdio: 'pipe' });
+  assert.strictEqual(runs(), 1);
+  assert.strictEqual((await push(dir, e)).code, 0);
+  assert.strictEqual(runs(), 1);
+  // Other files, other tree: the gate runs the suite itself.
+  fs.writeFileSync(path.join(dir, 'src.txt'), 'y\n');
+  execFileSync('git', ['commit', '-qam', 'change'], { cwd: dir, stdio: 'pipe' });
+  assert.strictEqual((await push(dir, e)).code, 0);
+  assert.strictEqual(runs(), 2);
+});

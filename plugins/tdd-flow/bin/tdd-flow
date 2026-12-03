@@ -3075,8 +3075,18 @@ async function suite(inp) {
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...running };
 }
 
+/** Whether `test command (all)` already passed on the working tree as it is now (the PASS cache). For the push-gate, so the suite the commit step just ran is not run a second time before the push. */
+function testCached() {
+  const stack = readStack();
+  const command = stack && !none(stack.testAll) ? stack.testAll : '';
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const cache = command && top ? testCache(command) : null;
+  const tree = cache ? worktreeHash(top) : '';
+  return { command, cached: !!tree && cache.entries.some((e) => e.key === cache.keyOf(tree)) };
+}
+
 const COMMANDS = {
-  plan, suite, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
 };
