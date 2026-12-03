@@ -305,7 +305,7 @@ function readStack() {
     testsNeed: needs.need, testsNeedInferred: needs.inferred, sharedPaths: shared.paths, sharedPathErrors: shared.errors,
     language: get('language(s)'), testAll: get('test command (all)', true), testSingle: get('test command (single file / filter)', true),
     testE2e: get('test command (e2e)', true), lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
-    baseline: get('baseline test run'), generate: get('generate command', true), generatedFiles: get('generated files'),
+    baseline: get('baseline test run'), generate: get('generate command', true), generatedFiles: get('generated files'), appendOnlyFiles: get('append-only files'),
     devServer: get('dev server command', true), devUrl: get('dev server url'),
   };
 }
@@ -1522,6 +1522,40 @@ function generatedMatcher(list) {
 }
 const pathList = (out) => out.split('\n').map((l) => l.trim()).filter(Boolean);
 
+/** Files that only grow, so two branches that each add lines do not really conflict: CHANGELOG* and stack.md `append-only files`. */
+function appendOnlyMatcher(list) {
+  const listed = generatedMatcher(list);
+  return (file) => /^CHANGELOG[^/]*$/i.test(path.posix.basename(file)) || listed(file);
+}
+
+/** True when `side` is `base` with lines inserted and none changed or removed. */
+function onlyInsertsLines(base, side) {
+  const want = base.split('\n');
+  let i = 0;
+  for (const line of side.split('\n')) if (i < want.length && line === want[i]) i++;
+  return i === want.length;
+}
+
+/**
+ * Resolves a merge conflict in an append-only file by keeping the added lines of both sides (ours first). Only when
+ * all three versions are in the index and each side only inserted lines; returns false and leaves the file otherwise.
+ */
+function unionConflict(file) {
+  const stage = (n) => exec('git', ['show', `:${n}:${file}`], undefined, true);
+  const [base, ours, theirs] = [1, 2, 3].map(stage);
+  if ([base, ours, theirs].some((v) => v.code !== 0)) return false;
+  if (!onlyInsertsLines(base.out, ours.out) || !onlyInsertsLines(base.out, theirs.out)) return false;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-union-'));
+  try {
+    const names = ['ours', 'base', 'theirs'].map((n) => path.join(dir, n));
+    [ours, base, theirs].forEach((v, i) => fs.writeFileSync(names[i], v.out));
+    const m = exec('git', ['merge-file', '-p', '--union', ...names], undefined, true);
+    if (m.code !== 0) return false;
+    fs.writeFileSync(file, m.out);
+    return true;
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
 /**
  * Runs the generate command as a watched job and lists what it changed against the index: {ok, files (generated
  * files to stage), other (files outside `generated files` it changed), summary}, or {running, elapsedS, idleS} while
@@ -1544,10 +1578,11 @@ async function regenerate(cmd, isGenerated) {
 /**
  * Merges origin/<base> into the feature branch before the push (also with a PR open: no history rewrite, no
  * force-push), so parallel specs meet their conflicts here and not at merge time. Conflicts only in `generated files`
- * are resolved by taking the base's version and running `generate command`, in the same merge commit. Any other
- * conflict, or a failing generate, aborts the merge. With nothing to merge, the generate command still runs and its
+ * are resolved by taking the base's version and running `generate command`, in the same merge commit. Conflicts in
+ * append-only files (CHANGELOG*, `append-only files` in stack.md) where both sides only added lines keep both sides'
+ * lines (`unioned`). Any other conflict, or a failing generate, aborts the merge. With nothing to merge, the generate command still runs and its
  * output is committed. The push-gate reruns the suite on the result. Input: {base?}.
- * Output: {base, merged, upToDate, regenerated, conflict?, files?, generateFailed?, reason?}, plus `again` (and
+ * Output: {base, merged, upToDate, regenerated, unioned?, conflict?, files?, generateFailed?, reason?}, plus `again` (and
  * `running`) while the generate command still runs: the identical call resumes where this one stopped, with the
  * merge still in progress, without a new fetch.
  */
@@ -1572,8 +1607,10 @@ async function syncBase(inp) {
   const isGenerated = generatedMatcher(stack.generatedFiles);
   const res = { base, merged: false, upToDate: false, regenerated: [] };
   const ref = `origin/${base}`;
+  const isAppendOnly = appendOnlyMatcher(stack.appendOnlyFiles);
+  let unioned = resume ? resume.unioned || [] : [];
   const later = (g, conflicts) => {
-    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts });
+    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts, unioned });
     return { ...res, again: true, running: true, elapsedS: g.elapsedS, idleS: g.idleS };
   };
 
@@ -1597,12 +1634,14 @@ async function syncBase(inp) {
     const m = git('merge', '--no-commit', '--no-ff', ref);
     conflicts = pathList(gitOut('diff', '--name-only', '--diff-filter=U'));
     if (m.code !== 0 && !conflicts.length) { abort({}); throw new Error(`git merge ${ref} failed: ${m.err || m.out}`); }
-    const other = conflicts.filter((p) => !isGenerated(p));
+    unioned = conflicts.filter((p) => !isGenerated(p) && isAppendOnly(p) && unionConflict(p));
+    const other = conflicts.filter((p) => !isGenerated(p) && !unioned.includes(p));
     if (other.length) return abort({ conflict: true, files: conflicts, reason: `${ref} conflicts with this branch in ${other.join(', ')}` });
-    if (conflicts.length && !generate) return abort({ conflict: true, files: conflicts, reason: 'only generated files conflict, but stack.md has no generate command' });
-    if (conflicts.length) {
+    const toGenerate = conflicts.filter((p) => !unioned.includes(p));
+    if (toGenerate.length && !generate) return abort({ conflict: true, files: conflicts, reason: 'only generated files conflict, but stack.md has no generate command' });
+    if (toGenerate.length) {
       // The generator rebuilds these files from the merged sources, so either side will do as a starting point.
-      const co = git('checkout', '--theirs', '--', ...conflicts);
+      const co = git('checkout', '--theirs', '--', ...toGenerate);
       if (co.code !== 0) return abort({ conflict: true, files: conflicts, reason: `cannot take ${base}'s version: ${co.err || co.out}` });
     }
   }
@@ -1617,7 +1656,7 @@ async function syncBase(inp) {
   if (stage.length) git('add', '--', ...stage);
   const c = git('commit', '-q', '--no-edit');
   if (c.code !== 0) return abort({ reason: `merge commit failed: ${c.err || c.out}` });
-  return { ...res, merged: true, regenerated };
+  return { ...res, merged: true, regenerated, ...(unioned.length ? { unioned } : {}) };
 }
 
 // ---------- autopilot pre-flight ----------
@@ -2391,7 +2430,9 @@ function predictConflicts(slugs) {
   if (branches.length > MAX_CONFLICT_BRANCHES) return { skipped: `more than ${MAX_CONFLICT_BRANCHES} branches` };
   const stack = readStack();
   const isGenerated = generatedMatcher(stack ? stack.generatedFiles : '');
-  const real = (files) => files.filter((f) => !isGenerated(f));
+  // Append-only files count as no conflict here: sync-base keeps both sides' lines, and aborts if it cannot.
+  const isAppendOnly = appendOnlyMatcher(stack ? stack.appendOnlyFiles : '');
+  const real = (files) => files.filter((f) => !isGenerated(f) && !isAppendOnly(f));
   // The cache holds the paths as git reported them (the generated-files setting can differ per checkout and over
   // time) and never a failed check. Entries of another base or of a branch tip that is gone are dropped.
   const saved = readJSON(CONFLICTS_FILE());

@@ -45,6 +45,7 @@ test file pattern & location:
 production source roots:
 generate command:   (command that rebuilds the generated files from the sources, from the repo root, or `none`)
 generated files:    (comma-separated paths or globs that command writes and that are committed, e.g. `apps/backend/openapi.json`, or `none`)
+append-only files:  (comma-separated paths or globs of committed files that only get lines added, besides `CHANGELOG*`, which always counts, e.g. `docs/decisions.md`, or `none`) `tdd-flow sync-base` keeps both sides' added lines when two branches conflict in them
 tests need:         (none | docker (...) | database (...) | services (...)) what the tests use outside the repo, e.g. `docker (Testcontainers)`, `database (local PostgreSQL)`
 shared paths:       (comma-separated repo paths without backticks or notes, or `none`) every git-ignored path in the repo that holds local state a service or command started from a git worktree would use and that must be the same as in the main checkout, whatever the technology: a database data directory a compose file with a fixed name mounts (`./storage/postgres:/var/lib/...`, resolved against the compose file's directory), a SQLite file the app opens by a relative path, an uploads or media directory. Not build output, dependency directories or caches. Every worktree links these paths to the main checkout
 dev server command: (command that serves the UI locally for a browser, from the repo root, e.g. `npm --prefix apps/web run dev`, or `none` when the repo has no UI)

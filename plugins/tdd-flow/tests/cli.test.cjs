@@ -1673,8 +1673,9 @@ function syncRepo(generate = true) {
     r.g('add', '-A', '--', ...Object.keys(files));
     r.g('commit', '-qm', msg);
   };
+  const onBaseAfterPull = (files) => { og('pull', '-q', 'origin', 'main'); onBase(files); };
   const parents = () => r.g('log', '-1', '--format=%P').toString().trim().split(' ').length;
-  return { ...r, onBase, commitHere, parents, head: () => r.g('rev-parse', 'HEAD').toString().trim() };
+  return { ...r, onBase, onBaseAfterPull, commitHere, parents, head: () => r.g('rev-parse', 'HEAD').toString().trim() };
 }
 
 test('sync-base merges a moved base, and leaves an up-to-date branch alone', () => {
@@ -1701,6 +1702,40 @@ test('sync-base aborts on a conflict outside the generated files', () => {
   assert.strictEqual(s.head(), head);
   assert.strictEqual(s.read('src/a.txt'), 'mine\n');
   assert.strictEqual(s.g('status', '--porcelain', '--untracked-files=no').toString(), '');
+});
+
+test('sync-base keeps both sides of a CHANGELOG and of a listed append-only file when each side only added lines', () => {
+  const s = syncRepo(false);
+  s.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\nappend-only files: docs/log.txt\n');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n', 'docs/log.txt': 'one\n' }, 'seed');
+  s.g('push', '-q', 'origin', 'HEAD:main');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- mine\n- old\n', 'docs/log.txt': 'one\nmine\n' });
+  s.onBaseAfterPull({ 'CHANGELOG.md': '# Changelog\n\n- theirs\n- old\n', 'docs/log.txt': 'one\ntheirs\n' });
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual(r, { base: 'main', merged: true, upToDate: false, regenerated: [], unioned: ['CHANGELOG.md', 'docs/log.txt'] });
+  assert.strictEqual(s.read('CHANGELOG.md'), '# Changelog\n\n- mine\n- theirs\n- old\n');
+  assert.strictEqual(s.read('docs/log.txt'), 'one\nmine\ntheirs\n');
+  assert.deepStrictEqual([s.parents(), s.g('status', '--porcelain', '--untracked-files=no').toString()], [2, '']);
+});
+
+test('sync-base does not union a CHANGELOG whose line one side changed, a deleted one, or one next to a real conflict', () => {
+  for (const [mine, theirs, alsoConflict] of [
+    ['# Changelog\n\n- old, reworded\n', '# Changelog\n\n- theirs\n- old\n', false],
+    [null, '# Changelog\n\n- theirs\n- old\n', false],
+    ['# Changelog\n\n- mine\n- old\n', '# Changelog\n\n- theirs\n- old\n', true],
+  ]) {
+    const s = syncRepo(false);
+    s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n' }, 'seed');
+    s.g('push', '-q', 'origin', 'HEAD:main');
+    if (mine === null) { s.g('rm', '-q', 'CHANGELOG.md'); s.g('commit', '-qm', 'drop'); } else s.commitHere({ 'CHANGELOG.md': mine });
+    if (alsoConflict) s.commitHere({ 'src/a.txt': 'mine\n' });
+    s.onBaseAfterPull({ 'CHANGELOG.md': theirs, ...(alsoConflict ? { 'src/a.txt': 'theirs\n' } : {}) });
+    const head = s.head();
+    const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+    assert.deepStrictEqual([r.conflict, r.merged, r.unioned], [true, false, undefined]);
+    assert.match(r.reason, alsoConflict ? /in src\/a\.txt$/ : /in CHANGELOG\.md$/);
+    assert.deepStrictEqual([s.head(), s.g('status', '--porcelain', '--untracked-files=no').toString()], [head, '']);
+  }
 });
 
 test('sync-base resolves a conflict in a generated file by regenerating it in the merge commit', () => {
