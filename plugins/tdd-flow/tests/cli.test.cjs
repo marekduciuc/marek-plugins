@@ -240,6 +240,25 @@ test('suite runs the stack.md test command and reports a cache hit', () => {
   assert.strictEqual(run(dir, 'suite', {}).result.cached, true);
 });
 
+test('suite runs a red suite once more: a pass is kept as flaky, a second failure counts, and it is not run a third time', () => {
+  const { dir, write } = repo();
+  const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-flaky-')), 'runs');
+  const runs = () => (fs.existsSync(mark) ? fs.readFileSync(mark, 'utf8').length : 0);
+  const stack = (passFrom) => write('.tdd-flow/stack.md', `test command (all): \`node -e "const fs=require('fs'),f=process.env.MARK;fs.appendFileSync(f,'x');if(fs.readFileSync(f,'utf8').length<${passFrom}){console.log('lock timeout');process.exit(1)}"\`\ndefault branch: main\n`);
+  stack(2);
+  const r = run(dir, 'suite', {}, { MARK: mark }).result;
+  assert.deepStrictEqual([r.pass, r.flaky, runs()], [true, 'lock timeout', 2]);
+  const kept = run(dir, 'flaky', {}).result.runs;
+  assert.deepStrictEqual([kept.length, kept[0].summary], [1, 'lock timeout']);
+  fs.rmSync(mark);
+  stack(99);
+  const red = run(dir, 'suite', {}, { MARK: mark }).result;
+  assert.deepStrictEqual([red.pass, red.flaky, runs()], [false, undefined, 2]);
+  assert.strictEqual(run(dir, 'flaky', {}).result.runs.length, 1);
+  assert.strictEqual(run(dir, 'suite', {}, { MARK: mark }).result.pass, false);
+  assert.strictEqual(runs(), 4);
+});
+
 test('left-out commits new files a tracked file names, lists the others, and never takes a secret or tool output', () => {
   const { dir, g, write } = trackedRepo();
   write('src/ImportTest.java', 'class ImportTest { String f = "raynet-sample.json"; RaynetMapper m; String e = ".env.local"; }\n');

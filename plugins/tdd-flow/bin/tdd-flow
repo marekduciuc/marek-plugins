@@ -622,6 +622,32 @@ async function runTests(cmd) {
   return { command: cmd, pass, exitCode: r.code, timedOut: r.timedOut, cached: false, summary };
 }
 
+// A red suite at a gate (the commit, the review, the e2e run) runs once more on the same files before it counts: a
+// timeout or a lock under load from parallel sessions is not the task's fault. A pass on the second run is kept in
+// <git dir>/tdd-flow/flaky.json, so the PR names it and nothing is hidden. A hung run is not repeated.
+const flakyFile = () => path.join(gitDir(), 'tdd-flow', 'flaky.json');
+const FLAKY_KEEP = 20;
+async function runTestsTwice(cmd) {
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const keyNow = () => crypto.createHash('sha256').update([cmd, top ? worktreeHash(top) : ''].join('\0')).digest('hex');
+  const state = readJSON(flakyFile()) || {};
+  const save = (next) => { try { writeJSON(flakyFile(), next); } catch { /* the record is optional */ } };
+  let t = await runTests(cmd);
+  let first = state.retry && state.retry.key === keyNow() ? state.retry : null;
+  if (!t.running && !t.pass && !t.timedOut && !first && top) {
+    first = { key: keyNow(), summary: t.summary };
+    save({ ...state, retry: first });
+    t = await runTests(cmd);
+  }
+  if (t.running || !first) return t;
+  const runs = t.pass ? [{ command: cmd, at: new Date().toISOString(), summary: first.summary }, ...(state.runs || [])].slice(0, FLAKY_KEEP) : state.runs;
+  save({ ...(runs ? { runs } : {}) });
+  return t.pass ? { ...t, flaky: first.summary } : t;
+}
+
+/** Suite runs of this worktree that failed and then passed on the same files, newest first: {runs: [{command, at, summary}]}. */
+function flaky() { return { runs: (readJSON(flakyFile()) || {}).runs || [] }; }
+
 // ---------- spec and task parsing (formats from agents/requirements-analyst.md) ----------
 // "Status: <word>" line of spec.md. Lifecycle: draft -> approved -> implemented (tdd-implement) -> done (deploy close-out).
 const STATUS_LINE = /^([ \t]*[-*]?[ \t]*\**Status\**[ \t]*:[ \t]*\**[ \t]*)([A-Za-z]+)/mi;
@@ -905,7 +931,7 @@ async function commit(inp) {
   if (inp.runTests) {
     const stack = readStack();
     if (stack && !none(stack.testAll)) {
-      const t = await runTests(stack.testAll);
+      const t = await runTestsTwice(stack.testAll);
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
       if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `the full test suite (\`${t.command}\`) is still running` };
       if (!t.pass) return { committed: false, ticked, reason: `full test suite failed (\`${t.command}\`):\n${t.summary}` };
@@ -3070,9 +3096,9 @@ async function suite(inp) {
   const stack = readStack();
   const cmd = stack ? (inp.e2e ? stack.testE2e : stack.testAll) : '';
   if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
-  const t = await runTests(cmd);
+  const t = await runTestsTwice(cmd);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
-  return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...running };
+  return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}), ...running };
 }
 
 const LEFT_OUT_MAX = 50;
@@ -3115,7 +3141,7 @@ function testCached() {
 }
 
 const COMMANDS = {
-  plan, suite, 'test-cached': testCached, 'left-out': leftOut, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
 };

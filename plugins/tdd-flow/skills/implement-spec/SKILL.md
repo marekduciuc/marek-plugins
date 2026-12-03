@@ -188,6 +188,7 @@ Nit and Pre-existing findings are not fixed; they go into the PR body.
    - **Decisions reused**: each question answered from an earlier decision (question, answer, source spec and Q id), if any
    - **Decisions made by the session**: each plan question you decided yourself (Q id, question, answer, the options not taken and why), if any, so the reviewer can overrule them before the merge
    - **Code review**: counts per tag; what the fix round fixed; Nit and Pre-existing findings as a list; findings dropped or set aside, with the reason
+   - **Flaky suite runs**: each entry of `runs` from `tdd-flow flaky` (pass `{}` on stdin): the command, the time and the first lines of `summary`. These suite runs failed and passed when run again on the same files. Leave the section out when `runs` is empty
    - **Not verified here**: the `unverified` list from step 1 (verify commands and browser checks that could not run), if any
    - **Notes received**: every note read in step 1, word for word, and what you did about each, if any
    - **Session use**: the line printed by `node "${CLAUDE_PLUGIN_ROOT}/skills/review-run/scripts/transcript.cjs" cost <this session's transcript file>` (find the file with `transcript.cjs locate <slug>`; take the newest transcript). It gives shares of tokens, not money. Leave the section out if the command fails
