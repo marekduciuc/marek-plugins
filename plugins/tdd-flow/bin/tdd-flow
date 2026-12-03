@@ -3166,6 +3166,28 @@ function leftOut(inp) {
   return { ...res, sha: gitOut('rev-parse', '--short', 'HEAD') };
 }
 
+// The fixer (agents/fixer.md) gets a block before the user does, but not without end: one attempt per block (the same
+// step and reason on the same commit), FIX_ATTEMPTS_MAX per worktree. Kept in <git dir>/tdd-flow/fix-attempts.json.
+const FIX_ATTEMPTS_MAX = 5;
+/**
+ * Asks whether the fixer may try this block, and records the attempt when it may. Input: {step, reason}.
+ * Output: {allowed, attempt (number of this attempt in the worktree), why? (when not allowed)}.
+ */
+function fixAttempt(inp) {
+  const step = String(inp.step || '').trim();
+  const reason = String(inp.reason || '').trim();
+  if (!step || !reason) throw new Error('fix-attempt needs {step, reason}');
+  const file = path.join(gitDir(), 'tdd-flow', 'fix-attempts.json');
+  const attempts = (readJSON(file) || {}).attempts || [];
+  // Numbers (durations, ports, line numbers, pids) differ between two runs of the same failure.
+  const key = crypto.createHash('sha256').update([step.toLowerCase(), reason.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' '), gitOut('rev-parse', 'HEAD')].join('\0')).digest('hex').slice(0, 16);
+  if (attempts.some((a) => a.key === key)) return { allowed: false, attempt: attempts.length, why: 'the fixer already tried this block on this commit' };
+  if (attempts.length >= FIX_ATTEMPTS_MAX) return { allowed: false, attempt: attempts.length, why: `the fixer was used ${FIX_ATTEMPTS_MAX} times in this worktree` };
+  attempts.push({ key, step, reason: reason.slice(0, 500), at: new Date().toISOString() });
+  writeJSON(file, { attempts });
+  return { allowed: true, attempt: attempts.length };
+}
+
 /** True when `command` is in the PASS cache for the working tree as it is now. */
 function isCachedPass(command) {
   const top = gitOut('rev-parse', '--show-toplevel');
@@ -3182,7 +3204,7 @@ function testCached() {
 }
 
 const COMMANDS = {
-  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
 };

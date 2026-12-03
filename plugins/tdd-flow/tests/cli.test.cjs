@@ -275,6 +275,21 @@ test('suite with e2e waits while another worktree holds the e2e turn, takes a st
   assert.deepStrictEqual([r.pass, r.wrote, r.wroteCount, fs.existsSync(turn)], [true, ['report.html'], 1, false]);
 });
 
+test('fix-attempt allows one try per block on a commit and five per worktree', () => {
+  const { dir, g, write } = repo();
+  const ask = (step, reason) => run(dir, 'fix-attempt', { step, reason });
+  assert.deepStrictEqual(ask('T-3 GREEN', 'full suite failed: lock timeout after 30 s').result, { allowed: true, attempt: 1 });
+  const again = ask('T-3 green', 'full suite failed:  lock timeout after 45 s').result;
+  assert.deepStrictEqual([again.allowed, again.why], [false, 'the fixer already tried this block on this commit']);
+  write('src/x.txt', 'x\n');
+  g('add', '-A');
+  g('commit', '-qm', 'next');
+  assert.strictEqual(ask('T-3 GREEN', 'full suite failed: lock timeout after 30 s').result.allowed, true);
+  for (const n of [3, 4, 5]) assert.deepStrictEqual(ask(`step ${n}`, 'other').result, { allowed: true, attempt: n });
+  assert.deepStrictEqual(ask('step six', 'other').result, { allowed: false, attempt: 5, why: 'the fixer was used 5 times in this worktree' });
+  assert.match(ask('', 'x').error, /needs \{step, reason\}/);
+});
+
 test('left-out commits new files a tracked file names, lists the others, and never takes a secret or tool output', () => {
   const { dir, g, write } = trackedRepo();
   write('src/ImportTest.java', 'class ImportTest { String f = "raynet-sample.json"; RaynetMapper m; String e = ".env.local"; }\n');

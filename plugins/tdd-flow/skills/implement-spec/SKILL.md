@@ -20,7 +20,22 @@ tdd-flow run-report <<'TDD_FLOW_JSON'
 TDD_FLOW_JSON
 ```
 
-**Report blocked and stop** means: run `run-report` with `status: "blocked"` and a short `details` (step, reason, what the user must do), print the same in your reply, and end.
+**Report blocked and stop** means: first give the block to the fixer (below); if that does not get the run going again, run `run-report` with `status: "blocked"` and a short `details` (step, reason, what the user must do, and the fixer's `cause` when there is one), print the same in your reply, and end.
+
+**The fixer first.** A block goes to the `tdd-flow:fixer` agent before it goes to the user, so the run does not stop for something that can be repaired in the worktree. Not for: a decision for the user, a PR that is already `MERGED`, and "not in the spec's worktree".
+
+1. Ask whether the fixer may try (one attempt per block on a commit, five per worktree):
+   ```bash
+   tdd-flow fix-attempt <<'TDD_FLOW_JSON'
+   {"step": "<task and phase, or the skill step>", "reason": "<the reason as reported, first line>"}
+   TDD_FLOW_JSON
+   ```
+   `allowed: false` → report blocked as above, with `why`.
+2. Dispatch the `tdd-flow:fixer` agent with the Agent tool, `model: "fable"` and `effort: "high"` (this skill asks for both), and a prompt that gives the slug, the base branch, the step and the full reason. Wait for its report.
+3. By its `status`:
+   - `fixed` → run the step it names in `resume` again and go on from there. Keep `cause` and `changes` for the PR body (**Fixed during the run**).
+   - `decision` → **report a decision** with its `user` text.
+   - `blocked`, or no usable report → report blocked with its `cause` and `user` text.
 
 **Reuse an earlier decision first.** Before you report a decision, check whether the repo already made it:
 1. Run `tdd-flow decisions` with `{"slug": "<slug>"}`. It lists the `## Resolved questions` of every other spec (`slug`, `title`, `id`, `question`, `answer`, `date`, `where`), from the newest copy of each.
@@ -190,6 +205,7 @@ Nit and Pre-existing findings are not fixed; they go into the PR body.
    - **Decisions reused**: each question answered from an earlier decision (question, answer, source spec and Q id), if any
    - **Decisions made by the session**: each plan question you decided yourself (Q id, question, answer, the options not taken and why), if any, so the reviewer can overrule them before the merge
    - **Code review**: counts per tag; what the fix round fixed; Nit and Pre-existing findings as a list; findings dropped or set aside, with the reason
+   - **Fixed during the run**: each block the fixer repaired (step, `cause`, `changes`), if any
    - **Flaky suite runs**: each entry of `runs` from `tdd-flow flaky` (pass `{}` on stdin): the command, the time and the first lines of `summary`. These suite runs failed and passed when run again on the same files. Leave the section out when `runs` is empty
    - **Not verified here**: the `unverified` list from step 1 (verify commands and browser checks that could not run), if any
    - **Notes received**: every note read in step 1, word for word, and what you did about each, if any
