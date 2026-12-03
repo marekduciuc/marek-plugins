@@ -2116,6 +2116,15 @@ test('suite with phase REVIEW leaves REVIEW in state.json, and status shows it a
   assert.strictEqual(run(t.dir, 'status', {}, env).result.rows[0].phase, 'review');
 });
 
+test('tdd-implement takes an implemented spec from the planning agent as it does from the CLI plan', () => {
+  const wf = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8');
+  assert.match(wf, /approved = true if it is "approved" or "implemented"/);
+  assert.match(wf, /if \(!plan\.approved && plan\.status !== 'implemented' && !opt\.force\) throw/);
+  const { dir, write } = repo();
+  write('.tdd-flow/features/12-csv/spec.md', SPEC.replace('Status: approved', 'Status: implemented'));
+  assert.strictEqual(run(dir, 'plan', { feature: '12-csv' }).result.approved, true);
+});
+
 test('the agents set the phase through tdd-flow phase, and the workflow passes phase REVIEW to suite', () => {
   const agents = path.join(__dirname, '..', 'agents');
   const calls = (f) => [...fs.readFileSync(path.join(agents, f), 'utf8').matchAll(/tdd-flow phase <<'TDD_FLOW_JSON'\n\s*\{"phase": "([A-Z]+)"\}\n\s*TDD_FLOW_JSON/g)].map((m) => m[1]);
