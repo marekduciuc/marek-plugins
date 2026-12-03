@@ -2694,7 +2694,7 @@ test('note and notes: a note is delivered once, to the spec it was written for',
  * open-session against a fake `ps` (the given lines) and a fake `osascript` that logs `<app> <focus|open> <arg>` and
  * prints "focused" for a focus call of `focused` ("<app> <tty>"). `apps`: the bundles in the Applications folder.
  */
-function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], termProgram = '', osascriptBody = '' } = {}) {
+function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], termProgram = '', osascriptBody = '', sessions = [] } = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-open-'));
   const appsDir = path.join(d, 'Applications');
   for (const a of apps) fs.mkdirSync(path.join(appsDir, a), { recursive: true });
@@ -2706,9 +2706,25 @@ function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], 
     `echo "$app $kind $3" >> '${log}'`,
     `if [ "$kind" = focus ] && [ "$app $3" = '${focused}' ]; then echo focused; elif [ "$kind" = open ]; then echo opened; fi`,
   ].join('\n'));
-  const out = run(d, 'open-session', input, { TDD_FLOW_PS_BIN: ps, TDD_FLOW_OSASCRIPT_BIN: osascript, TDD_FLOW_APPS_DIRS: appsDir, TERM_PROGRAM: termProgram });
+  const out = run(d, 'open-session', input, { TDD_FLOW_PS_BIN: ps, TDD_FLOW_OSASCRIPT_BIN: osascript, TDD_FLOW_APPS_DIRS: appsDir, TERM_PROGRAM: termProgram, ...fakeClaude(sessions) });
   return { out, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
 }
+
+test('the attach command uses the id when another session name contains the name, and open-session finds a tab under either ref', () => {
+  const { dir } = trackedRepo();
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-new' });
+  run(dir, 'run-report', { slug: 'b', status: 'running', session: 's-b' });
+  const sessions = fakeClaude([
+    { id: 's-old', kind: 'background', name: 'web-on-api-105', state: 'stopped' },
+    { id: 's-new', kind: 'background', name: 'web-on-api', state: 'working' },
+    { id: 's-b', kind: 'background', name: 'csv-export-flow', state: 'working' },
+  ]);
+  const r = run(dir, 'runs-wait', { slugs: ['a', 'b'], maxMinutes: 0.005 }, sessions).result;
+  assert.deepStrictEqual(r.running, [{ slug: 'a', attach: 'claude attach s-new' }, { slug: 'b', attach: 'claude attach csv-export-flow' }]);
+  const { out } = openSession({ attach: 'claude attach s-new' },
+    { psLines: ['ttys004  claude attach web-on-api'], focused: 'iTerm /dev/ttys004', sessions: [{ id: 's-new', name: 'web-on-api' }] });
+  assert.deepStrictEqual(out.result, { attach: 'claude attach s-new', app: 'iTerm', action: 'focused' });
+});
 
 test('open-session refuses anything but "claude attach <ref>", before running ps or osascript', () => {
   for (const attach of [undefined, 'claude attach', 'claude attach a b', 'claude attach x; rm -rf ~', 'claude attach "x"', 'ls']) {
