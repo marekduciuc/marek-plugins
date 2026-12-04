@@ -65,6 +65,6 @@ The base branch is the default branch from `.tdd-flow/stack.md`, else `git symbo
 
 **Rules:**
 
-- Each Bash call starts at the repo root, and a `cd` lasts only until the end of that call. For a command in a subdirectory use a subshell `(cd apps/web && ...)` or a tool flag (`npm --prefix`, `mvn -f`, `git -C`).
+- Each Bash call starts at the repo root, and a `cd` lasts only until the end of that call. For a command in a subdirectory use a subshell `(cd apps/web && ...)` or a tool flag (`npm --prefix`, `mvn -f`, `git -C`). In a git command write every path out, never through a shell variable or `$(...)` (`W=<path>; git -C $W commit`): a git guard hook cannot check such a command and asks for approval, and an unattended run then waits for the user.
 - Never force-push to shared branches, never bypass branch protection, never skip hooks with `--no-verify`.
 - If a required CLI is missing or not authenticated, stop and say exactly which command the user should run.

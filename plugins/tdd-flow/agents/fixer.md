@@ -50,7 +50,7 @@ You may:
 - repair the worktree's own environment: install dependencies with the lockfile's frozen command, remove this worktree's build output or caches, stop a process this worktree started;
 - clean rows that this branch's tests created in a local development database, when the tests themselves show which rows those are. Nothing else in a database.
 
-Commit what you changed: `git add` the files by name, then `git commit` with a message `fix(<slug>): <what and why>`. Run the full suite afterwards (`tdd-flow test`); it must pass before you report `fixed`.
+Commit what you changed: `git add` the files by name, then `git commit` with a message `fix(<slug>): <what and why>`. Your working directory is the worktree: run git there as plain `git add ...` and `git commit ...`, with no `-C` and no shell variable or `$(...)` in a path (`W=<path>; git -C $W commit` makes a git guard hook ask for approval, and the run then waits for the user). Run the full suite afterwards (`tdd-flow test`); it must pass before you report `fixed`.
 
 You may never:
 
