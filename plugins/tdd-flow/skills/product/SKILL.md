@@ -76,7 +76,7 @@ Show a short summary of the design in chat.
 
 1. Backend skeleton: Spring Boot with the Maven wrapper, Flyway, health endpoint, OpenAPI, tests, CI job. Reference `apps/backend`.
 2. Web skeleton: Next, React, Tailwind, shadcn with the `DESIGN.md` tokens as the theme, Vitest, Playwright, CI job. Reference `apps/web`.
-3. `compose.yaml` with PostgreSQL (and what the app needs locally), `CLAUDE.md`, `.tdd-flow/stack.md` (test commands, dev server command, default branch). Reference `compose.yaml`, `CLAUDE.md`, `.tdd-flow/stack.md`.
+3. `compose.yaml` with PostgreSQL (and what the app needs locally), `CLAUDE.md`, `.tdd-flow/stack.md` (test commands, dev server command, default branch). No port literal anywhere: every port is a variable whose default comes from the project's block (`tdd-flow ports` with `{"write": true}` assigns it and writes `dev ports` into `stack.md`: web = base, backend = base+10, database = base+20, other services from base+30). Reference `compose.yaml`, `CLAUDE.md`, `.tdd-flow/stack.md`.
 4. Auth, only when the brief has users (ask the owner).
 
 Deviations from symple-crm decided in the conversation go into Foundation's scope decisions.

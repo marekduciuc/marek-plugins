@@ -3125,3 +3125,58 @@ test('decisions: an answer settled from the code is no precedent, and answer-dec
   g('commit', '-qm', 'spec');
   assert.deepStrictEqual(run(dir, 'decisions', {}).result.decisions.filter((x) => x.slug === 'a-export').map((x) => x.id), ['Q-2']);
 });
+
+test('ports gives each project its own block, the same one to its worktrees, and writes the stack line once', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-'));
+  const file = path.join(home, '.claude', 'dev-ports.json');
+  const env = { HOME: home };
+  const a = repo();
+  const b = repo();
+  const first = run(a.dir, 'ports', {}, env).result;
+  assert.deepStrictEqual([first.base, first.end, first.web, first.backend, first.database, first.services, first.assigned],
+    [10100, 10199, 10100, 10110, 10120, 10130, true]);
+  assert.strictEqual(first.name, path.basename(a.dir));
+  assert.deepStrictEqual([run(b.dir, 'ports', {}, env).result.base, run(a.dir, 'ports', {}, env).result.assigned], [10200, false]);
+
+  const wt = path.join(fs.realpathSync(os.tmpdir()), `tdd-flow-ports-wt-${process.pid}`);
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  assert.deepStrictEqual([run(wt, 'ports', {}, env).result.base, Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).projects).length], [10100, 2]);
+  a.g('worktree', 'remove', '--force', wt);
+
+  assert.strictEqual(run(a.dir, 'ports', { write: true }, env).result.wrote, true);
+  assert.match(a.read('.tdd-flow/stack.md'), /\ndev ports: 10100-10199 \(web 10100, backend 10110, database 10120, other services from 10130\)\n$/);
+  assert.strictEqual(run(a.dir, 'ports', { write: true }, env).result.wrote, false);
+  assert.strictEqual(a.read('.tdd-flow/stack.md').match(/dev ports:/g).length, 1);
+  b.write('.tdd-flow/stack.md', 'dev ports:  (filled by tdd-flow ports)\ndefault branch: main\n');
+  run(b.dir, 'ports', { write: true }, env);
+  assert.match(b.read('.tdd-flow/stack.md'), /^dev ports: 10200-10299 .*\ndefault branch: main\n$/);
+});
+
+test('ports reuses a freed block, refuses a full range and never writes over a broken file', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-'));
+  const file = path.join(home, '.claude', 'dev-ports.json');
+  const env = { HOME: home };
+  const { dir } = repo();
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, JSON.stringify({ version: 1, first: 10100, blockSize: 100, projects: { '/gone/a': { name: 'a', base: 10100 }, '/gone/c': { name: 'c', base: 10300 } } }));
+  assert.strictEqual(run(dir, 'ports', {}, env).result.base, 10200);
+
+  fs.writeFileSync(file, JSON.stringify({ version: 1, first: 49000, blockSize: 100, projects: { '/gone/a': { name: 'a', base: 49000 } } }));
+  assert.match(run(dir, 'ports', {}, env).error, /no free port block below 49152/);
+
+  fs.writeFileSync(file, '{broken');
+  assert.match(run(dir, 'ports', {}, env).error, /not valid JSON/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '{broken');
+});
+
+test('suite with e2e takes no turn when stack.md says e2e isolated: yes', () => {
+  const { dir, write } = repo();
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `node -e 0`\ne2e isolated: yes\ndefault branch: main\n');
+  const turn = path.join(dir, '.git', 'tdd-flow', 'e2e-turn.json');
+  fs.mkdirSync(path.dirname(turn), { recursive: true });
+  const held = JSON.stringify({ owner: os.tmpdir(), at: Date.now() });
+  fs.writeFileSync(turn, held);
+  const r = run(dir, 'suite', { e2e: true }, { TDD_FLOW_CALL_MS: '300' }).result;
+  assert.deepStrictEqual([r.ran, r.pass, r.waiting], [true, true, undefined]);
+  assert.strictEqual(fs.readFileSync(turn, 'utf8'), held);
+});

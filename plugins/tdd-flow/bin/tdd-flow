@@ -202,8 +202,9 @@ function readSharedRecord() {
  * deletes the lines tdd-flow added for paths no longer declared (never a line it did not add). Without a record (the
  * first call, or 0.29.0 before) every declared path counts as added by tdd-flow. Returns the removed paths.
  */
+/** Parallel `worktree` calls (the autopilot starts several specs) change the exclude file and the record under one lock. */
 function syncSharedExcludes(declared, wanted) {
-  return withExcludeLock(() => syncSharedExcludesLocked(declared, wanted));
+  return withLock(path.join(commonDir(), 'tdd-flow', 'exclude.lock'), () => syncSharedExcludesLocked(declared, wanted));
 }
 
 const LOCK_STALE_MS = 60000; // a lock this old was left by a call that died
@@ -218,14 +219,12 @@ function isLockStale(file) {
 }
 
 /**
- * Runs `fn` while holding <git common dir>/tdd-flow/exclude.lock (it holds the caller's pid): parallel `worktree`
- * calls (the autopilot starts several specs) read, change and write the exclude file and the record one after the
- * other. Waits for a held lock (TDD_FLOW_LOCK_WAIT_MS, default 5 s). A stale lock is taken over by renaming it away,
- * which only one caller can do; if the renamed file turns out to be a live lock created meanwhile, it is put back.
- * The lock is removed only by the call that holds it.
+ * Runs `fn` while holding the lock file `lock` (it holds the caller's pid), so parallel calls read, change and write
+ * one after the other. Waits for a held lock (TDD_FLOW_LOCK_WAIT_MS, default 5 s). A stale lock is taken over by
+ * renaming it away, which only one caller can do; if the renamed file turns out to be a live lock created meanwhile,
+ * it is put back. The lock is removed only by the call that holds it.
  */
-function withExcludeLock(fn) {
-  const lock = path.join(commonDir(), 'tdd-flow', 'exclude.lock');
+function withLock(lock, fn) {
   const mine = String(process.pid);
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   const end = Date.now() + envMs('TDD_FLOW_LOCK_WAIT_MS', 5000);
@@ -306,7 +305,7 @@ function readStack() {
     language: get('language(s)'), testAll: get('test command (all)', true), testSingle: get('test command (single file / filter)', true),
     testE2e: get('test command (e2e)', true), lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
     baseline: get('baseline test run'), generate: get('generate command', true), generatedFiles: get('generated files'), appendOnlyFiles: get('append-only files'),
-    devServer: get('dev server command', true), devUrl: get('dev server url'),
+    devServer: get('dev server command', true), devUrl: get('dev server url'), e2eIsolated: /^yes\b/i.test(get('e2e isolated')),
   };
 }
 
@@ -2977,6 +2976,71 @@ function cleanup() {
   return { removed, kept, notes };
 }
 
+// ---------- dev ports ----------
+// A block of ports per project for apps started by hand, in one file per machine. A project is its main checkout, so
+// its worktrees share the block. Blocks end below PORTS_LIMIT: from there up the system and Docker pick free ports
+// for test runs, so a test run never takes a port of a block, even while the app is not running.
+const PORTS_FIRST = 10100;
+const PORTS_BLOCK = 100;
+const PORTS_LIMIT = 49152;
+const portsFile = () => path.join(os.homedir(), '.claude', 'dev-ports.json');
+const DEV_PORTS_LINE = /^[-*]?[ \t]*dev ports[ \t]*:[ \t]*(.*)$/mi;
+
+/** The registry, an empty one when the file is missing. A file that is there but unreadable is an error: writing over it would lose other projects' blocks. */
+function readPorts(file) {
+  const txt = read(file);
+  if (txt == null) return { version: 1, first: PORTS_FIRST, blockSize: PORTS_BLOCK, projects: {} };
+  let reg;
+  try { reg = JSON.parse(txt); } catch (e) { throw new Error(`${file} is not valid JSON (${e.message}); repair or remove it`); }
+  if (!reg || typeof reg.projects !== 'object' || !reg.projects) throw new Error(`${file} has no "projects" object; repair or remove it`);
+  return reg;
+}
+
+/**
+ * The port block of the current project; assigns the first free block when it has none. Input: {write?} - true also
+ * writes the `dev ports:` line into .tdd-flow/stack.md when the file lacks it. Output: {name, base, end, web,
+ * backend, database, services, assigned, file, wrote?}: web = base, backend = base+10, database = base+20, other
+ * services from base+30. Runs in the main checkout or a worktree. A project that moved gets a new block, and the
+ * block of a deleted project stays taken until its entry is deleted from the file by hand: a checkout on a disk
+ * that is not mounted looks deleted too.
+ */
+function ports(inp) {
+  if (!gitOut('rev-parse', '--show-toplevel')) throw new Error('not inside a git repository');
+  const root = realpath(mainCheckout());
+  const file = portsFile();
+  let entry = readPorts(file).projects[root];
+  const assigned = !entry;
+  if (!entry) {
+    entry = withLock(`${file}.lock`, () => {
+      const reg = readPorts(file);
+      if (reg.projects[root]) return reg.projects[root];
+      const first = Number.isInteger(reg.first) ? reg.first : PORTS_FIRST;
+      const size = Number.isInteger(reg.blockSize) && reg.blockSize > 0 ? reg.blockSize : PORTS_BLOCK;
+      const taken = new Set(Object.values(reg.projects).map((p) => p.base));
+      let base = first;
+      while (taken.has(base)) base += size;
+      if (base + size > PORTS_LIMIT) throw new Error(`no free port block below ${PORTS_LIMIT} in ${file}; delete the entries of projects that are gone`);
+      reg.projects[root] = { name: path.basename(root), base };
+      writeAtomic(file, JSON.stringify(reg, null, 2) + '\n');
+      return reg.projects[root];
+    });
+  }
+  const size = readPorts(file).blockSize || PORTS_BLOCK;
+  const { base } = entry;
+  const out = { name: entry.name, base, end: base + size - 1, web: base, backend: base + 10, database: base + 20, services: base + 30, assigned, file };
+  if (inp.write) {
+    const stackFile = '.tdd-flow/stack.md';
+    const txt = read(stackFile);
+    const m = txt == null ? null : txt.match(DEV_PORTS_LINE);
+    out.wrote = txt != null && !(m && m[1].trim() && !m[1].trim().startsWith('('));
+    if (out.wrote) {
+      const line = `dev ports: ${base}-${out.end} (web ${out.web}, backend ${out.backend}, database ${out.database}, other services from ${out.services})`;
+      fs.writeFileSync(stackFile, m ? txt.replace(DEV_PORTS_LINE, line) : txt.replace(/\n?$/, `\n${line}\n`));
+    }
+  }
+  return out;
+}
+
 // ---------- simplify ----------
 const posInt = (v, d) => (Number.isInteger(v) && v > 0 ? v : d);
 // Scan targets for the simplifier: tracked source files, no tests (they are read as context), no generated, vendored
@@ -3207,7 +3271,8 @@ function releaseE2eTurn(me) {
  * The full suite from stack.md, run here so a workflow need not trust an agent's report. ran = false: no test command.
  * Input: {phase?, e2e?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
  * e2e: true runs `test command (e2e)` instead (implement-spec, before the push: too slow for the push-gate).
- * One e2e run per repo at a time (`waiting` with `again` while another worktree's runs); `wrote`: new files the run left that git does not ignore.
+ * One e2e run per repo at a time (`waiting` with `again` while another worktree's runs), unless stack.md says
+ * `e2e isolated: yes`; `wrote`: new files the run left that git does not ignore.
  */
 async function suite(inp) {
   if (inp.phase !== undefined) setPhase(inp.phase);
@@ -3215,7 +3280,9 @@ async function suite(inp) {
   const cmd = stack ? (inp.e2e ? stack.testE2e : stack.testAll) : '';
   if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
   const me = inp.e2e && !isCachedPass(cmd) ? realpath(gitOut('rev-parse', '--show-toplevel')) : '';
-  if (me) {
+  // `e2e isolated: yes` in stack.md: the suite starts its own stack on free ports, so the worktrees need no turns.
+  const turn = me && !stack.e2eIsolated;
+  if (turn) {
     const deadline = Date.now() + CALL_MS;
     let other = takeE2eTurn(me);
     while (other && Date.now() + E2E_TURN_POLL_MS < deadline) { await sleep(E2E_TURN_POLL_MS); other = takeE2eTurn(me); }
@@ -3224,7 +3291,7 @@ async function suite(inp) {
   const newFiles = () => (me ? exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], undefined, true).out.split('\0').filter(Boolean) : []);
   const before = newFiles();
   const t = await runTestsTwice(cmd);
-  if (me && !t.running) releaseE2eTurn(me);
+  if (turn && !t.running) releaseE2eTurn(me);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
   // New files an e2e run leaves behind (a report, traces) that git does not ignore: they change the tree, so its pass is never cached.
   const wrote = t.running ? [] : newFiles().filter((p) => !before.includes(p) && !p.startsWith('.tdd-flow/'));
@@ -3762,7 +3829,7 @@ function githubPlan(inp) {
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
 async function main(argv) {
