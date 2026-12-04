@@ -6,6 +6,7 @@ Personal Claude Code plugin marketplace.
 |---|---|
 | [tdd-flow](plugins/tdd-flow/README.md) | End-to-end dev pipeline on dynamic workflows: requirements analysis, TDD implementation, documentation, CI/CD deployment |
 | [session-id](plugins/session-id/README.md) | A row above the prompt with the session id and a button that copies it |
+| [git-guard](plugins/git-guard/README.md) | Asks before risky git, gh and publish commands; denies force-push and reset --hard |
 
 ## Install
 
@@ -15,6 +16,7 @@ In Claude Code:
 /plugin marketplace add marekduciuc/marek-plugins
 /plugin install tdd-flow@marek-plugins
 /plugin install session-id@marek-plugins
+/plugin install git-guard@marek-plugins
 ```
 
 From a local clone:
