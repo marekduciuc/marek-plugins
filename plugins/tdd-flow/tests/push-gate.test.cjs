@@ -113,6 +113,40 @@ test('skipsHooks finds --no-verify and its short and indirect forms, and ignores
     "git commit -F- <<'END-MSG'\ntext\ngit commit -n\nEND-MSG", 'git commit-tree -n', 'npm test -- -n']) assert.strictEqual(gate.skipsHooks(ok), '', ok);
 });
 
+test('changesHeadBeforePush finds a commit or branch change before the push in the same command', () => {
+  const approve = 'set -e\nD=.tdd-flow/features/65-x\nsed -i \'\' \'s/draft/approved/\' $D/spec.md\ngit switch -c chore/approve-spec-65\ngit add $D/spec.md\n' +
+    'git commit -q -m "chore(tdd-flow): approve spec 65\n\nCo-Authored-By: X <x@example.com>"\ngit status --porcelain\ngit push -q -u origin chore/approve-spec-65 2>&1 | tail -2';
+  const moves = [
+    ['git commit -m x && git push', 'git commit'], [approve, 'git switch'], ['git switch -c x; git push -u origin x', 'git switch'],
+    ['git merge main && git push', 'git merge'], ['git commit -m x && gh pr create --fill', 'git commit'], ['git pull --rebase && git push', 'git pull'],
+    ['git stash && git push && git stash pop', 'git stash'], ['if git commit -m x; then git push; fi', 'git commit'],
+    ['git -C app commit -qm x && git -C app push', 'git commit'], ['(cd app && git checkout main && git push)', 'git checkout'],
+    ['git commit -F - <<EOF\nmessage\nEOF\ngit push', 'git commit'], ['git reset --soft HEAD~1 && git push', 'git reset'],
+  ];
+  for (const [cmd, sub] of moves) assert.strictEqual(gate.changesHeadBeforePush(cmd), sub, cmd);
+  for (const ok of ['git push && gh pr create --fill', 'git add a && git push', 'git commit -m "then git push"', 'git push; git commit -m x',
+    'git commit -m x && git push --dry-run', 'git commit -m x && git push -d origin old', 'git commit -m x', 'git push -u origin feature/x',
+    "git push && gh pr create --body-file - <<'EOF'\ngit commit -m x\nEOF", "gh pr create --body 'run `git commit` first'", 'echo git commit && git push',
+    'git log --grep=commit && git push', 'git status; git push']) assert.strictEqual(gate.changesHeadBeforePush(ok), '', ok);
+});
+
+test('push-gate sends a push that follows a commit in the same command back, without running a check', async () => {
+  const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gate-mark-')), 'runs');
+  const dir = repo(`test command (all): node -e "require('fs').appendFileSync(process.env.MARK, 'x')"\n`);
+  const e = { ...env, MARK: mark };
+  const run = (command, e2 = e) => gate.main(JSON.stringify({ tool_input: { command }, cwd: dir }), e2);
+  const r = await run('git switch -c docs/x && git commit -qm x && git push -u origin docs/x');
+  assert.strictEqual(r.code, 2);
+  assert.match(r.stderr, /BLOCKED by tdd-flow push-gate: `git switch` runs earlier in the same command.*separate command, after this one/);
+  assert.strictEqual(fs.existsSync(mark), false);
+  // A skipped hook is reported first; with the gate off nothing is checked.
+  assert.match((await run('git commit -n -m x && git push')).stderr, /skips the repo's git hooks/);
+  assert.strictEqual((await run('git commit -qm x && git push', { ...e, TDD_FLOW_PUSH_GATE: 'off' })).code, 0);
+  // The push alone runs the checks.
+  assert.strictEqual((await run('git push -u origin docs/x')).code, 0);
+  assert.strictEqual(fs.readFileSync(mark, 'utf8'), 'x');
+});
+
 test('push-gate blocks a command that skips the git hooks, unless the gate is off', async () => {
   const dir = repo(null);
   const run = (command, e = env) => gate.main(JSON.stringify({ tool_input: { command }, cwd: dir }), e);

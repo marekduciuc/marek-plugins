@@ -67,7 +67,10 @@ function pieces(cmd) {
 }
 
 // A git command at the start of a segment (after `(`, shell keywords such as `then`, and VAR=value words), its global options, then the subcommand.
-const GIT_CMD_RE = /^[\s({]*(?:(?:then|do|else|time|command|exec|!)\s+)*((?:[A-Za-z_]\w*=\S*\s+)*)(?:\S*\/)?git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)\s+(commit|push|merge|rebase|am|cherry-pick)(?![\w-])(.*)$/;
+const GIT_PREFIX = String.raw`^[\s({]*(?:(?:if|while|until|then|do|else|time|command|exec|!)\s+)*((?:[A-Za-z_]\w*=\S*\s+)*)(?:\S*\/)?git((?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*)\s+`;
+const GIT_CMD_RE = new RegExp(String.raw`${GIT_PREFIX}(commit|push|merge|rebase|am|cherry-pick)(?![\w-])(.*)$`);
+// Subcommands after which HEAD, the branch or the working tree is not what the hook saw before the command ran.
+const HEAD_CMD_RE = new RegExp(String.raw`${GIT_PREFIX}(commit|switch|checkout|merge|rebase|pull|cherry-pick|revert|am|reset|stash)(?![\w-])`);
 const TAKES_VALUE_SHORT = 'mFCct'; // `git commit` short options whose value is the next word
 const ATTACHED_VALUE_SHORT = 'uS'; // ... and those whose value is the rest of the same word (-uno)
 const TAKES_VALUE_LONG = /^--(message|file|author|date|template|reuse-message|reedit-message|fixup|squash|cleanup|trailer|pathspec-from-file)$/;
@@ -103,6 +106,25 @@ function skipsHooks(cmd) {
           if (TAKES_VALUE_SHORT.includes(ch)) { if (t.endsWith(ch)) i++; break; }
         }
       }
+    }
+  }
+  return '';
+}
+
+/**
+ * The git command (`git commit`, `git switch`, ...) that runs before a push or `gh pr create` in the same shell
+ * command, or '' when there is none. A hook runs before the whole command: the checks would run on the state before
+ * that commit or branch change, not on what is pushed (a docs-only commit made in the same command is not seen, so
+ * the full suite runs for it). Scanned like skipsHooks; a dry-run or delete push does not count.
+ */
+function changesHeadBeforePush(cmd) {
+  const plain = dropHeredocs(cmd).replace(/'[^']*'/g, "''");
+  for (const piece of pieces(plain)) {
+    let moved = '';
+    for (const seg of piece.split(/[;&|\n]+/)) {
+      if (moved && PUSH_RE.test(seg) && !publishesNothing(seg)) return moved;
+      const m = moved ? null : seg.match(HEAD_CMD_RE);
+      if (m) moved = `git ${m[3]}`;
     }
   }
   return '';
@@ -219,6 +241,8 @@ async function main(input, env = process.env) {
   if (!targets.length) return res;
   // A plain force push is denied by the global git guard anyway; don't make the user wait for the suite.
   if (targets.some((t) => GIT_PUSH_RE.test(t.seg) && /\s(--force|-f)(\s|$)/.test(t.seg))) return res;
+  const moved = changesHeadBeforePush(cmd);
+  if (moved) return block(`\`${moved}\` runs earlier in the same command, so the checks would run on the state before it, not on what is pushed. Run the push (and \`gh pr create\`) as a separate command, after this one.`);
 
   const runEnv = { ...env, CI: 'true' }; // one-shot mode for watch-by-default runners (vitest, jest)
   const git = (c, dir) => { try { return execSync(c, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000, env: runEnv }).trim(); } catch { return ''; } };
@@ -296,4 +320,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, pushTargets, skipsHooks, publishesNothing, detectChecks, stackField, stackTestCommand, runCheck };
+module.exports = { main, pushTargets, skipsHooks, changesHeadBeforePush, publishesNothing, detectChecks, stackField, stackTestCommand, runCheck };
