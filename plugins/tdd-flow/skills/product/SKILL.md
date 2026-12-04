@@ -144,7 +144,7 @@ Then stop.
 
 - Write to GitHub (repo, issues, push) before the owner approved the breakdown in chat.
 - Ask a question only in a dialog or a file, or two questions in one message.
-- Choose a stack: the backend is Java Spring Boot (Maven wrapper, PostgreSQL, Flyway), the web the symple-crm stack (Next, React, shadcn/Radix, Tailwind, Vitest, Playwright), in `apps/backend`, `apps/web`, `compose.yaml`.
+- Choose a stack: the backend is Java Spring Boot (Maven wrapper, PostgreSQL, Flyway with timestamp versions `V<yyyyMMddHHmmss>__<what>.sql` and `spring.flyway.out-of-order: true`, so parallel specs never pick the same version), the web the symple-crm stack (Next, React, shadcn/Radix, Tailwind, Vitest, Playwright), in `apps/backend`, `apps/web`, `compose.yaml`.
 - Pick colours yourself, or generate application code or mockup images.
 - Ask business questions (market, YC, fundraising) or build a founder profile.
 - Run `analyze-requirements` for the children yourself.
