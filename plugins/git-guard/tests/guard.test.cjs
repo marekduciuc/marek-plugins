@@ -1,0 +1,178 @@
+// Tests for hooks/scripts/guard-git-publish.cjs: what passes, what asks the user, what is denied, and what is
+// sent back to the agent to rewrite.
+'use strict'
+const test = require('node:test')
+const assert = require('node:assert')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { execFileSync, spawnSync } = require('child_process')
+
+const SCRIPT = path.join(__dirname, '..', 'hooks', 'scripts', 'guard-git-publish.cjs')
+const { analyse, decide } = require(SCRIPT)
+
+delete process.env.GIT_DIR
+delete process.env.GIT_WORK_TREE
+
+/** A git repo with one commit on `main`; with `branch`, checked out on that branch. Path without symlinks. */
+function repo(branch) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-guard-')))
+  const g = (...a) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' })
+  g('init', '-q', '-b', 'main')
+  g('config', 'user.email', 't@example.com')
+  g('config', 'user.name', 'T')
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'x\n')
+  g('add', 'a.txt')
+  g('commit', '-qm', 'init')
+  if (branch) g('switch', '-qc', branch)
+  return dir
+}
+
+const M = repo()
+const F = repo('feature/x')
+fs.mkdirSync(path.join(F, 'apps'))
+test.after(() => { for (const d of [M, F]) fs.rmSync(d, { recursive: true, force: true }) })
+
+/** Checks a table of [expected decision, cwd, command]. */
+function table(cases) {
+  for (const [expected, cwd, command] of cases) {
+    const r = analyse(command, cwd)
+    assert.strictEqual(r.decision, expected, `${command}\n  -> ${r.decision}: ${r.reason}`)
+  }
+}
+
+test('plain commands on a feature branch pass, on the default branch ask', () => {
+  table([
+    ['none', F, 'git commit -m x'],
+    ['none', F, 'git add a.txt && git commit -q -m x'],
+    ['none', M, `git -C ${F} commit -m x`],
+    ['none', M, `cd ${F} && git commit -m x`],
+    ['none', F, 'git push -u origin feature/x'],
+    ['none', F, 'ls -la'],
+    ['ask', M, 'git commit -m x'],
+    ['ask', F, `git -C ${M} commit -m x`],
+    ['ask', F, 'git push origin main'],
+    ['ask', F, 'git tag v1.0.0'],
+    ['ask', F, 'gh pr merge 5 --squash'],
+    ['ask', F, 'git commit --no-verify -m x'],
+    ['ask', F, 'GIT_DIR=/tmp/x git commit -m x'],
+    ['ask', M, 'git merge feature/x'],
+    ['ask', F, 'npm publish'],
+  ])
+})
+
+test('force-push and reset --hard are denied', () => {
+  table([
+    ['deny', F, 'git push --force'],
+    ['deny', F, 'git push -f origin feature/x'],
+    ['deny', F, 'git push origin +feature/x'],
+    ['deny', F, 'git reset --hard HEAD~1'],
+    ['deny', M, `W=${F}; git -C $W push --force`],
+  ])
+})
+
+test('a path variable set at the start of the command is resolved', () => {
+  table([
+    ['none', F, `W=${F}; git -C $W add a.txt && git -C $W commit -q -F - <<'EOF'\nsubject\n\nbody\nEOF\ngit -C $W log -1`],
+    ['none', M, `W=${F}; git -C $W commit -m x`],
+    ['none', M, `W=${F}; git -C "\${W}" commit -m x`],
+    ['none', M, `W=${F}\ncd $W && git commit -m x`],
+    ['none', M, `W=${F}; (cd $W/apps && git commit -m x)`],
+    ['ask', F, `W=${M}; git -C $W commit -m x`],
+    ['ask', M, `W=${F}; git -C $W push origin main`],
+  ])
+})
+
+test('a variable the guard cannot trust is sent back to rewrite', () => {
+  table([
+    ['rewrite', F, 'git -C $W commit -m x'],
+    ['rewrite', M, `true && W=${F}; git -C $W commit -m x`],
+    ['rewrite', M, `(W=${F}); git -C $W commit -m x`],
+    ['rewrite', M, `W=${F} true; git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; W=${M}; git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; W=$(pwd); git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; read W; git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; unset W; git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; cd '$W'; git commit -m x`],
+    ['rewrite', M, `PWD=${F}; cd ${M}; git -C $PWD commit -m x`],
+    ['rewrite', M, `W=${F}; IFS=/; git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; source ./x.sh; git -C $W commit -m x`],
+    ['rewrite', M, `W=${F}; eval "$Z"; git -C $W commit -m x`],
+    ['rewrite', M, `W="${F} commit"; git -C $W push`],
+    ['rewrite', M, `W=${F}; bash <<'EOF'\ngit -C $W commit -m x\nEOF`],
+    ['rewrite', M, `W=${F}; git -C $WX commit -m x`],
+  ])
+})
+
+test('other commands the guard cannot read are sent back to rewrite', () => {
+  table([
+    ['rewrite', F, 'bash -c "git commit -m x"'],
+    ['rewrite', F, '/usr/bin/git commit -m x'],
+    ['rewrite', M, 'git switch -c feature/y && git commit -m x'],
+    ['rewrite', F, 'git push origin "$BRANCH"'],
+    ['rewrite', F, 'cd - && git commit -m x'],
+    ['rewrite', F, 'eval "git commit -m x"'],
+  ])
+})
+
+test('a wrapper with no direct form asks the user', () => {
+  table([
+    ['ask', F, 'bash ./scripts/git-release.sh'],
+    ['ask', F, 'sudo npm i -g x'],
+    ['ask', F, 'xargs git add'],
+  ])
+})
+
+test('a literal absolute path makes the repo known again', () => {
+  table([
+    ['none', M, `cd "$X" && git -C ${F} commit -m x`],
+    ['ask', F, `cd "$X" && git -C ${M} commit -m x`],
+    ['none', M, `cd "$X"; cd ${F} && git commit -m x`],
+    ['rewrite', F, 'cd "$X" && git -C apps commit -m x'],
+    // -C applies to one git command only: the next one runs in the working directory again.
+    ['none', F, 'git -C $X status; git commit -m x'],
+    ['ask', M, `git -C ${F} status; git commit -m x`],
+  ])
+})
+
+test('a broken event is not let through unchecked', () => {
+  const r = spawnSync('node', [SCRIPT], { input: '{not json', encoding: 'utf8' })
+  assert.strictEqual(r.status, 0)
+  const out = JSON.parse(r.stdout).hookSpecificOutput
+  assert.strictEqual(out.permissionDecision, 'ask')
+  assert.match(out.permissionDecisionReason, /check itself failed/)
+})
+
+test('a deny outranks a rewrite, and a rewrite outranks an ask', () => {
+  assert.strictEqual(analyse('git -C $W commit -m x; git push --force', F).decision, 'deny')
+  assert.strictEqual(analyse('git -C $W commit -m x; gh pr merge 5', F).decision, 'rewrite')
+})
+
+test('the answer: ask asks, deny and rewrite deny, and a rewrite says how', () => {
+  assert.strictEqual(decide('git commit -m x', F), null)
+
+  const ask = decide('git commit -m x', M).hookSpecificOutput
+  assert.strictEqual(ask.permissionDecision, 'ask')
+  assert.match(ask.permissionDecisionReason, /default branch "main".*user's approval/)
+
+  const deny = decide('git push --force', F).hookSpecificOutput
+  assert.strictEqual(deny.permissionDecision, 'deny')
+  assert.doesNotMatch(deny.permissionDecisionReason, /run it again/)
+
+  const rewrite = decide('git -C $W commit -m x', F).hookSpecificOutput
+  assert.strictEqual(rewrite.permissionDecision, 'deny')
+  assert.match(rewrite.permissionDecisionReason, /cannot tell which repo.*literal absolute path.*run it again.*not put the command into a script/)
+
+  const split = decide('git switch -c feature/y && git commit -m x', M).hookSpecificOutput
+  assert.match(split.permissionDecisionReason, /separate command/)
+})
+
+test('as a hook it reads the event from stdin and prints the answer', () => {
+  const run = (command, cwd) => spawnSync('node', [SCRIPT], { input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd }), encoding: 'utf8' })
+  const silent = run('git commit -m x', F)
+  assert.strictEqual(silent.status, 0)
+  assert.strictEqual(silent.stdout, '')
+  const asked = run('git commit -m x', M)
+  assert.strictEqual(asked.status, 0)
+  assert.strictEqual(JSON.parse(asked.stdout).hookSpecificOutput.permissionDecision, 'ask')
+})

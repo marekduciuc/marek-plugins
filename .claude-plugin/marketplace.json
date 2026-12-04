@@ -23,6 +23,15 @@
       "author": { "name": "Marek Duciuc" },
       "license": "MIT",
       "keywords": ["session", "clipboard"]
+    },
+    {
+      "name": "git-guard",
+      "source": "./plugins/git-guard",
+      "description": "Asks before Claude commits, merges or pushes on the default branch, tags, releases or publishes; never lets it force-push or reset --hard.",
+      "version": "0.1.0",
+      "author": { "name": "Marek Duciuc" },
+      "license": "MIT",
+      "keywords": ["git", "hooks", "safety"]
     }
   ]
 }

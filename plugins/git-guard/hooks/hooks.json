@@ -1,0 +1,19 @@
+{
+  "description": "guard-git-publish: checks every Bash command for risky git, gh and publish actions. Default branch, merges, tags, releases and publishing ask the user; force-push and reset --hard are denied; a command the guard cannot read is denied with an instruction how to rewrite it.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-git-publish.cjs\"",
+            "timeout": 10,
+            "onFailure": "block",
+            "statusMessage": "git-guard: checking git/publish command"
+          }
+        ]
+      }
+    ]
+  }
+}
