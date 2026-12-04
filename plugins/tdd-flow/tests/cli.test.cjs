@@ -1313,13 +1313,13 @@ test('commit with includeDeletions also commits tracked files the agent did not 
 });
 
 /** The shared cli() helper of a workflow, run against scripted script-runner replies (null = agent failed). */
-function cliWithReplies(replies) {
+function cliWithReplies(replies, args) {
   const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8');
   const block = src.match(/\/\/ Deterministic steps[\s\S]*?\nasync function cli\([\s\S]*?\n}\n/)[0];
-  const labels = [];
-  const fakeRun = async (prompt, opts) => { labels.push(opts.label); return replies.shift(); };
-  const cli = new Function('str', 'run', 'log', 'A', 'M', `${block}\nreturn cli;`)({ type: 'string' }, fakeRun, () => {}, (n) => n, { light: 'haiku', worker: 'sonnet' });
-  return { cli, labels };
+  const labels = [], prompts = [];
+  const fakeRun = async (prompt, opts) => { labels.push(opts.label); prompts.push(prompt); return replies.shift(); };
+  const cli = new Function('str', 'run', 'log', 'A', 'M', 'args', `${block}\nreturn cli;`)({ type: 'string' }, fakeRun, () => {}, (n) => n, { light: 'haiku', worker: 'sonnet' }, args);
+  return { cli, labels, prompts };
 }
 const COMMIT_SCHEMA = { type: 'object', properties: { committed: { type: 'boolean' }, unexpected: { type: 'array' } } };
 
@@ -1329,6 +1329,37 @@ test('cli() relays the saved output again when the relay drops the result', asyn
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.result.committed, true);
   assert.deepStrictEqual(labels, ['T-2 commit', 'T-2 commit (relay retry)']);
+});
+
+test('cli() saves under an id of its own run: runs with different args never share a saved output', async () => {
+  /** The relay ids one run sends: the first call, the replay of the first call, the second call. */
+  const ids = async (args) => {
+    const { cli, prompts } = cliWithReplies([{ ok: true, shape: '' }, { ok: true, shape: '', result: {} }, { ok: true, shape: '', result: {} }], args);
+    await cli('context', {}, COMMIT_SCHEMA);
+    await cli('context', {}, COMMIT_SCHEMA);
+    assert.match(prompts[1], /^Run with the Bash tool[^\n]*\n\ntdd-flow replay <</);
+    return prompts.map((p) => JSON.parse(p.split('\n')[3])).map((stdin) => stdin._relay || stdin.id);
+  };
+  const a = await ids('#65'), b = await ids('#50'), c = await ids({ input: '#65', size: 'small' }), none = await ids(undefined);
+  // The replay asks for the id the first call saved under; the next call gets a new one.
+  assert.strictEqual(a[1], a[0]);
+  assert.notStrictEqual(a[2], a[0]);
+  assert.strictEqual(new Set([a[0], b[0], c[0], none[0]]).size, 4);
+  // A resumed run repeats its prompts: the same args give the same ids.
+  assert.deepStrictEqual(await ids('#65'), a);
+  for (const id of [...a, ...b, ...c, ...none]) assert.match(id, /^context-[0-9a-z]{1,7}-\d+$/);
+});
+
+test('a saved output older than a week is removed by the next save, a fresh one stays', () => {
+  const { dir } = repo();
+  assert.strictEqual(run(dir, 'plan', { _relay: 'plan-old-1' }).ok, true);
+  assert.strictEqual(run(dir, 'plan', { _relay: 'plan-fresh-1' }).ok, true);
+  const relayDir = path.join(execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: dir }).toString().trim(), 'tdd-flow', 'relay');
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(path.join(relayDir, 'plan-old-1.json'), eightDaysAgo, eightDaysAgo);
+  assert.strictEqual(run(dir, 'plan', { _relay: 'plan-new-1' }).ok, true);
+  assert.deepStrictEqual(fs.readdirSync(relayDir).sort(), ['plan-fresh-1.json', 'plan-new-1.json']);
+  assert.strictEqual(run(dir, 'replay', { id: 'plan-old-1' }).ok, false);
 });
 
 test('cli() marks a relay that never brings the result as relayFailed, but not an error the CLI reported', async () => {
