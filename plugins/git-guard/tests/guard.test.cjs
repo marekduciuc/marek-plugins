@@ -135,6 +135,23 @@ test('a literal absolute path makes the repo known again', () => {
   ])
 })
 
+test('a cd inside a subshell ends with the subshell', () => {
+  table([
+    // The commit runs in the working directory, not where the subshell went.
+    ['ask', M, `(cd ${F} && ls); git commit -m x`],
+    ['none', F, `(cd ${M} && ls); git commit -m x`],
+    ['ask', F, `(cd ${M} && git commit -m x)`],
+    ['none', M, `(cd ${F} && git commit -m x)`],
+    ['none', F, `(cd ${M} && (cd apps; ls)); git commit -m x`],
+    ['ask', F, `(cd ${M} && (cd ${F}; ls) && git commit -m x)`],
+    ['rewrite', F, '(cd "$X" && git commit -m x)'],
+    ['none', F, '(cd "$X" && ls); git commit -m x'],
+    // A closing parenthesis without an open one (a case pattern) changes nothing.
+    ['none', F, 'case x in a) git commit -m x;; esac'],
+    ['ask', M, 'case x in a) git commit -m x;; esac'],
+  ])
+})
+
 test('a broken event is not let through unchecked', () => {
   const r = spawnSync('node', [SCRIPT], { input: '{not json', encoding: 'utf8' })
   assert.strictEqual(r.status, 0)

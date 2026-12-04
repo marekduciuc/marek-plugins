@@ -13,6 +13,9 @@ const os = require('os')
 const KEYWORD = /\b(git|gh|mvnw?|gradlew?|npm|pnpm|yarn|npx)\b/
 const WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'eval', 'xargs', 'exec', 'env', 'command', 'nohup', 'sudo', 'time', 'nice', 'watch', 'parallel'])
 const BRANCH_CHANGERS = new Set(['checkout', 'switch', 'worktree', 'stash', 'reset', 'pull', 'update-ref', 'rebase', 'merge', 'symbolic-ref', 'cherry-pick', 'revert', 'am'])
+// Marker segments for the parentheses of a subshell: a `cd` inside `( ... )` ends with it.
+const OPEN = '\u0000('
+const CLOSE = '\u0000)'
 const RANK = { none: 0, ask: 1, rewrite: 2, deny: 3 }
 
 /**
@@ -115,7 +118,9 @@ function tokenize(src) {
     if (c === ';' || c === '&' || c === '|' || c === '(' || c === ')') {
       // "2>&1" and ">&" are redirections, not separators.
       if (c === '&' && (src[i - 1] === '>' || src[i + 1] === '>')) { add(c); i++; continue }
-      endSegment(); i++; continue
+      endSegment()
+      if (c === '(' || c === ')') { cur().push(c === '(' ? OPEN : CLOSE); endSegment() }
+      i++; continue
     }
     if ((c === '{' || c === '}') && word === null && /[\s;]|^$/.test(src[i + 1] || '')) { endSegment(); i++; continue }
     add(c); i++
@@ -209,7 +214,11 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
   // A literal absolute path names the directory whatever came before it.
   const isLiteralAbsolute = (arg) => /^(\/|~(\/|$))/.test(arg)
 
+  // The directory as it was before each open subshell: `(cd x && ...)` does not move the commands after it.
+  const outer = []
   for (let tokens of segments) {
+    if (tokens[0] === OPEN) { outer.push({ dir, dirKnown }); continue }
+    if (tokens[0] === CLOSE) { const before = outer.pop(); if (before) ({ dir, dirKnown } = before); continue }
     // Leading variable assignments: GIT_* can redirect git to another repo.
     while (tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
       if (/^GIT_/.test(tokens[0])) raise('ask', `${tokens[0].split('=')[0]} changes which repo git uses`)
