@@ -2955,7 +2955,13 @@ function cleanup() {
     const run = readRun(slug);
     const inside = (s) => s.cwd && (realpath(s.cwd) === wt.path || realpath(s.cwd).startsWith(wt.path + path.sep));
     const own = sessions.filter((s) => inside(s) || (run && run.session && (s.id === run.session || s.sessionId === run.session)));
-    const active = own.find((s) => !ENDED.includes(s.state));
+    // The PR is merged at this tip, so a background session that only waits (it ended its turn with a question an
+    // earlier or later run answered) has nothing left to do: it goes with the worktree. What keeps it: a session
+    // that works, an interactive one the user has open here, a state this code does not know, and the session of a
+    // run that is not done (a new run on this branch that waits for an answer before its first commit).
+    const current = run && run.status !== 'done' ? findSession(sessions, run, wt.path) : null;
+    const leftover = (s) => s.kind === 'background' && ['blocked', 'idle'].includes(s.state) && !(current && current.id === s.id);
+    const active = own.find((s) => !ENDED.includes(s.state) && !leftover(s));
     if (active) { keep(`session ${attachRef(sessions, active)} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\``); continue; }
     const du = exec('du', ['-sk', wt.path]);
     const freedMb = du.code === 0 ? Math.round(parseInt(du.out, 10) / 1024) : null;

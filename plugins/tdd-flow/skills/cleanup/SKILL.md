@@ -16,7 +16,7 @@ TDD_FLOW_JSON
 
 It removes the worktree, background session, run file and local branch of every spec whose PR is merged with nothing after it. Ignored files (a `.env`, a local database) go with the worktree. The branch is deleted even after a squash merge, because the PR was merged at exactly its tip; the worktree is never forced. A worktree is kept, with the reason, while any of these holds:
 - a PR is open, or the branch has newer commits;
-- a session there is still open;
+- a session there still works, or you have an interactive session open in it (a background session that only waits for input goes with the worktree: its PR is merged, so nothing is left for it to do);
 - it has uncommitted or untracked changes.
 
 Show:

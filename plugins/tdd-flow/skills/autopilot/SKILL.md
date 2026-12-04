@@ -24,7 +24,7 @@ TDD_FLOW_JSON
 
 It removes the worktree, background session, run file and local branch of every spec whose PR is merged with nothing after it (ignored files such as a `.env` go with the worktree; the branch is deleted even after a squash merge, because the PR was merged at its tip). It never forces the worktree. A worktree is kept, with the reason, while:
 - a PR is open or the branch has newer commits;
-- a session there is still open;
+- a session there still works, or you have an interactive session open in it (a background session that only waits for input goes with the worktree: its PR is merged, so nothing is left for it to do);
 - it has uncommitted or untracked changes;
 
 Show one line per removed spec (slug, PR, MB freed), one per kept one (slug - why), and the `notes`. On `skipped`, show it as a warning and go on. An error here does not stop the autopilot.

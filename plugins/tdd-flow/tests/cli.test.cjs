@@ -1147,6 +1147,22 @@ test('cleanup also deletes the branch of a squash-merged PR, whose tip is not in
   assert.strictEqual(g('branch', '--list', 'feature/12-csv').toString().trim(), '');
 });
 
+test('cleanup removes a merged worktree whose background session only waits, with that session', () => {
+  const { dir, wt, tip } = withWorktree();
+  // The session of an earlier run that ended its turn with a question; a later run finished the spec.
+  run(dir, 'run-report', { slug: '12-csv', status: 'done', session: 'ab12' });
+  const claude = loggingClaude([
+    { id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'blocked' },
+    { id: 'ab12', name: 'csv-export-12', kind: 'background', cwd: wt, state: 'done' },
+  ]);
+  const r = run(dir, 'cleanup', {}, { ...claude.env, ...fakeGh(merged(tip())) });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.kept, []);
+  assert.deepStrictEqual(r.result.removed[0].sessions, ['ef56', 'ab12']);
+  assert.ok(!fs.existsSync(wt));
+  assert.match(claude.log(), /^rm ef56$/m);
+});
+
 test('cleanup keeps worktrees with open PRs, later commits, changes or open sessions', () => {
   const { dir, wt, tip, g } = withWorktree();
   const none = loggingClaude([]).env;
@@ -1155,7 +1171,13 @@ test('cleanup keeps worktrees with open PRs, later commits, changes or open sess
   assert.match(why({ ...none, ...fakeGh([]) }), /no PR/);
   assert.match(why({ ...loggingClaude([{ id: 'cd34', kind: 'interactive', cwd: path.join(wt, '.tdd-flow'), state: 'idle' }]).env, ...fakeGh(merged(tip())) }), /session cd34 is still open \(idle\) - if its work is done, close it with `claude stop cd34`/);
   // `claude stop` takes only the id; the unique name is offered for `claude attach` alone.
-  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'blocked' }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(blocked\) - if its work is done, close it with `claude stop ef56`/);
+  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'working' }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(working\) - if its work is done, close it with `claude stop ef56`/);
+  // A background session that waits keeps the worktree while it is the session of a run that is not done, and
+  // while its state is one this code does not know.
+  run(dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'needs a decision', session: 'ef56' });
+  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'blocked' }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(blocked\)/);
+  run(dir, 'run-report', { slug: '12-csv', status: 'done', session: 'ef56' });
+  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(unknown state\)/);
   fs.appendFileSync(path.join(wt, '.gitignore'), '# changed\n');
   assert.match(why({ ...none, ...fakeGh(merged(tip())) }), /git worktree remove refused/);
   const mergedOid = tip();
