@@ -3298,10 +3298,471 @@ function testCached() {
   return { command, cached: isCachedPass(command) };
 }
 
+// ---------- palette ----------
+
+// Random, accessible colour scheme as shadcn 4 tokens in OKLCH. Every text pair reaches WCAG 4.5:1, every UI pair 3:1,
+// in light and dark; a failing pair is nudged in lightness, and if that cannot work the command throws.
+const PALETTE_TOKENS = ['background', 'foreground', 'card', 'card-foreground', 'popover', 'popover-foreground', 'primary', 'primary-foreground', 'secondary', 'secondary-foreground', 'muted', 'muted-foreground', 'accent', 'accent-foreground', 'destructive', 'border', 'input', 'ring', 'chart-1', 'chart-2', 'chart-3', 'chart-4', 'chart-5'];
+// [first, second, min ratio, which token the fix-up moves]
+const PALETTE_PAIRS = [
+  ['foreground', 'background', 4.5, 0], ['card-foreground', 'card', 4.5, 0], ['popover-foreground', 'popover', 4.5, 0], ['primary-foreground', 'primary', 4.5, 1],
+  ['secondary-foreground', 'secondary', 4.5, 0], ['muted-foreground', 'muted', 4.5, 0], ['muted-foreground', 'background', 4.5, 0], ['accent-foreground', 'accent', 4.5, 0],
+  ['background', 'destructive', 4.5, 1], ['border', 'background', 3, 0], ['input', 'background', 3, 0], ['ring', 'background', 3, 0], ['primary', 'background', 3, 0], ['destructive', 'background', 3, 0],
+];
+
+function paletteRng(seed) {
+  let h = 2166136261; // FNV-1a
+  for (const ch of Buffer.from(seed, 'utf8')) h = Math.imul(h ^ ch, 16777619) >>> 0;
+  return () => { // mulberry32
+    h = (h + 0x6D2B79F5) >>> 0;
+    let t = h;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// OKLCH -> linear sRGB (Ottosson); null when a channel is outside [0, 1].
+function oklchToLinear(L, C, H) {
+  const a = C * Math.cos((H * Math.PI) / 180), b = C * Math.sin((H * Math.PI) / 180);
+  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3, m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3, s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+  const rgb = [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s];
+  return rgb.every((v) => v >= -1e-9 && v <= 1 + 1e-9) ? rgb.map((v) => Math.min(1, Math.max(0, v))) : null;
+}
+
+const round = (v, d) => Number(v.toFixed(d));
+// A colour with L and C rounded as printed and C lowered until it is inside sRGB; the printed value is what is checked.
+function paletteColor(L, C, H) {
+  L = round(Math.min(1, Math.max(0, L)), 3);
+  H = round(((H % 360) + 360) % 360, 1);
+  C = round(C, 3);
+  let rgb = oklchToLinear(L, C, H);
+  while (!rgb && C > 0) { C = round(Math.max(0, C - 0.005), 3); rgb = oklchToLinear(L, C, H); }
+  return { L, C, H, lum: 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2] };
+}
+const paletteRatio = (x, y) => (Math.max(x.lum, y.lum) + 0.05) / (Math.min(x.lum, y.lum) + 0.05);
+const paletteCss = (c) => `oklch(${c.L.toFixed(3)} ${c.C.toFixed(3)} ${c.H.toFixed(1)})`;
+
+/**
+ * palette({seed?}) - a random accessible colour scheme (shadcn 4 tokens as oklch() strings, light and dark).
+ * Input: seed (string or number, optional: same seed, same scheme; without it one is picked and returned).
+ * Refuses (throws) when a contrast pair cannot reach its minimum after the lightness fix-up.
+ * Returns {seed, primaryHue, accentHue, light, dark, contrast: [{mode, pair, ratio, min, pass}]}.
+ */
+function palette(inp) {
+  const seed = String((inp || {}).seed ?? crypto.randomBytes(4).readUInt32BE().toString(36));
+  const rand = paletteRng(seed);
+  let primaryHue = Math.floor(rand() * 3200) / 10; // [0, 320) then skip the default-blue band 235-275
+  if (primaryHue >= 235) primaryHue += 40.1;
+  primaryHue = round(primaryHue % 360, 1);
+  const accentHue = round((primaryHue + [30, -30, 180][Math.floor(rand() * 3)] + 360) % 360, 1);
+
+  const spec = (mode) => {
+    const d = mode === 'dark', h = primaryHue;
+    const bg = d ? [0.17, 0.01, h] : [0.99, 0.005, h], fg = d ? [0.96, 0.01, h] : [0.20, 0.02, h], sec = d ? [0.27, 0.02, h] : [0.95, 0.02, h];
+    const prim = d ? [0.72, 0.14, h] : [0.55, 0.15, h], surf = d ? [0.21, 0.01, h] : bg;
+    const t = {
+      background: bg, foreground: fg, card: surf, 'card-foreground': fg, popover: surf, 'popover-foreground': fg,
+      primary: prim, 'primary-foreground': d ? [0.18, 0.02, h] : [0.99, 0.01, h],
+      secondary: sec, 'secondary-foreground': fg, muted: sec, 'muted-foreground': d ? [0.72, 0.02, h] : [0.48, 0.02, h],
+      accent: [sec[0], sec[1], accentHue], 'accent-foreground': fg,
+      destructive: d ? [0.65, 0.19, 27] : [0.55, 0.20, 27], border: d ? [0.52, 0.02, h] : [0.62, 0.02, h], input: d ? [0.52, 0.02, h] : [0.62, 0.02, h], ring: prim,
+    };
+    for (let i = 0; i < 5; i++) t[`chart-${i + 1}`] = [d ? 0.70 : 0.62, 0.14, h + 72 * i];
+    return t;
+  };
+
+  const out = { light: {}, dark: {} }, contrast = [];
+  for (const mode of ['light', 'dark']) {
+    const colors = {};
+    for (const [k, v] of Object.entries(spec(mode))) colors[k] = paletteColor(...v);
+    for (const [a, b, min, move] of PALETTE_PAIRS) {
+      const key = move ? b : a;
+      let steps = 0;
+      while (paletteRatio(colors[a], colors[b]) < min && steps++ < 60) {
+        const c = colors[key];
+        colors[key] = paletteColor(c.L + (mode === 'dark' ? 0.01 : -0.01), c.C, c.H);
+      }
+      const ratio = paletteRatio(colors[a], colors[b]);
+      if (ratio < min) throw new Error(`palette: ${mode} ${a}/${b} cannot reach ${min}:1 (seed ${seed})`);
+      contrast.push({ mode, pair: `${a}/${b}`, ratio: Math.floor(ratio * 100) / 100, min, pass: true });
+    }
+    for (const t of PALETTE_TOKENS) out[mode][t] = paletteCss(colors[t]);
+  }
+  return { seed, primaryHue, accentHue, light: out.light, dark: out.dark, contrast };
+}
+
+// ---------- github-plan ----------
+
+const PLAN_AREAS = ['backend', 'web', 'both'];
+const PLAN_NEW_EMOJI = '🔎';
+const PLAN_NEW_STATUS = `${PLAN_NEW_EMOJI} needs analysis`;
+
+/** Escapes `|` so a value can sit in a markdown table cell. */
+function cell(text) {
+  return String(text).replace(/\|/g, '\\|');
+}
+
+/** Lists dependencies for display; `–` when there are none. */
+function dependList(depends) {
+  return depends.length ? depends.join(', ') : '–';
+}
+
+/**
+ * Validates a github-plan; throws on a missing owner/name repo, a key used twice (epics and
+ * children share one key space), an unknown dependsOn key, a dependency cycle, an epic without
+ * children or an area outside backend|web|both. A dependency on an epic key means all its children.
+ */
+function checkPlan(plan) {
+  if (!plan || typeof plan.repo !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(plan.repo)) throw new Error('repo must be "owner/name"');
+  if (!Array.isArray(plan.epics) || !plan.epics.length) throw new Error('epics must be a non-empty array');
+  const epics = plan.epics;
+  const seen = new Set();
+  const titles = new Set();
+  const text = (who, field, value) => {
+    if (typeof value !== 'string' || !value.trim()) throw new Error(`${who}: ${field} is required`);
+    if (/[\r\n]/.test(value)) throw new Error(`${who}: ${field} must be one line`);
+  };
+  const strings = (who, field, value) => {
+    if (value !== undefined && !(Array.isArray(value) && value.every((v) => typeof v === 'string'))) throw new Error(`${who}: ${field} must be an array of strings`);
+  };
+  const childrenOf = new Map();
+  for (const epic of epics) {
+    for (const key of [epic.key, ...(epic.children || []).map((c) => c.key)]) {
+      if (seen.has(key)) throw new Error(`key ${key} is used twice`);
+      seen.add(key);
+    }
+    text(epic.key, 'title', epic.title);
+    if (epic.title === 'Roadmap') throw new Error(`${epic.key}: title must not be "Roadmap"`);
+    if (titles.has(epic.title)) throw new Error(`${epic.key}: title "${epic.title}" is used twice`);
+    titles.add(epic.title);
+    if (epic.body !== undefined && typeof epic.body !== 'string') throw new Error(`${epic.key}: body must be a string`);
+    if (!Number.isInteger(epic.phase) || epic.phase < 1) throw new Error(`${epic.key}: phase must be a positive integer`);
+    text(epic.key, 'short', epic.short);
+    if (epic.short.includes('"')) throw new Error(`${epic.key}: short must not contain "`);
+    strings(epic.key, 'dependsOn', epic.dependsOn);
+    if (!epic.children || !epic.children.length) throw new Error(`${epic.key}: epic has no children`);
+    if (epic.children.length > 26) throw new Error(`${epic.key}: at most 26 children (has ${epic.children.length})`);
+    childrenOf.set(epic.key, epic.children.map((c) => c.key));
+  }
+  const edges = new Map();
+  const resolve = (owner, deps) => {
+    const out = [];
+    for (const dep of deps || []) {
+      if (/^#\d+$/.test(dep)) continue;
+      if (!seen.has(dep)) throw new Error(`${owner} depends on unknown ${dep}`);
+      out.push(...(childrenOf.get(dep) || [dep]));
+    }
+    return out;
+  };
+  for (const epic of epics) {
+    const epicDeps = resolve(epic.key, epic.dependsOn);
+    for (const child of epic.children) {
+      text(child.key, 'summary', child.summary);
+      text(child.key, 'goal', child.goal);
+      for (const field of ['scope', 'outOfScope', 'dependsOn']) strings(child.key, field, child[field]);
+      if (!PLAN_AREAS.includes(child.area)) throw new Error(`${child.key}: area must be backend, web or both`);
+      edges.set(child.key, [...resolve(child.key, child.dependsOn), ...epicDeps]);
+    }
+  }
+  const state = new Map();
+  const visit = (key, trail) => {
+    if (state.get(key) === 'done') return;
+    if (state.get(key) === 'open') throw new Error(`dependency cycle: ${[...trail.slice(trail.indexOf(key)), key].join(' → ')}`);
+    state.set(key, 'open');
+    for (const next of edges.get(key) || []) visit(next, [...trail, key]);
+    state.set(key, 'done');
+  };
+  for (const key of edges.keys()) visit(key, []);
+}
+
+/** Child code: first letter of the epic's short name plus a letter for its position (Ga, Gb, ...). */
+function childCode(epic, index) {
+  return epic.short[0].toUpperCase() + 'abcdefghijklmnopqrstuvwxyz'[index];
+}
+
+/** Child issue title in the symple-crm shape: `Gmail #76a: summary (epic #76)`. */
+function childTitle(epic, epicNumber, index, child) {
+  return `${epic.short} #${epicNumber}${'abcdefghijklmnopqrstuvwxyz'[index]}: ${child.summary} (epic #${epicNumber})`;
+}
+
+/** Child issue body: header line, Goal, Scope and Out of scope sections. `depends` are `#<n>` strings. */
+function childBody(epicNumber, code, depends, child) {
+  const bullets = (items = []) => (items.length ? items.map((s) => `- ${s}`).join('\n') : '–');
+  return `**Epic:** #${epicNumber} · **Epic child:** ${code} · **Depends on:** ${dependList(depends)}\n\n`
+    + `## Goal\n${child.goal}\n\n## Scope\n${bullets(child.scope)}\n\n## Out of scope\n${bullets(child.outOfScope)}\n`;
+}
+
+/** The `## Children` table for an epic body; `rows` are `{code, number, depends}` in child order. */
+function childrenTable(epic, rows) {
+  const lines = rows.map((r, i) => `| ${i + 1} | ${cell(`${r.code} ${epic.children[i].summary}`)} | #${r.number} | ${cell(dependList(r.depends))} |`);
+  return ['## Children', '', '| Order | Child | Issue | Depends on |', '|---|---|---|---|', ...lines].join('\n') + '\n';
+}
+
+/** Mermaid node and edge lines for roadmap entries; plan keys and `#<n>` both resolve to epic numbers. */
+function roadmapGraph(entries) {
+  const numberOf = new Map(entries.map((e) => [e.epic.key, e.number]));
+  const nodes = entries.map((e) => `  E${e.number}["#${e.number} ${e.epic.short}<br/>(phase ${e.epic.phase})"]`);
+  const edges = [];
+  for (const e of entries) {
+    for (const dep of e.epic.dependsOn || []) {
+      const n = /^#(\d+)$/.exec(dep) ? Number(dep.slice(1)) : numberOf.get(dep);
+      if (n !== undefined) edges.push(`  E${n} --> E${e.number}`);
+    }
+  }
+  return [...nodes, ...edges];
+}
+
+/** Overview table row for one roadmap entry. */
+function roadmapOverviewRow(e) {
+  return `| ${e.epic.phase} | #${e.number} ${cell(e.epic.short)} | – |`;
+}
+
+/** Phase section (heading plus child table) for one roadmap entry. */
+function roadmapPhase(e) {
+  const rows = e.children.map((c, i) => `| ${i + 1} | ${cell(`#${c.number} ${c.summary} (${c.code})`)} | ${PLAN_NEW_EMOJI} | ${cell(dependList(c.depends))} |`);
+  return [`## Phase ${e.epic.phase} - #${e.number} ${e.epic.short}`, '', '| Order | Child | Status | Depends on |', '|---|---|---|---|', ...rows].join('\n');
+}
+
+/** Full roadmap issue body for a new roadmap: intro, legend, epic dependency graph, overview, phases. */
+function roadmapBody(entries) {
+  return [
+    'Order in which the epics and their children are implemented. Update this issue when an item is merged or the order changes.',
+    '',
+    `**Legend:** ✅ merged · 🔨 in progress (autopilot) · 📋 spec approved, waiting · ${PLAN_NEW_STATUS} · ⏸ blocked by a dependency`,
+    '',
+    '## Epic dependencies',
+    '',
+    '```mermaid',
+    'flowchart LR',
+    ...roadmapGraph(entries),
+    '```',
+    '',
+    '## Overview',
+    '',
+    '| Phase | Epic | When |',
+    '|---|---|---|',
+    ...entries.map(roadmapOverviewRow),
+    '',
+    entries.map(roadmapPhase).join('\n\n'),
+    '',
+  ].join('\n');
+}
+
+/**
+ * Adds entries to an existing roadmap body without changing any existing line: new nodes and edges
+ * before the closing fence of the first mermaid block (block added when none), new rows at the end
+ * of the Overview table, new phase sections at the end.
+ */
+function roadmapAppend(existing, entries) {
+  const lines = existing.replace(/\n$/, '').split('\n');
+  const graph = roadmapGraph(entries);
+  const open = lines.findIndex((l) => l.startsWith('```mermaid'));
+  const close = open < 0 ? -1 : lines.findIndex((l, i) => i > open && l.trim() === '```');
+  if (close >= 0) lines.splice(close, 0, ...graph);
+  else lines.push('', '## Epic dependencies', '', '```mermaid', 'flowchart LR', ...graph, '```');
+  const head = lines.findIndex((l) => /^## Overview\s*$/.test(l));
+  const rows = entries.map(roadmapOverviewRow);
+  if (head >= 0) {
+    let end = head + 1;
+    while (end < lines.length && !lines[end].startsWith('|') && lines[end].trim() === '') end++;
+    while (end < lines.length && lines[end].startsWith('|')) end++;
+    lines.splice(end, 0, ...rows);
+  } else lines.push('', '## Overview', '', '| Phase | Epic | When |', '|---|---|---|', ...rows);
+  lines.push('', entries.map(roadmapPhase).join('\n\n'));
+  return lines.join('\n') + '\n';
+}
+
+/** First line of a failed gh call, for an error message. */
+function ghError(what, r) {
+  return `${what} failed: ${(r.err || r.out || `exit ${r.code}`).split('\n')[0]}`;
+}
+
+/** Runs gh; throws with gh's first stderr line when it fails. */
+function ghOk(what, ...args) {
+  const r = gh(...args);
+  if (r.code !== 0) throw new Error(ghError(what, r));
+  return r;
+}
+
+/** Runs a gh call that needs a body: the text goes through a temp file, never the command line. */
+function ghWithBody(what, build, body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-body-'));
+  const file = path.join(dir, 'body.md');
+  try {
+    fs.writeFileSync(file, body);
+    return ghOk(what, ...build(file));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Nearest existing ancestor of a path (the path itself when it exists). */
+function existingAncestor(p) {
+  let cur = path.resolve(p);
+  while (!fs.existsSync(cur)) cur = path.dirname(cur);
+  return cur;
+}
+
+/** Throws unless `dir` is missing or empty and outside any git work tree. */
+function checkCloneDir(dir) {
+  if (fs.existsSync(dir) && (!fs.statSync(dir).isDirectory() || fs.readdirSync(dir).length)) throw new Error(`${dir} exists and is not empty: choose a new folder`);
+  const base = fs.existsSync(dir) ? dir : existingAncestor(path.dirname(dir));
+  const top = gitOut('-C', base, 'rev-parse', '--show-toplevel');
+  if (top) throw new Error(`${dir} is inside the git repo ${top}: choose a folder outside it`);
+}
+
+const PLAN_COMMIT = 'docs: product brief and design system';
+
+/** Throws when a `files` key would leave the repo folder. */
+function checkFileNames(files) {
+  const root = path.resolve('/plan-root');
+  for (const name of Object.keys(files || {})) {
+    const target = path.resolve(root, name);
+    if (path.isAbsolute(name) || !target.startsWith(root + path.sep) || name.split(/[\\/]/).includes('.git')) throw new Error(`file ${name} is outside the repo: use a relative path inside it`);
+  }
+}
+
+/** Throws unless `dir` is a clone of `repo` whose history is empty or only plan commits. */
+function checkExistingClone(dir, repo) {
+  const top = gitOut('-C', dir, 'rev-parse', '--show-toplevel');
+  const origin = gitOut('-C', dir, 'remote', 'get-url', 'origin');
+  const same = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return false; } };
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (!top || !same(top, dir) || !new RegExp(`(^|[/:])${escaped}(\\.git)?$`).test(origin)) throw new Error(`${dir} is not empty and is not a clone of ${repo}: choose a new folder`);
+  const log = git('-C', dir, 'log', '--format=%s');
+  const subjects = log.code === 0 && log.out ? log.out.split('\n') : [];
+  if (subjects.some((s) => s !== PLAN_COMMIT)) throw new Error(`${repo} already exists: drop createRepo to add to it`);
+}
+
+/** Writes `files` into the clone, commits what changed and pushes to origin main (the only push this command makes). Safe to rerun. */
+function commitPlanFiles(dir, files) {
+  const step = (...args) => {
+    const r = git('-C', dir, ...args);
+    if (r.code !== 0) throw new Error(`git ${args.includes('commit') ? 'commit' : args[0]} failed: ${(r.err || r.out).split('\n')[0]}`);
+    return r;
+  };
+  for (const name of Object.keys(files || {})) {
+    const target = path.resolve(dir, name);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, files[name]);
+  }
+  step('add', '-A');
+  if (git('-C', dir, 'status', '--porcelain').out) {
+    const ident = gitOut('-C', dir, 'config', 'user.email') ? [] : ['-c', 'user.name=tdd-flow', '-c', 'user.email=tdd-flow@users.noreply.github.com'];
+    step(...ident, 'commit', '-m', PLAN_COMMIT);
+  }
+  if (git('-C', dir, 'rev-parse', '--verify', 'HEAD').code === 0) step('push', 'origin', 'HEAD:main');
+}
+
+/**
+ * Writes a plan to GitHub: optional new repo with files, an issue per epic and child (found by exact title first),
+ * the Children tables and the Roadmap. Safe to rerun after a failure: nothing found by title is created again.
+ */
+function githubPlan(inp) {
+  let plan = inp.plan;
+  if (!plan && inp.file) {
+    try { plan = JSON.parse(fs.readFileSync(inp.file, 'utf8')); } catch (e) { throw new Error(`cannot read plan file ${inp.file}: ${e.message}`); }
+  }
+  if (!plan) throw new Error('github-plan needs {plan} or {file}');
+  checkPlan(plan);
+  checkFileNames(plan.files);
+  const repo = plan.repo;
+  const auth = gh('auth', 'status', '--active', '--hostname', 'github.com');
+  if (auth.code !== 0) throw new Error(ghError('gh auth status', auth));
+  const view = gh('repo', 'view', repo, '--json', 'name');
+  let exists = view.code === 0;
+  if (!exists && !/could not resolve|not found|404/i.test(view.err)) throw new Error(ghError('gh repo view', view));
+  const create = plan.createRepo;
+  let dir = null;
+  if (create) {
+    if (!create.dir) throw new Error('createRepo.dir is required');
+    dir = path.resolve(create.dir);
+    if (exists && fs.existsSync(dir) && fs.readdirSync(dir).length) checkExistingClone(dir, repo);
+    else checkCloneDir(dir);
+  } else if (!exists) throw new Error(`${repo} does not exist: add createRepo to create it`);
+  if (create) {
+    if (!exists) ghOk('gh repo create', 'repo', 'create', repo, create.private === false ? '--public' : '--private', '--description', create.description || '');
+    if (!fs.existsSync(dir) || !fs.readdirSync(dir).length) {
+      ghOk('gh repo clone', 'repo', 'clone', repo, dir);
+      if (exists) checkExistingClone(dir, repo);
+    }
+    commitPlanFiles(dir, plan.files);
+  }
+
+  const listed = ghOk('gh issue list', 'issue', 'list', '-R', repo, '--state', 'all', '--limit', '1000', '--json', 'number,title,body,url');
+  const issues = JSON.parse(listed.out || '[]');
+  const byTitle = new Map();
+  // gh lists newest first: the first exact-title match is the newest issue with that title
+  for (const i of issues) if (!byTitle.has(i.title)) byTitle.set(i.title, i);
+  /** Finds an issue by exact title or creates it; returns {number, url, created, body}. */
+  const ensure = (title, body) => {
+    const found = byTitle.get(title);
+    if (found) return { number: found.number, url: found.url, created: false, body: found.body || '' };
+    const r = ghWithBody('gh issue create', (f) => ['issue', 'create', '-R', repo, '--title', title, '--body-file', f], body);
+    const url = r.out.split('\n').pop().trim();
+    const number = Number(url.split('/').pop());
+    if (!Number.isInteger(number)) throw new Error(`gh issue create printed no issue URL: ${r.out.split('\n')[0]}`);
+    const made = { number, url, created: true, body };
+    byTitle.set(title, { number, url, body });
+    return made;
+  };
+
+  const epics = plan.epics.map((epic) => ({ epic, issue: ensure(epic.title, epic.body || '') }));
+  const numberOfKey = new Map();
+  for (const e of epics) numberOfKey.set(e.epic.key, e.issue.number);
+
+  // Children in plan order, but a child waits until the children it depends on have numbers.
+  const pending = [];
+  epics.forEach((e) => e.epic.children.forEach((child, index) => pending.push({ e, child, index, title: childTitle(e.epic, e.issue.number, index, child) })));
+  for (const p of pending) { const found = byTitle.get(p.title); if (found) numberOfKey.set(p.child.key, found.number); }
+  const childrenOfEpic = new Map(plan.epics.map((epic) => [epic.key, epic.children.map((c) => c.key)]));
+  const dependsOf = (child) => (child.dependsOn || []).flatMap((d) => (/^#\d+$/.test(d) ? [d] : (childrenOfEpic.get(d) || [d]).map((k) => `#${numberOfKey.get(k)}`)));
+  const ready = (child) => (child.dependsOn || []).every((d) => /^#\d+$/.test(d) || (childrenOfEpic.get(d) || [d]).every((k) => numberOfKey.has(k)));
+  const done = new Map();
+  let left = pending.slice();
+  while (left.length) {
+    const next = left.find((p) => ready(p.child));
+    if (!next) throw new Error('children cannot be ordered by their dependencies');
+    const depends = dependsOf(next.child);
+    const issue = ensure(next.title, childBody(next.e.issue.number, childCode(next.e.epic, next.index), depends, next.child));
+    numberOfKey.set(next.child.key, issue.number);
+    done.set(next.child.key, { issue, depends });
+    left = left.filter((p) => p !== next);
+  }
+
+  // Epic bodies get the Children table once the children have numbers.
+  for (const e of epics) {
+    const rows = e.epic.children.map((c, i) => ({ code: childCode(e.epic, i), number: done.get(c.key).issue.number, depends: done.get(c.key).depends }));
+    if (/^## Children\s*$/m.test(e.issue.body)) continue;
+    const body = `${e.issue.body.replace(/\s+$/, '')}\n\n${childrenTable(e.epic, rows)}`.replace(/^\n+/, '');
+    ghWithBody('gh issue edit', (f) => ['issue', 'edit', String(e.issue.number), '-R', repo, '--body-file', f], body);
+  }
+
+  const entries = epics.map((e) => ({ epic: e.epic, number: e.issue.number, children: e.epic.children.map((c, i) => ({ number: done.get(c.key).issue.number, code: childCode(e.epic, i), summary: c.summary, depends: done.get(c.key).depends })) }));
+  const existing = byTitle.get('Roadmap');
+  let roadmap;
+  if (!existing) roadmap = ensure('Roadmap', roadmapBody(entries));
+  else {
+    roadmap = { number: existing.number, url: existing.url, created: false };
+    const body = existing.body || '';
+    const fresh = entries.filter((e) => !body.split('\n').includes(`## Phase ${e.epic.phase} - #${e.number} ${e.epic.short}`));
+    if (fresh.length) ghWithBody('gh issue edit', (f) => ['issue', 'edit', String(existing.number), '-R', repo, '--body-file', f], roadmapAppend(body, fresh));
+  }
+  const pick = (i, key, title) => ({ key, title, number: i.number, url: i.url, created: i.created });
+  return {
+    repo,
+    created: Boolean(create),
+    roadmap: { number: roadmap.number, url: roadmap.url, created: roadmap.created },
+    epics: epics.map((e) => pick(e.issue, e.epic.key, e.epic.title)),
+    children: pending.map((p) => pick(done.get(p.child.key).issue, p.child.key, p.title)),
+  };
+}
+
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan,
 };
 
 async function main(argv) {
@@ -3363,4 +3824,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
