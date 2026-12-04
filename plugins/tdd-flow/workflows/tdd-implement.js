@@ -214,7 +214,7 @@ if (!planned.ok) log(`plan: ${planned.error} - using the planning agent`)
 const plan = planned.ok ? planned.result : await run(
   'Prepare a tdd-flow implementation run.\n' +
   `1. Feature slug: ${opt.feature ? '"' + opt.feature + '"' : 'read "feature" from .tdd-flow/state.json'}. Read .tdd-flow/features/<slug>/spec.md and tasks.md, and .tdd-flow/stack.md (if stack.md is missing, detect the test commands yourself and write it).\n` +
-  '2. approved = true only if spec.md has "Status: approved".\n' +
+  '2. status = the word after "Status:" in spec.md. approved = true if it is "approved" or "implemented" (an implemented spec gets fix and refactor rounds), else false.\n' +
   '3. Run the full test suite once as a baseline; report pass/fail and a short summary. If the repo has no test framework or no tests yet (stack.md says "none", or no test command exists), do not run anything: set noTestSuite = true, baselinePass = true and testAll/testSingle = "none".\n' +
   '4. For every task in tasks.md return id, title, done (checkbox ticked) and its behaviours: one entry per acceptance criterion or edge case mapped to the task, in implementation order (simplest happy path first). ref = AC/EC id, text = the full Given/When/Then or edge-case text.\n' +
   '   kind = "setup" if the task line ends with "[setup]" (or its Kind in the spec task table is setup), "refactor" for "[refactor]" (or Kind refactor), "ui" for "[ui]" (or Kind ui), otherwise "tdd". For a ui task, a criterion with a "Check (browser):" line is not a behaviour: return it in browserChecks with ref, text (its Given/When/Then) and check (the text of that line). ' +
@@ -222,7 +222,8 @@ const plan = planned.ok ? planned.result : await run(
   'Do not modify source or test files. Do not run git commands that change anything.',
   { schema: PLAN, model: M.worker, label: 'plan (agent)', effort: 'low' })
 if (!plan) throw new Error('tdd-flow: planning failed.')
-if (!plan.approved && !opt.force) throw new Error(`tdd-flow: spec for ${plan.slug} is not approved. Review it and set "Status: approved" in spec.md (or pass {force: true}).`)
+// As the CLI plan does: an implemented spec still takes findings and refactors, whatever the planning agent answered.
+if (!plan.approved && plan.status !== 'implemented' && !opt.force) throw new Error(`tdd-flow: spec for ${plan.slug} is not approved. Review it and set "Status: approved" in spec.md (or pass {force: true}).`)
 // Test commands can be "none"/"unknown" in a repo being bootstrapped; a setup task may add them later.
 const none = (v) => !v || /^(none|unknown|n\/a)\b/i.test(String(v).trim())
 let hasTests = !plan.noTestSuite && !none(plan.testAll)

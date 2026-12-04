@@ -22,7 +22,7 @@ You detect how a repository is built and tested. Be fast and factual.
 
 1. List root files and common manifests: `package.json`, `pnpm-lock.yaml`, `yarn.lock`, `*.csproj`, `*.sln`, `Directory.Build.props`, `pyproject.toml`, `setup.cfg`, `requirements*.txt`, `go.mod`, `Cargo.toml`, `pom.xml`, `build.gradle*`, `Makefile`, `CMakeLists.txt`.
 2. Find existing test files and the framework they use (imports/attributes such as `xunit`, `NUnit`, `MSTest`, `jest`, `vitest`, `mocha`, `pytest`, `unittest`, `testing`, `JUnit`).
-3. Read scripts/targets to find the real commands (e.g. `package.json` scripts, Makefile targets, CI workflow files under `.github/workflows/` or `azure-pipelines.yml`). Prefer the commands CI uses. With several test suites (a backend and a frontend, several packages), `test command (all)` runs all of them, each in a subshell joined with `&&`: the workflows run only that line as the full suite.
+3. Read scripts/targets to find the real commands (e.g. `package.json` scripts, Makefile targets, CI workflow files under `.github/workflows/` or `azure-pipelines.yml`). Prefer the commands CI uses. With several test suites (a backend and a frontend, several packages), `test command (all)` runs all of them, each in a subshell joined with `&&`: the workflows run only that line as the full suite. An end-to-end suite that builds and serves the app (Playwright, Cypress) goes on `test command (e2e)` instead: it runs once before the push, not after every task.
 4. Determine the test-file naming convention and location (e.g. `tests/test_*.py`, `*.test.ts` next to source, separate `*.Tests` project).
 5. Detect the CI system and the issue tracker remote: run `git remote -v`; check for `.github/`, `azure-pipelines.yml`, `.gitlab-ci.yml`, `Jenkinsfile`; check which CLIs exist (`gh`, `az`, `jira`, `glab`) with `command -v`.
 6. Find what the tests need outside the repo: Testcontainers or a Docker client in the test dependencies, `docker compose` in test scripts or CI test jobs, a database URL or a service (Redis, a queue) in the test config that nothing in the tests starts.
@@ -37,6 +37,7 @@ package/build tool:
 test framework:
 test command (all):
 test command (single file / filter):
+test command (e2e):  (end-to-end suite that is slower than the rest and not part of `test command (all)`, e.g. `npx playwright test`, or `none`)
 build command:
 type check command:  (type check or compile without running tests, e.g. `npm run typecheck`, `npx tsc --noEmit`, `./mvnw -q test-compile`, `cargo check`; `none` if the language has none)
 lint/format command:
@@ -44,6 +45,7 @@ test file pattern & location:
 production source roots:
 generate command:   (command that rebuilds the generated files from the sources, from the repo root, or `none`)
 generated files:    (comma-separated paths or globs that command writes and that are committed, e.g. `apps/backend/openapi.json`, or `none`)
+append-only files:  (comma-separated paths or globs of committed files that only get lines added, besides `CHANGELOG*`, which always counts, e.g. `docs/decisions.md`, or `none`) `tdd-flow sync-base` keeps both sides' added lines when two branches conflict in them
 tests need:         (none | docker (...) | database (...) | services (...)) what the tests use outside the repo, e.g. `docker (Testcontainers)`, `database (local PostgreSQL)`
 shared paths:       (comma-separated repo paths without backticks or notes, or `none`) every git-ignored path in the repo that holds local state a service or command started from a git worktree would use and that must be the same as in the main checkout, whatever the technology: a database data directory a compose file with a fixed name mounts (`./storage/postgres:/var/lib/...`, resolved against the compose file's directory), a SQLite file the app opens by a relative path, an uploads or media directory. Not build output, dependency directories or caches. Every worktree links these paths to the main checkout
 dev server command: (command that serves the UI locally for a browser, from the repo root, e.g. `npm --prefix apps/web run dev`, or `none` when the repo has no UI)

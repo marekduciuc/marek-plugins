@@ -241,6 +241,89 @@ test('suite runs the stack.md test command and reports a cache hit', () => {
   assert.strictEqual(run(dir, 'suite', {}).result.cached, true);
 });
 
+test('suite runs a red suite once more: a pass is kept as flaky, a second failure counts, and it is not run a third time', () => {
+  const { dir, write } = repo();
+  const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-flaky-')), 'runs');
+  const runs = () => (fs.existsSync(mark) ? fs.readFileSync(mark, 'utf8').length : 0);
+  const stack = (passFrom) => write('.tdd-flow/stack.md', `test command (all): \`node -e "const fs=require('fs'),f=process.env.MARK;fs.appendFileSync(f,'x');if(fs.readFileSync(f,'utf8').length<${passFrom}){console.log('lock timeout');process.exit(1)}"\`\ndefault branch: main\n`);
+  stack(2);
+  const r = run(dir, 'suite', {}, { MARK: mark }).result;
+  assert.deepStrictEqual([r.pass, r.flaky, runs()], [true, 'lock timeout', 2]);
+  const kept = run(dir, 'flaky', {}).result.runs;
+  assert.deepStrictEqual([kept.length, kept[0].summary], [1, 'lock timeout']);
+  fs.rmSync(mark);
+  stack(99);
+  const red = run(dir, 'suite', {}, { MARK: mark }).result;
+  assert.deepStrictEqual([red.pass, red.flaky, runs()], [false, undefined, 2]);
+  assert.strictEqual(run(dir, 'flaky', {}).result.runs.length, 1);
+  assert.strictEqual(run(dir, 'suite', {}, { MARK: mark }).result.pass, false);
+  assert.strictEqual(runs(), 4);
+});
+
+test('suite with e2e waits while another worktree holds the e2e turn, takes a stale one, and names files the run left', () => {
+  const { dir, write } = repo();
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `node -e "require(\'fs\').writeFileSync(\'report.html\', \'x\')"`\ndefault branch: main\n');
+  const turn = path.join(dir, '.git', 'tdd-flow', 'e2e-turn.json');
+  fs.mkdirSync(path.dirname(turn), { recursive: true });
+  fs.writeFileSync(turn, JSON.stringify({ owner: os.tmpdir(), at: Date.now() }));
+  const held = run(dir, 'suite', { e2e: true }, { TDD_FLOW_CALL_MS: '300' });
+  const waiting = held.result;
+  assert.deepStrictEqual([held.again, waiting.waiting, waiting.pass], [true, true, false]);
+  assert.match(waiting.summary, /^waiting: .* runs the e2e suite$/);
+  assert.strictEqual(fs.existsSync(path.join(dir, 'report.html')), false);
+  fs.writeFileSync(turn, JSON.stringify({ owner: os.tmpdir(), at: Date.now() - 3600000 }));
+  const r = run(dir, 'suite', { e2e: true }).result;
+  assert.deepStrictEqual([r.pass, r.wrote, r.wroteCount, fs.existsSync(turn)], [true, ['report.html'], 1, false]);
+});
+
+test('fix-attempt allows one try per block on a commit and five per worktree', () => {
+  const { dir, g, write } = repo();
+  const ask = (step, reason) => run(dir, 'fix-attempt', { step, reason });
+  assert.deepStrictEqual(ask('T-3 GREEN', 'full suite failed: lock timeout after 30 s').result, { allowed: true, attempt: 1 });
+  const again = ask('T-3 green', 'full suite failed:  lock timeout after 45 s').result;
+  assert.deepStrictEqual([again.allowed, again.why], [false, 'the fixer already tried this block on this commit']);
+  write('src/x.txt', 'x\n');
+  g('add', '-A');
+  g('commit', '-qm', 'next');
+  assert.strictEqual(ask('T-3 GREEN', 'full suite failed: lock timeout after 30 s').result.allowed, true);
+  for (const n of [3, 4, 5]) assert.deepStrictEqual(ask(`step ${n}`, 'other').result, { allowed: true, attempt: n });
+  assert.deepStrictEqual(ask('step six', 'other').result, { allowed: false, attempt: 5, why: 'the fixer was used 5 times in this worktree' });
+  assert.match(ask('', 'x').error, /needs \{step, reason\}/);
+});
+
+test('left-out commits new files a tracked file names, lists the others, and never takes a secret or tool output', () => {
+  const { dir, g, write } = trackedRepo();
+  write('src/ImportTest.java', 'class ImportTest { String f = "raynet-sample.json"; RaynetMapper m; String e = ".env.local"; }\n');
+  g('add', '-A');
+  g('commit', '-qm', 'test');
+  g('switch', '-qc', 'feature/12-csv');
+  write('fixtures/raynet-sample.json', '{}\n');
+  write('lib/RaynetMapper.java', 'class RaynetMapper {}\n');
+  write('notes/scratch.txt', 'x\n');
+  write('.env.local', 'KEY=1\n');
+  assert.deepStrictEqual(run(dir, 'left-out', {}).result, { referenced: ['fixtures/raynet-sample.json', 'lib/RaynetMapper.java'], other: ['notes/scratch.txt'] });
+  const r = run(dir, 'left-out', { commit: true }).result;
+  assert.deepStrictEqual([r.referenced.length, r.other], [2, ['notes/scratch.txt']]);
+  assert.match(g('log', '-1', '--format=%s%n%b').toString(), /^chore\(12-csv\): add files the task commits left out\nfixtures\/raynet-sample\.json\nlib\/RaynetMapper\.java/);
+  assert.strictEqual(g('status', '--porcelain').toString(), '?? .env.local\n?? notes/\n');
+  assert.deepStrictEqual(run(dir, 'left-out', { commit: true }).result, { referenced: [], other: ['notes/scratch.txt'] });
+  for (let i = 0; i < 51; i++) write(`out/RaynetMapper${i}.log`, 'x\n');
+  const many = run(dir, 'left-out', { commit: true }).result;
+  assert.deepStrictEqual([many.referenced, many.tooMany, many.sha], [[], 52, undefined]);
+});
+
+test('suite with e2e runs the stack.md e2e command, cached apart from the full suite, and ran false without one', () => {
+  const { dir, write } = repo();
+  assert.deepStrictEqual(run(dir, 'suite', { e2e: true }).result,
+    { ran: false, pass: true, command: '', cached: false, summary: 'no e2e test command in .tdd-flow/stack.md' });
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `node -e "process.exit(3)"`\ndefault branch: main\n');
+  assert.strictEqual(run(dir, 'suite', {}).result.pass, true);
+  const red = run(dir, 'suite', { e2e: true }).result;
+  assert.deepStrictEqual([red.ran, red.pass, red.command, red.cached], [true, false, 'node -e "process.exit(3)"', false]);
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): none (no e2e suite)\ndefault branch: main\n');
+  assert.strictEqual(run(dir, 'suite', { e2e: true }).result.ran, false);
+});
+
 test('compact keeps 3 lines on pass and strips ANSI codes', () => {
   assert.strictEqual(compact('a\nb\n\x1b[32mc\x1b[0m\nd\n', true), 'b\nc\nd');
 });
@@ -575,6 +658,27 @@ function sharedRepo(paths) {
   r.g('commit', '-qam', 'shared paths');
   return r;
 }
+
+test('worktree copies the ignored env files of the main checkout, once, and never over a file or a tracked one', () => {
+  const { dir, g, write } = trackedRepo();
+  write('.gitignore', '.env\n.env.local\nbuild/\n');
+  write('apps/web/keep.txt', 'x\n');
+  write('.env.example', 'A=\n');
+  g('add', '-A');
+  g('commit', '-qm', 'app');
+  write('.env', 'DATABASE_URL=main\n');
+  write('apps/web/.env.local', 'B=1\n');
+  write('build/.env', 'C=1\n');
+  const r = run(dir, 'worktree', { slug: '12-csv' }).result;
+  const wt = (p) => path.join(r.path, p);
+  assert.deepStrictEqual(r.notes, ['copied .env from the main checkout', 'copied apps/web/.env.local from the main checkout']);
+  assert.deepStrictEqual([fs.readFileSync(wt('.env'), 'utf8'), fs.readFileSync(wt('apps/web/.env.local'), 'utf8'), fs.existsSync(wt('build'))], ['DATABASE_URL=main\n', 'B=1\n', false]);
+  assert.strictEqual(execFileSync('git', ['status', '--porcelain'], { cwd: r.path }).toString(), '');
+  fs.writeFileSync(wt('.env'), 'DATABASE_URL=own\n');
+  fs.rmSync(wt('apps/web/.env.local'));
+  assert.deepStrictEqual(run(dir, 'worktree', { slug: '12-csv' }).result.notes, ['copied apps/web/.env.local from the main checkout']);
+  assert.strictEqual(fs.readFileSync(wt('.env'), 'utf8'), 'DATABASE_URL=own\n');
+});
 
 test('worktree links each shared path to the main checkout, excludes it, and keeps the worktree clean', () => {
   const { dir, write } = sharedRepo('./storage/postgres/, storage//uploads');
@@ -1662,8 +1766,9 @@ function syncRepo(generate = true) {
     r.g('add', '-A', '--', ...Object.keys(files));
     r.g('commit', '-qm', msg);
   };
+  const onBaseAfterPull = (files) => { og('pull', '-q', 'origin', 'main'); onBase(files); };
   const parents = () => r.g('log', '-1', '--format=%P').toString().trim().split(' ').length;
-  return { ...r, onBase, commitHere, parents, head: () => r.g('rev-parse', 'HEAD').toString().trim() };
+  return { ...r, onBase, onBaseAfterPull, commitHere, parents, head: () => r.g('rev-parse', 'HEAD').toString().trim() };
 }
 
 test('sync-base merges a moved base, and leaves an up-to-date branch alone', () => {
@@ -1690,6 +1795,40 @@ test('sync-base aborts on a conflict outside the generated files', () => {
   assert.strictEqual(s.head(), head);
   assert.strictEqual(s.read('src/a.txt'), 'mine\n');
   assert.strictEqual(s.g('status', '--porcelain', '--untracked-files=no').toString(), '');
+});
+
+test('sync-base keeps both sides of a CHANGELOG and of a listed append-only file when each side only added lines', () => {
+  const s = syncRepo(false);
+  s.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\nappend-only files: docs/log.txt\n');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n', 'docs/log.txt': 'one\n' }, 'seed');
+  s.g('push', '-q', 'origin', 'HEAD:main');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- mine\n- old\n', 'docs/log.txt': 'one\nmine\n' });
+  s.onBaseAfterPull({ 'CHANGELOG.md': '# Changelog\n\n- theirs\n- old\n', 'docs/log.txt': 'one\ntheirs\n' });
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual(r, { base: 'main', merged: true, upToDate: false, regenerated: [], unioned: ['CHANGELOG.md', 'docs/log.txt'] });
+  assert.strictEqual(s.read('CHANGELOG.md'), '# Changelog\n\n- mine\n- theirs\n- old\n');
+  assert.strictEqual(s.read('docs/log.txt'), 'one\nmine\ntheirs\n');
+  assert.deepStrictEqual([s.parents(), s.g('status', '--porcelain', '--untracked-files=no').toString()], [2, '']);
+});
+
+test('sync-base does not union a CHANGELOG whose line one side changed, a deleted one, or one next to a real conflict', () => {
+  for (const [mine, theirs, alsoConflict] of [
+    ['# Changelog\n\n- old, reworded\n', '# Changelog\n\n- theirs\n- old\n', false],
+    [null, '# Changelog\n\n- theirs\n- old\n', false],
+    ['# Changelog\n\n- mine\n- old\n', '# Changelog\n\n- theirs\n- old\n', true],
+  ]) {
+    const s = syncRepo(false);
+    s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n' }, 'seed');
+    s.g('push', '-q', 'origin', 'HEAD:main');
+    if (mine === null) { s.g('rm', '-q', 'CHANGELOG.md'); s.g('commit', '-qm', 'drop'); } else s.commitHere({ 'CHANGELOG.md': mine });
+    if (alsoConflict) s.commitHere({ 'src/a.txt': 'mine\n' });
+    s.onBaseAfterPull({ 'CHANGELOG.md': theirs, ...(alsoConflict ? { 'src/a.txt': 'theirs\n' } : {}) });
+    const head = s.head();
+    const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+    assert.deepStrictEqual([r.conflict, r.merged, r.unioned], [true, false, undefined]);
+    assert.match(r.reason, alsoConflict ? /in src\/a\.txt$/ : /in CHANGELOG\.md$/);
+    assert.deepStrictEqual([s.head(), s.g('status', '--porcelain', '--untracked-files=no').toString()], [head, '']);
+  }
 });
 
 test('sync-base resolves a conflict in a generated file by regenerating it in the merge commit', () => {
@@ -2068,6 +2207,15 @@ test('suite with phase REVIEW leaves REVIEW in state.json, and status shows it a
   assert.strictEqual(run(t.dir, 'status', {}, env).result.rows[0].phase, '');
   fs.writeFileSync(stateFile, '{"feature":"12-csv","phase":"REVIEW","task":"T-1"}\n');
   assert.strictEqual(run(t.dir, 'status', {}, env).result.rows[0].phase, 'review');
+});
+
+test('tdd-implement takes an implemented spec from the planning agent as it does from the CLI plan', () => {
+  const wf = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8');
+  assert.match(wf, /approved = true if it is "approved" or "implemented"/);
+  assert.match(wf, /if \(!plan\.approved && plan\.status !== 'implemented' && !opt\.force\) throw/);
+  const { dir, write } = repo();
+  write('.tdd-flow/features/12-csv/spec.md', SPEC.replace('Status: approved', 'Status: implemented'));
+  assert.strictEqual(run(dir, 'plan', { feature: '12-csv' }).result.approved, true);
 });
 
 test('the agents set the phase through tdd-flow phase, and the workflow passes phase REVIEW to suite', () => {
@@ -2547,7 +2695,7 @@ test('note and notes: a note is delivered once, to the spec it was written for',
  * open-session against a fake `ps` (the given lines) and a fake `osascript` that logs `<app> <focus|open> <arg>` and
  * prints "focused" for a focus call of `focused` ("<app> <tty>"). `apps`: the bundles in the Applications folder.
  */
-function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], termProgram = '', osascriptBody = '' } = {}) {
+function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], termProgram = '', osascriptBody = '', sessions = [] } = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-open-'));
   const appsDir = path.join(d, 'Applications');
   for (const a of apps) fs.mkdirSync(path.join(appsDir, a), { recursive: true });
@@ -2559,9 +2707,25 @@ function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], 
     `echo "$app $kind $3" >> '${log}'`,
     `if [ "$kind" = focus ] && [ "$app $3" = '${focused}' ]; then echo focused; elif [ "$kind" = open ]; then echo opened; fi`,
   ].join('\n'));
-  const out = run(d, 'open-session', input, { TDD_FLOW_PS_BIN: ps, TDD_FLOW_OSASCRIPT_BIN: osascript, TDD_FLOW_APPS_DIRS: appsDir, TERM_PROGRAM: termProgram });
+  const out = run(d, 'open-session', input, { TDD_FLOW_PS_BIN: ps, TDD_FLOW_OSASCRIPT_BIN: osascript, TDD_FLOW_APPS_DIRS: appsDir, TERM_PROGRAM: termProgram, ...fakeClaude(sessions) });
   return { out, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
 }
+
+test('the attach command uses the id when another session name contains the name, and open-session finds a tab under either ref', () => {
+  const { dir } = trackedRepo();
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-new' });
+  run(dir, 'run-report', { slug: 'b', status: 'running', session: 's-b' });
+  const sessions = fakeClaude([
+    { id: 's-old', kind: 'background', name: 'web-on-api-105', state: 'stopped' },
+    { id: 's-new', kind: 'background', name: 'web-on-api', state: 'working' },
+    { id: 's-b', kind: 'background', name: 'csv-export-flow', state: 'working' },
+  ]);
+  const r = run(dir, 'runs-wait', { slugs: ['a', 'b'], maxMinutes: 0.005 }, sessions).result;
+  assert.deepStrictEqual(r.running, [{ slug: 'a', attach: 'claude attach s-new' }, { slug: 'b', attach: 'claude attach csv-export-flow' }]);
+  const { out } = openSession({ attach: 'claude attach s-new' },
+    { psLines: ['ttys004  claude attach web-on-api'], focused: 'iTerm /dev/ttys004', sessions: [{ id: 's-new', name: 'web-on-api' }] });
+  assert.deepStrictEqual(out.result, { attach: 'claude attach s-new', app: 'iTerm', action: 'focused' });
+});
 
 test('open-session refuses anything but "claude attach <ref>", before running ps or osascript', () => {
   for (const attach of [undefined, 'claude attach', 'claude attach a b', 'claude attach x; rm -rf ~', 'claude attach "x"', 'ls']) {
@@ -2906,4 +3070,58 @@ test('github-plan results carry the issue titles', () => {
   const out = run(os.tmpdir(), 'github-plan', { plan: { repo: 'o/app', epics: [EPIC] } }, env);
   assert.strictEqual(out.result.epics[0].title, EPIC.title);
   assert.deepStrictEqual(out.result.children.map((c) => c.title), ['Gmail #1a: connect mailboxes (epic #1)', 'Gmail #1b: web | queue (epic #1)']);
+});
+
+test('settle-questions: a [tech] question with a real file:line moves to Resolved; the others stay open for the user', () => {
+  const { dir, g, read, write } = repo();
+  write('src/config.yml', 'app:\n  gcs:\n    bucket: x\n');
+  write('src/untracked.yml', 'a: 1\n');
+  g('add', 'src/config.yml');
+  g('commit', '-qm', 'config');
+  const spec = [
+    '# Search', '', '- Slug: 12-csv', '- Status: draft', '', '## Open questions', '',
+    '- Q-1 [tech] Names of the new properties? - *assumption if unanswered:* app.search-db.url',
+    '  - option: spring.search.*',
+    '- Q-2 [user] May a guest search? - *assumption if unanswered:* no',
+    '- Q-3 [tech] Package of the class? - *assumption if unanswered:* db',
+    '- Q-4 Old untagged question? - *assumption if unanswered:* yes',
+    '- Q-5 [tech] Keep the index? - *assumption if unanswered:* keep',
+    '', '## Resolved questions', '', '## Task breakdown', '',
+  ].join('\n');
+  write('.tdd-flow/features/12-csv/spec.md', spec);
+
+  const listed = run(dir, 'settle-questions', { slug: '12-csv' });
+  assert.strictEqual(listed.ok, true, listed.error);
+  assert.deepStrictEqual(listed.result.open.map((q) => `${q.id} ${q.kind}`), ['Q-1 tech', 'Q-2 user', 'Q-3 tech', 'Q-4 user', 'Q-5 tech']);
+  assert.strictEqual(listed.result.open[0].question, 'Names of the new properties?');
+  assert.strictEqual(read('.tdd-flow/features/12-csv/spec.md'), spec);
+
+  const r = run(dir, 'settle-questions', { slug: '12-csv', settled: [
+    { id: 'Q-1', answer: 'app.search-db.*, like app.gcs.*', basis: 'src/config.yml:2', where: 'AC-1' },
+    { id: 'Q-2', answer: 'no', basis: 'src/config.yml:1' },
+    { id: 'Q-3', answer: 'db', basis: 'src/untracked.yml:1' },
+    { id: 'Q-5', answer: 'keep', basis: 'src/config.yml:99' },
+    { id: 'Q-8', answer: 'x', basis: 'src/config.yml:1' },
+    { id: 'Q-4', answer: 'yes', basis: '../outside:1' },
+  ] });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.settled, [{ id: 'Q-1', question: 'Names of the new properties?', answer: 'app.search-db.*, like app.gcs.*', basis: 'src/config.yml:2' }]);
+  assert.deepStrictEqual(r.result.refused.map((x) => `${x.id}: ${x.reason}`), [
+    'Q-2: not a [tech] question', 'Q-3: src/untracked.yml is not a file tracked in git', 'Q-5: src/config.yml has no line 99',
+    'Q-8: not under ## Open questions', 'Q-4: not a [tech] question',
+  ]);
+  assert.deepStrictEqual(r.result.open.map((q) => `${q.id} ${q.kind}`), ['Q-2 user', 'Q-3 user', 'Q-4 user', 'Q-5 user']);
+  const after = read('.tdd-flow/features/12-csv/spec.md');
+  assert.match(after, /## Resolved questions\n\n- Q-1 Names of the new properties\? - \*\*Answer:\*\* settled from src\/config\.yml:2: app\.search-db\.\*, like app\.gcs\.\* \(\d{2}\.\d{2}\.\d{4}\) → AC-1\n {2}- option: spring\.search\.\*\n/);
+  assert.match(after, /\n- Q-3 \[user\] Package of the class\?/);
+  assert.match(after, /\n- Q-4 Old untagged question\?/);
+  assert.match(run(dir, 'settle-questions', { slug: 'nope' }).error, /no \.tdd-flow\/features\/nope\/spec\.md/);
+});
+
+test('decisions: an answer settled from the code is no precedent, and answer-decision drops the kind tag', () => {
+  const { dir, g, write } = trackedRepo();
+  write('.tdd-flow/features/a-export/spec.md', decidedSpec('CSV export', '- Q-1 Names? - **Answer:** settled from src/a.yml:2: app.x.* (04.12.2026) → no change\n- Q-2 Guests? - **Answer:** no (04.12.2026) → AC-1'));
+  g('add', '.tdd-flow');
+  g('commit', '-qm', 'spec');
+  assert.deepStrictEqual(run(dir, 'decisions', {}).result.decisions.filter((x) => x.slug === 'a-export').map((x) => x.id), ['Q-2']);
 });

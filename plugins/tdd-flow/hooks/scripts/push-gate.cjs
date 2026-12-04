@@ -3,7 +3,7 @@
 // repo's type check, lint and tests, and scan the unpushed commits for secrets with gitleaks. A git command
 // that skips the repo's own hooks (`--no-verify`) is blocked outright.
 // Exit 2 blocks the command and feeds stderr back to Claude. See plugins/tdd-flow/README.md "push-gate".
-const { execSync, spawn } = require('child_process');
+const { execSync, execFileSync, spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -122,6 +122,15 @@ function stackField(root, label) {
 }
 const stackTestCommand = (root) => stackField(root, 'test command (all)');
 
+/** True when the tdd-flow CLI has this exact test command as passed on the working tree as it is now (its PASS cache). */
+function passedInCli(root, cmd, env) {
+  try {
+    const out = execFileSync(process.execPath, [path.join(__dirname, '..', '..', 'bin', 'tdd-flow'), 'test-cached'], { cwd: root, input: '{}', encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 30000, env });
+    const r = JSON.parse(out).result;
+    return r.cached === true && r.command === cmd;
+  } catch { return false; }
+}
+
 /** Checks for the repo root: [{name, cmd, needs}]. `needs` is a path that must exist first. */
 function detectChecks(root, hasCmd) {
   const has = (f) => fs.existsSync(path.join(root, f));
@@ -162,7 +171,7 @@ function detectChecks(root, hasCmd) {
     if (i >= 0) checks.splice(i, 1);
     checks.unshift({ name: 'type check (.tdd-flow/stack.md)', cmd: stackTypeCheck, fromProfile: true });
   }
-  if (stackTest) checks.push({ name: 'tests (.tdd-flow/stack.md)', cmd: stackTest, fromProfile: true });
+  if (stackTest) checks.push({ name: 'tests (.tdd-flow/stack.md)', cmd: stackTest, fromProfile: true, stackTests: true });
   else if (test) checks.push({ name: 'tests', ...test });
   return checks;
 }
@@ -244,6 +253,8 @@ async function main(input, env = process.env) {
       if (dirty) return block(`uncommitted changes in ${root}; the checks run on the working tree, so commit or stash them first:\n${dirty}`);
       for (const c of checks) {
         if (c.needs && !fs.existsSync(path.join(root, c.needs))) return block(`${c.needs} is missing in ${root} - install dependencies first (e.g. \`npm ci\`).`);
+        // The suite the tdd-flow commit step ran on these very files is not run a second time.
+        if (c.stackTests && passedInCli(root, c.cmd, runEnv)) continue;
         const left = deadline - Date.now();
         if (left < MIN_CHECK_MS) return block(`${c.name} not run: the ${BUDGET_MS / 1000} s check budget is used up.`);
         const r = await runCheck(c.cmd, root, left, runEnv);

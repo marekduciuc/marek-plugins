@@ -20,7 +20,22 @@ tdd-flow run-report <<'TDD_FLOW_JSON'
 TDD_FLOW_JSON
 ```
 
-**Report blocked and stop** means: run `run-report` with `status: "blocked"` and a short `details` (step, reason, what the user must do), print the same in your reply, and end.
+**Report blocked and stop** means: first give the block to the fixer (below); if that does not get the run going again, run `run-report` with `status: "blocked"` and a short `details` (step, reason, what the user must do, and the fixer's `cause` when there is one), print the same in your reply, and end.
+
+**The fixer first.** A block goes to the `tdd-flow:fixer` agent before it goes to the user, so the run does not stop for something that can be repaired in the worktree. Not for: a decision for the user, a PR that is already `MERGED`, and "not in the spec's worktree".
+
+1. Ask whether the fixer may try (one attempt per block on a commit, five per worktree):
+   ```bash
+   tdd-flow fix-attempt <<'TDD_FLOW_JSON'
+   {"step": "<task and phase, or the skill step>", "reason": "<the reason as reported, first line>"}
+   TDD_FLOW_JSON
+   ```
+   `allowed: false` → report blocked as above, with `why`.
+2. Dispatch the `tdd-flow:fixer` agent with the Agent tool, `model: "fable"` and `effort: "high"` (this skill asks for both), and a prompt that gives the slug, the base branch, the step and the full reason. Wait for its report.
+3. By its `status`:
+   - `fixed` → run the step it names in `resume` again and go on from there. Keep `cause` and `changes` for the PR body (**Fixed during the run**).
+   - `decision` → **report a decision** with its `user` text.
+   - `blocked`, or no usable report → report blocked with its `cause` and `user` text.
 
 **Reuse an earlier decision first.** Before you report a decision, check whether the repo already made it:
 1. Run `tdd-flow decisions` with `{"slug": "<slug>"}`. It lists the `## Resolved questions` of every other spec (`slug`, `title`, `id`, `question`, `answer`, `date`, `where`), from the newest copy of each.
@@ -36,7 +51,8 @@ TDD_FLOW_JSON
 A **plan question** is about how the approved behaviour gets built, and its answer changes only `tasks.md`, the task table, test files and **Verify** lines. No Given/When/Then outcome of any acceptance criterion or edge case changes. These count:
 - how tasks are cut or ordered, for example two tasks that must be one because the suite is red between them, or a check that belongs to a later task;
 - in which task an existing test is updated, when an approved criterion already states the new value that the test will assert;
-- a test fixture or verify command that must use a file tracked in git instead of an ignored one, with the same content checked.
+- a test fixture or verify command that must use a file tracked in git instead of an ignored one, with the same content checked;
+- a name, package, config key or file place the spec left open, when the repo already has the same kind of thing: take the precedent and name its `file:line` in the answer.
 
 These do **not** count and stay a decision for the user: two criteria that contradict each other; a criterion that the code, the framework or the data cannot satisfy as written; removing or loosening an assertion of today's behaviour that no approved criterion changes; a criterion that forbids the test edit you need (an allow-list of test changes); a review finding that needs a product call. If you are not sure which kind it is, it is a decision for the user.
 
@@ -50,7 +66,7 @@ For a plan question, do not stop:
 A task that blocks again after your own decision is reported as a decision for the user: say in the question what you decided and why it did not hold.
 
 **Report a decision and stop** is the same as report blocked, for a block that only the user can resolve because it needs a choice, not a fix. Examples: the spec contradicts itself or the code, an acceptance criterion allows two behaviours, or a review finding needs a product call. Technical failures (a red test, the environment, a merge conflict, the agent limit) stay **report blocked**. Do not guess the answer and do not go on with later tasks.
-1. Add the question to `## Open questions` in `.tdd-flow/features/<slug>/spec.md`, numbered after the highest `Q-<n>` in Open and Resolved questions: `- Q-<n> <question> - *assumption if unanswered:* <your recommendation>`. Then the options and the tasks it blocks, on indented lines.
+1. Add the question to `## Open questions` in `.tdd-flow/features/<slug>/spec.md`, numbered after the highest `Q-<n>` in Open and Resolved questions: `- Q-<n> [user] <question> - *assumption if unanswered:* <your recommendation>`. Then the options and the tasks it blocks, on indented lines.
 2. Commit only that file: `git add .tdd-flow/features/<slug>/spec.md && git commit -m "docs(<slug>): open question Q-<n>"`. Then set the rest of the uncommitted work aside with `tdd-flow set-aside` and `{"slug": "<slug>", "label": "decision-Q-<n>"}`. The restart needs a clean worktree, and the answer may change the blocked task, so it is redone from the committed code. Mention the patch path in `details`.
 3. Report it:
    ```bash
@@ -136,6 +152,19 @@ Its findings are tagged **Important**, **Nit** or **Pre-existing**. Check each I
 
 If the skill is not available, or it returns no result, dispatch the `tdd-flow:code-reviewer` agent on `git diff <base>...HEAD` against the spec instead. Its blocker and major findings count as Important, its minor findings as Nit.
 
+**End-to-end tests.** The push-gate runs only `test command (all)`, so a slower e2e suite (`test command (e2e)` in `stack.md`) would first run in CI. Run it here, with the Bash tool and `timeout: 600000`; while the printed JSON has `"again": true`, run the identical command again (it continues the same run):
+
+```bash
+tdd-flow suite <<'TDD_FLOW_JSON'
+{"e2e": true}
+TDD_FLOW_JSON
+```
+
+- `ran: false` → there is no e2e suite; nothing to do here or in step 5.
+- `waiting: true` (with `again`) → another worktree of this repo runs its e2e suite, and only one runs at a time: run the identical command again, it waits for its turn.
+- `wrote` → files the run left behind that git does not ignore (a report, traces). Do not commit them; name them in the PR body (**Test plan**) as "not git-ignored", since they keep the e2e pass from being cached.
+- `pass: false` → each failing test from `summary` is one Important finding for step 4, written as `"Important: <spec file>:<line> - the existing e2e test \"<test name>\" fails: <error line>. Expected: fix the code, or the test if the spec changed the behaviour it checks; do not add a new test. Check with: tdd-flow test -- <e2e command> <spec file>"`. When `summary` names no test, write one finding with its last lines.
+
 ## 4. One fix round
 
 If there are Important findings, run the workflow `tdd-flow:tdd-implement` once more with `{"feature": "<slug>", "findings": [...]}`. Write each finding as one string: `"Important: <file:line> - <issue>. Expected: <fix>"`.
@@ -150,31 +179,41 @@ Nit and Pre-existing findings are not fixed; they go into the PR body.
 1. `gh pr list --head feature/<slug> --state all --json number,state,url --limit 1`
    - `MERGED` → report blocked ("feature/<slug> was already merged; start a new branch").
    - `OPEN` → push only (it updates that PR) and use its URL.
-2. Bring the base in, with the Bash tool and `timeout: 600000` (it may run the generate command; while the printed JSON has `"again": true`, run the identical command again: it resumes the same merge and generate run):
+2. Take in the new files no task commit took (a task commit stages new files only in the directories the task touched):
+   ```bash
+   tdd-flow left-out <<'TDD_FLOW_JSON'
+   {"commit": true}
+   TDD_FLOW_JSON
+   ```
+   It commits the new files that a tracked file names (a fixture, a class), so the branch builds from a clean clone. Note `referenced` (committed, `sha`) and `other` (left alone) for the PR body (**Tasks**). `tooMany` → nothing was committed (tool output that is not git-ignored): name the count in the PR body.
+3. Bring the base in, with the Bash tool and `timeout: 600000` (it may run the generate command; while the printed JSON has `"again": true`, run the identical command again: it resumes the same merge and generate run):
    ```bash
    tdd-flow sync-base <<'TDD_FLOW_JSON'
    {"base": "<base>"}
    TDD_FLOW_JSON
    ```
-   It merges `origin/<base>` into the branch, so conflicts with specs merged in the meantime show up here and not when the PR is merged. It never rebases, so an open PR needs no force-push. Running this skill (and the autopilot) is the user's approval for this merge. Conflicts in `generated files` from `stack.md` are resolved by running the `generate command`, in the same merge commit; with nothing to merge, it still regenerates and commits stale generated files.
+   It merges `origin/<base>` into the branch, so conflicts with specs merged in the meantime show up here and not when the PR is merged. It never rebases, so an open PR needs no force-push. Running this skill (and the autopilot) is the user's approval for this merge. Conflicts in `generated files` from `stack.md` are resolved by running the `generate command`, in the same merge commit; with nothing to merge, it still regenerates and commits stale generated files. A conflict in a file that only grows (`CHANGELOG*`, `append-only files` in `stack.md`) where both sides only added lines is resolved by keeping the lines of both (`unioned` in the result).
    - `conflict` → report blocked: "`<base>` conflicts in <files>: run `git merge origin/<base>` in the worktree, resolve, commit, then `/tdd-flow:autopilot <slug>`" (`reason` says which files). The merge is already aborted, so the branch is as it was.
    - `generateFailed` → report blocked with `reason`.
-   - `merged` or `regenerated` → note it for the PR body (**Test plan**).
-3. `git push -u origin feature/<slug>`. The push-gate hook runs the type check, lint, tests and a secret scan first, after a merge on the merged code. If it blocks the push, report blocked with the gate's message. Never bypass it (`--no-verify`, `TDD_FLOW_PUSH_GATE=off`).
-4. With no open PR: `gh pr create --base <base> --head feature/<slug> --title "<type>(<slug>): <spec title>" --body-file <file>`. The spec title is its first `# ` heading. A spec without one takes the issue title (`gh issue view <n> --json title`) when `Source:` names an issue, else the first sentence of `## Goal`. `<type>` is `refactor` for a spec with `Source: tdd-flow simplify-codebase`, otherwise `feat`. (write the body to a file in the scratchpad or a temp directory). Body:
+   - `merged`, `regenerated` or `unioned` → note it for the PR body (**Test plan**).
+4. If step 3 found an e2e suite, run `tdd-flow suite` with `{"e2e": true}` again, the same way (after the fix round and the merge; an unchanged tree is a cache hit). `pass: false` → report blocked: "e2e tests fail after the fix round: <failing tests from `summary`>". No second fix round, and no push of a red branch.
+5. `git push -u origin feature/<slug>`. The push-gate hook runs the type check, lint, tests and a secret scan first, after a merge on the merged code. If it blocks the push, report blocked with the gate's message. Never bypass it (`--no-verify`, `TDD_FLOW_PUSH_GATE=off`).
+6. With no open PR: `gh pr create --base <base> --head feature/<slug> --title "<type>(<slug>): <spec title>" --body-file <file>`. The spec title is its first `# ` heading. A spec without one takes the issue title (`gh issue view <n> --json title`) when `Source:` names an issue, else the first sentence of `## Goal`. `<type>` is `refactor` for a spec with `Source: tdd-flow simplify-codebase`, otherwise `feat`. (write the body to a file in the scratchpad or a temp directory). Body:
    - **Summary**: the spec's goal, with a link to the source issue if `spec.md` has `Source:` with an issue
    - **Acceptance criteria**: AC ids with one line each
-   - **Tasks**: the commits from step 1 (`git log --oneline <base>..HEAD`), and refactor tasks skipped with their reason
+   - **Tasks**: the commits from step 1 (`git log --oneline <base>..HEAD`), refactor tasks skipped with their reason, and the files `left-out` committed or left alone
    - **Simplification**: the changes step 2 applied (commits). Also, with their reasons: proposals refuted by the verifier (`dropped`), proposals set aside, with the patch path, and proposals that no longer applied. "Lean already" if there were none.
    - **Decisions reused**: each question answered from an earlier decision (question, answer, source spec and Q id), if any
    - **Decisions made by the session**: each plan question you decided yourself (Q id, question, answer, the options not taken and why), if any, so the reviewer can overrule them before the merge
    - **Code review**: counts per tag; what the fix round fixed; Nit and Pre-existing findings as a list; findings dropped or set aside, with the reason
+   - **Fixed during the run**: each block the fixer repaired (step, `cause`, `changes`), if any
+   - **Flaky suite runs**: each entry of `runs` from `tdd-flow flaky` (pass `{}` on stdin): the command, the time and the first lines of `summary`. These suite runs failed and passed when run again on the same files. Leave the section out when `runs` is empty
    - **Not verified here**: the `unverified` list from step 1 (verify commands and browser checks that could not run), if any
    - **Notes received**: every note read in step 1, word for word, and what you did about each, if any
    - **Session use**: the line printed by `node "${CLAUDE_PLUGIN_ROOT}/skills/review-run/scripts/transcript.cjs" cost <this session's transcript file>` (find the file with `transcript.cjs locate <slug>`; take the newest transcript). It gives shares of tokens, not money. Leave the section out if the command fails
-   - **Test plan**: the test command from `.tdd-flow/stack.md`, that the push-gate ran it before the push, and whether `sync-base` merged `<base>` or regenerated files
+   - **Test plan**: the test command from `.tdd-flow/stack.md`, that the push-gate ran it before the push, the e2e command and its result (step 3 and step 5) if there is one, and whether `sync-base` merged `<base>` or regenerated files
    - the attribution line your instructions give for PR descriptions
-5. Read the URL that `gh pr create` printed (or `gh pr view --json url`).
+7. Read the URL that `gh pr create` printed (or `gh pr view --json url`).
 
 ## 6. Record the result
 

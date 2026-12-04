@@ -8,11 +8,27 @@ argument-hint: "[feature-slug]"
 
 Input: $ARGUMENTS - the feature slug. Without it, use `feature` from `.tdd-flow/state.json`. If neither names a spec, list the folders in `.tdd-flow/features/` whose `spec.md` has entries under `## Open questions`, and ask which one.
 
-Files: `.tdd-flow/features/<slug>/spec.md` and `tasks.md`. The format is in the `requirements-analyst` agent: questions are lines `- Q-<n> <question> - *assumption if unanswered:* <assumption>` under `## Open questions`.
+Files: `.tdd-flow/features/<slug>/spec.md` and `tasks.md`. The format is in the `requirements-analyst` agent: questions are lines `- Q-<n> [user|tech] <question> - *assumption if unanswered:* <assumption>` under `## Open questions`. `[user]`, or no tag, is a question for the user. `[tech]` is an engineering choice (a name, a config key, a test's assertion, an index) that is answered from the code and not asked.
 
 ## 1. Show all questions
 
-Read `spec.md`. Print every open question in chat as a numbered list: id, question, and the assumption. Also print the spec's `Status`. If there are none, say so and stop.
+Read `spec.md`.
+
+**Settle the `[tech]` questions first.** For each open `[tech]` question, look how the repo already does the same kind of thing (the neighbouring class, the existing config keys, a test of the same shape, a written convention) and decide. If your answer differs from the assumption, change the criteria, tasks and **Verify** lines as step 2 describes. Then record all of them in one call:
+
+```bash
+tdd-flow settle-questions <<'TDD_FLOW_JSON'
+{"slug": "<slug>", "settled": [{"id": "Q-<n>", "answer": "<one sentence with the reason>", "basis": "<file>:<line>", "where": "<ids the answer touches, or no change>"}]}
+TDD_FLOW_JSON
+```
+
+`basis` is a line of a file tracked in git that shows the precedent. The command moves each accepted question to `## Resolved questions` as `settled from <file>:<line>: <answer>`, turns a refused one (`refused`, with the reason) into a `[user]` question, and returns `open`: every question that is still open. Leave out a question that turns out to change what a user sees or gets, and one you find no file for: change its tag to `[user]` in `spec.md`.
+
+Print the answers settled from the code as a list, one line each (id, answer, basis), also the ones already in `## Resolved questions`. Do not ask about them.
+
+**Reopen a settled answer.** When the user names a resolved question (`/tdd-flow:resolve-questions <slug> Q-<n>`, or "I want Q-<n> differently"), ask it as in step 2 with the settled answer as the assumption. Then replace the answer and date of its line under `## Resolved questions` (without `settled from`), and change what the new answer decides.
+
+Then print every open question in chat as a numbered list: id, question, and the assumption. Also print the spec's `Status`. If there are none, say so and stop.
 
 If the status is `approved` or later (`implemented`, `done`), say that an answer which changes the acceptance criteria or tasks sets the spec back to `draft`. Then it needs approval again before the autopilot or `tdd-implement` takes it. Ask whether to go on.
 
