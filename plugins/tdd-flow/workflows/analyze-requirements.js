@@ -178,7 +178,7 @@ const KINDS =
   'Every Open question starts with its kind after the id: "- Q-<n> [user] ..." or "- Q-<n> [tech] ...". ' +
   '[user]: the assumption changes what a user sees or gets (behaviour, data, permissions, security, cost, a new dependency, scope), or only the user knows the fact. ' +
   '[tech]: an engineering choice with the same observable behaviour either way (a name, a package, a config key, how a test asserts, an index, an internal limit), or an assumption that keeps today\'s behaviour; a later step answers it from the code. ' +
-  'What the flow fixes is no question at all: one spec is one pull request, the branch name, the next free migration number. When unsure, [user]. In the returned openQuestions keep the id and the kind of each.\n'
+  'What the flow fixes is no question at all: one spec is one pull request, the branch name, the next free migration number (a spec never names a migration version or another number of a sequence, and never reserves one for another spec: the implementer takes the next free one). When unsure, [user]. In the returned openQuestions keep the id and the kind of each.\n'
 const TRIAGE = {
   type: 'object',
   required: ['clear', 'questions', 'size', 'reason', 'modules'],
