@@ -2900,13 +2900,25 @@ const relayFile = (id) => {
   const r = git('rev-parse', '--absolute-git-dir');
   return r.code === 0 && r.out.trim() ? path.join(r.out.trim(), 'tdd-flow', 'relay', `${id}.json`) : null;
 };
-/** Saves a printed output for `replay`; best effort, a failure never fails the command. */
+const RELAY_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * Saves a printed output for `replay`; best effort, a failure never fails the command. Written through a temporary
+ * file, so a replay never reads half of it. Ids are per run (the workflow adds a token of its args), so the files of
+ * earlier runs are never overwritten: those older than a week are removed here.
+ */
 function saveRelay(id, text) {
   try {
     const f = relayFile(id);
     if (!f) return;
-    fs.mkdirSync(path.dirname(f), { recursive: true });
-    fs.writeFileSync(f, text);
+    const dir = path.dirname(f);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${f}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, f);
+    const old = Date.now() - RELAY_KEEP_MS;
+    for (const name of fs.readdirSync(dir)) {
+      try { const g = path.join(dir, name); if (fs.statSync(g).mtimeMs < old) fs.rmSync(g, { force: true }); } catch { /* another run removed it */ }
+    }
   } catch { /* replay then reports that nothing was saved */ }
 }
 

@@ -173,9 +173,18 @@ function relayProblem(r, schema, check) {
   if (missing.length || extra.length) return `array sizes differ (CLI: ${missing.join(' ') || '-'}; relayed: ${extra.join(' ') || '-'})`
   return r.ok && r.result && check ? check(r.result) : ''
 }
+// Two runs in one checkout must not share saved outputs (five analyses at once all wrote context-1 and replayed each
+// other's): the id carries a token of this run's args. A script cannot use Math.random() or the clock (a resumed run
+// has to repeat its prompts), so the token is a hash; two runs with the same args still share, and do the same work.
+const relayRun = (() => {
+  const s = JSON.stringify(typeof args === 'undefined' ? null : args) || ''
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619)
+  return (h >>> 0).toString(36)
+})()
 let relays = 0
 async function cli(cmd, input, schema, o = {}) {
-  const id = `${cmd}-${++relays}`, label = o.label || cmd
+  const id = `${cmd}-${relayRun}-${++relays}`, label = o.label || cmd
   const relay = (command, stdin, model, lbl) => run(
     `Run with the Bash tool (timeout 600000):\n\ntdd-flow ${command} <<'TDD_FLOW_JSON'\n${JSON.stringify(stdin)}\nTDD_FLOW_JSON\n\n` +
     (o.repeat && command === cmd ? `While the printed JSON has "again": true, run the identical command again (at most ${o.repeat} runs).\n` : '') +
