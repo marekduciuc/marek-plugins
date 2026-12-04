@@ -1406,7 +1406,8 @@ function allSpecs(skip) {
 // `- Q-<n> <question> - **Answer:** <answer> (<dd.MM.yyyy>) → <where>` (format of skills/resolve-questions).
 const DECISION_LINE = /^[-*]\s+(Q-\d+)\s+(.+?)\s+-\s+\*\*Answer:\*\*\s+(.+)\s+\((\d{2}\.\d{2}\.\d{4})\)\s*→\s*(.+)$/;
 
-const SESSION_ANSWER = /^decided by the session:/i;
+// Also no precedent: an answer the flow settled from the code (`settle-questions`); the code itself is the precedent.
+const SESSION_ANSWER = /^(decided by the session|settled from \S+):/i;
 
 /** Entries of `## Resolved questions`; an indented line continues the entry above it. Lines that do not parse are counted. */
 function parseDecisions(spec) {
@@ -2089,7 +2090,8 @@ function resolveQuestion(spec, id, answer, where, date) {
   const lines = spec.split('\n');
   const heading = (name) => lines.findIndex((l) => new RegExp(`^##\\s+${esc(name)}\\s*$`, 'i').test(l));
   const sectionEnd = (h) => { let i = h + 1; while (i < lines.length && !/^#{1,2}\s/.test(lines[i])) i++; return i; };
-  const entryRe = new RegExp(`^[-*]\\s+${esc(id)}(?![0-9])\\s*(.*)$`);
+  // The kind tag of an open question (`[tech]`, `[user]`) is not part of the resolved entry.
+  const entryRe = new RegExp(`^[-*]\\s+${esc(id)}(?![0-9])\\s*(?:\\[(?:tech|user)\\]\\s*)?(.*)$`, 'i');
   const findEntry = (name) => {
     const h = heading(name);
     for (let i = h + 1, end = h < 0 ? 0 : sectionEnd(h); i < end; i++) if (entryRe.test(lines[i])) return i;
@@ -2123,6 +2125,90 @@ function resolveQuestion(spec, id, answer, where, date) {
     if (after < lines.length && /^#/.test(lines[after])) lines.splice(after, 0, '');
   }
   return lines.join('\n');
+}
+
+// ---------- settle-questions: record the answers to [tech] open questions ----------
+// `- Q-<n> [tech] <question> - *assumption if unanswered:* <assumption>`: an engineering choice the flow answers from
+// the repo. `[user]`, or no tag (specs written before the tags), is a question for the user.
+const KIND_TAG = /^\[(tech|user)\]\s*/i;
+
+/** Entries of `## Open questions`: {id, kind, question, assumption}. Indented lines continue the entry above. */
+function parseOpenQuestions(spec) {
+  const entries = [];
+  for (const line of sectionLines(spec, 'Open questions')) {
+    if (!line.trim()) continue;
+    if (/^\s/.test(line) && entries.length) entries[entries.length - 1] += ` ${line.trim()}`;
+    else if (/^[-*]\s/.test(line)) entries.push(line.trim());
+  }
+  const out = [];
+  for (const entry of entries) {
+    const m = entry.match(/^[-*]\s+(Q-\d+)\s+(.*)$/);
+    if (!m) continue;
+    const kind = ((m[2].match(KIND_TAG) || [])[1] || 'user').toLowerCase();
+    const [question, ...rest] = m[2].replace(KIND_TAG, '').split(ASSUMPTION);
+    out.push({ id: m[1], kind, question: oneLine(question, 1000), assumption: oneLine(rest.join(' '), 1000) });
+  }
+  return out;
+}
+
+/** Sets the kind tag of an open question (`kind` null: no tag). */
+function retagQuestion(spec, id, kind) {
+  const re = new RegExp(`^([-*]\\s+${esc(id)}(?![0-9])\\s+)(?:\\[(?:tech|user)\\]\\s*)?`, 'i');
+  let inside = false;
+  return spec.split('\n').map((line) => {
+    if (/^#{1,2}\s/.test(line)) { inside = /^##\s+Open questions\s*$/i.test(line); return line; }
+    return inside && re.test(line) ? line.replace(re, `$1${kind ? `[${kind}] ` : ''}`) : line;
+  }).join('\n');
+}
+
+/** Why `<file>:<line>` is no ground for an answer ('' when it is one): a file of this checkout and a line it has. */
+function basisProblem(top, basis) {
+  const m = String(basis || '').match(/^(.+?):(\d+)(?:-\d+)?$/);
+  if (!m) return 'the basis is not <file>:<line>';
+  const file = path.resolve(top, m[1]);
+  if (path.relative(top, file).startsWith('..') || path.isAbsolute(path.relative(top, file))) return `${m[1]} is outside the repository`;
+  // A tracked file only: a dependency's source, tool output or the spec itself is no precedent.
+  const tracked = spawnSync('git', ['-C', top, 'ls-files', '--error-unmatch', '--', path.relative(top, file)], { stdio: 'ignore' }).status === 0;
+  const text = tracked ? read(file) : null;
+  if (text == null) return `${m[1]} is not a file tracked in git`;
+  if (path.relative(top, file).split(path.sep)[0] === '.tdd-flow') return `${m[1]} is a spec file, not code`;
+  if (Number(m[2]) < 1 || Number(m[2]) > text.split('\n').length) return `${m[1]} has no line ${m[2]}`;
+  return '';
+}
+
+/**
+ * Records the answers an agent found for the `[tech]` open questions of a spec in this checkout. Input: {slug,
+ * settled?: [{id, answer, basis: "<file>:<line>", where?}]}. An entry is taken only when its question is open and
+ * tagged `[tech]` and its basis is a line of a file tracked in this checkout; it moves to `## Resolved questions` as
+ * `settled from <basis>: <answer>` (`decisions` leaves such answers out). A refused `[tech]` question becomes `[user]` and stays open. Returns {settled,
+ * refused, open}: `open` is every question still open, read from the file. Without `settled` it only lists them.
+ */
+function settleQuestions(inp) {
+  const slug = checkSlug(inp.slug);
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const specFile = path.join(top, featureDir(slug), 'spec.md');
+  const before = read(specFile);
+  if (before == null) throw new Error(`no ${featureDir(slug)}/spec.md`);
+  if (inp.settled != null && !Array.isArray(inp.settled)) throw new Error('settled must be a list of {id, answer, basis, where?}');
+  let spec = before;
+  const settled = [];
+  const refused = [];
+  for (const s of inp.settled || []) {
+    const id = String((s && s.id) || '');
+    const q = parseOpenQuestions(spec).find((x) => x.id === id);
+    const answer = oneLine(s && s.answer, 1000);
+    const basis = oneLine(s && s.basis);
+    const reason = !q ? 'not under ## Open questions' : q.kind !== 'tech' ? 'not a [tech] question' : !answer ? 'no answer' : basisProblem(top, basis);
+    if (reason) {
+      refused.push({ id, reason });
+      if (q && q.kind === 'tech') spec = retagQuestion(spec, id, 'user');
+      continue;
+    }
+    spec = resolveQuestion(spec, id, `settled from ${basis}: ${answer}`, oneLine(s.where) || 'no change', ddMMyyyy());
+    settled.push({ id, question: q.question, answer, basis });
+  }
+  if (spec !== before) writeAtomic(specFile, spec);
+  return { settled, refused, open: parseOpenQuestions(spec) };
 }
 
 /**
@@ -3204,7 +3290,7 @@ function testCached() {
 }
 
 const COMMANDS = {
-  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes,
 };

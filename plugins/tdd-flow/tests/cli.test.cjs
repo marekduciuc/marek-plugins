@@ -2759,3 +2759,57 @@ test('open-session turns a refused Automation permission and a failed osascript 
   const broken = openSession({ attach }, { osascriptBody: 'echo "syntax error" >&2; exit 1' });
   assert.match(broken.out.error, /osascript for iTerm failed: syntax error/);
 });
+
+test('settle-questions: a [tech] question with a real file:line moves to Resolved; the others stay open for the user', () => {
+  const { dir, g, read, write } = repo();
+  write('src/config.yml', 'app:\n  gcs:\n    bucket: x\n');
+  write('src/untracked.yml', 'a: 1\n');
+  g('add', 'src/config.yml');
+  g('commit', '-qm', 'config');
+  const spec = [
+    '# Search', '', '- Slug: 12-csv', '- Status: draft', '', '## Open questions', '',
+    '- Q-1 [tech] Names of the new properties? - *assumption if unanswered:* app.search-db.url',
+    '  - option: spring.search.*',
+    '- Q-2 [user] May a guest search? - *assumption if unanswered:* no',
+    '- Q-3 [tech] Package of the class? - *assumption if unanswered:* db',
+    '- Q-4 Old untagged question? - *assumption if unanswered:* yes',
+    '- Q-5 [tech] Keep the index? - *assumption if unanswered:* keep',
+    '', '## Resolved questions', '', '## Task breakdown', '',
+  ].join('\n');
+  write('.tdd-flow/features/12-csv/spec.md', spec);
+
+  const listed = run(dir, 'settle-questions', { slug: '12-csv' });
+  assert.strictEqual(listed.ok, true, listed.error);
+  assert.deepStrictEqual(listed.result.open.map((q) => `${q.id} ${q.kind}`), ['Q-1 tech', 'Q-2 user', 'Q-3 tech', 'Q-4 user', 'Q-5 tech']);
+  assert.strictEqual(listed.result.open[0].question, 'Names of the new properties?');
+  assert.strictEqual(read('.tdd-flow/features/12-csv/spec.md'), spec);
+
+  const r = run(dir, 'settle-questions', { slug: '12-csv', settled: [
+    { id: 'Q-1', answer: 'app.search-db.*, like app.gcs.*', basis: 'src/config.yml:2', where: 'AC-1' },
+    { id: 'Q-2', answer: 'no', basis: 'src/config.yml:1' },
+    { id: 'Q-3', answer: 'db', basis: 'src/untracked.yml:1' },
+    { id: 'Q-5', answer: 'keep', basis: 'src/config.yml:99' },
+    { id: 'Q-8', answer: 'x', basis: 'src/config.yml:1' },
+    { id: 'Q-4', answer: 'yes', basis: '../outside:1' },
+  ] });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.settled, [{ id: 'Q-1', question: 'Names of the new properties?', answer: 'app.search-db.*, like app.gcs.*', basis: 'src/config.yml:2' }]);
+  assert.deepStrictEqual(r.result.refused.map((x) => `${x.id}: ${x.reason}`), [
+    'Q-2: not a [tech] question', 'Q-3: src/untracked.yml is not a file tracked in git', 'Q-5: src/config.yml has no line 99',
+    'Q-8: not under ## Open questions', 'Q-4: not a [tech] question',
+  ]);
+  assert.deepStrictEqual(r.result.open.map((q) => `${q.id} ${q.kind}`), ['Q-2 user', 'Q-3 user', 'Q-4 user', 'Q-5 user']);
+  const after = read('.tdd-flow/features/12-csv/spec.md');
+  assert.match(after, /## Resolved questions\n\n- Q-1 Names of the new properties\? - \*\*Answer:\*\* settled from src\/config\.yml:2: app\.search-db\.\*, like app\.gcs\.\* \(\d{2}\.\d{2}\.\d{4}\) → AC-1\n {2}- option: spring\.search\.\*\n/);
+  assert.match(after, /\n- Q-3 \[user\] Package of the class\?/);
+  assert.match(after, /\n- Q-4 Old untagged question\?/);
+  assert.match(run(dir, 'settle-questions', { slug: 'nope' }).error, /no \.tdd-flow\/features\/nope\/spec\.md/);
+});
+
+test('decisions: an answer settled from the code is no precedent, and answer-decision drops the kind tag', () => {
+  const { dir, g, write } = trackedRepo();
+  write('.tdd-flow/features/a-export/spec.md', decidedSpec('CSV export', '- Q-1 Names? - **Answer:** settled from src/a.yml:2: app.x.* (04.12.2026) → no change\n- Q-2 Guests? - **Answer:** no (04.12.2026) → AC-1'));
+  g('add', '.tdd-flow');
+  g('commit', '-qm', 'spec');
+  assert.deepStrictEqual(run(dir, 'decisions', {}).result.decisions.filter((x) => x.slug === 'a-export').map((x) => x.id), ['Q-2']);
+});

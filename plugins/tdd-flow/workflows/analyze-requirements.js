@@ -8,6 +8,7 @@ export const meta = {
     { title: 'Draft', detail: '1 analyst for a small change, 3 from different angles otherwise' },
     { title: 'Synthesize', detail: 'write spec.md + tasks.md from the drafts' },
     { title: 'Critique', detail: 'small change: existing-tests, task-order and grounding critics, one revision; otherwise all seven critics, revise, then a second round' },
+    { title: 'Settle', detail: 'engineering questions ([tech]) are answered from the repo and checked by the CLI; only the user\'s questions stay open' },
   ],
 }
 
@@ -35,7 +36,7 @@ const posInt = (v, d) => (Number.isInteger(v) && v > 0 ? v : d)
 // 27: context, stack-detector, stack-fill, fetch, triage, 3 drafts and synthesis are 9 on a first run with a
 // non-GitHub tracker; 7 critics, the revision, up to 7 critics again and the second revision are 16 more; the two
 // spare slots cover a relay retry without losing the last revision. A small change uses about 8.
-const MAX_AGENTS = posInt(opt.maxAgents, 27)
+const MAX_AGENTS = posInt(opt.maxAgents, 30)
 const MAX_PARALLEL = posInt(opt.maxParallel, 2)
 const LIMIT = `tdd-flow: agent limit (${MAX_AGENTS}) reached`
 let spawned = 0, active = 0, limitHit = false
@@ -156,6 +157,27 @@ const SPEC = {
     deferred: strs,
   },
 }
+// Settle: the answers an agent found for the [tech] open questions, and what the CLI made of them.
+const SETTLE = {
+  type: 'object',
+  required: ['settled'],
+  properties: { settled: { type: 'array', items: { type: 'object', required: ['id', 'answer', 'basis', 'where'], properties: { id: str, answer: str, basis: str, where: str } } } },
+}
+const SETTLED = {
+  type: 'object',
+  required: ['settled', 'refused', 'open'],
+  properties: {
+    settled: { type: 'array', items: { type: 'object', required: ['id', 'question', 'answer', 'basis'], properties: { id: str, question: str, answer: str, basis: str } } },
+    refused: { type: 'array', items: { type: 'object', required: ['id', 'reason'], properties: { id: str, reason: str } } },
+    open: { type: 'array', items: { type: 'object', required: ['id', 'kind', 'question', 'assumption'], properties: { id: str, kind: str, question: str, assumption: str } } },
+  },
+}
+// What is a question for the user, in every prompt that writes Open questions.
+const KINDS =
+  'Every Open question starts with its kind after the id: "- Q-<n> [user] ..." or "- Q-<n> [tech] ...". ' +
+  '[user]: the assumption changes what a user sees or gets (behaviour, data, permissions, security, cost, a new dependency, scope), or only the user knows the fact. ' +
+  '[tech]: an engineering choice with the same observable behaviour either way (a name, a package, a config key, how a test asserts, an index, an internal limit), or an assumption that keeps today\'s behaviour; a later step answers it from the code. ' +
+  'What the flow fixes is no question at all: one spec is one pull request, the branch name, the next free migration number. When unsure, [user]. In the returned openQuestions keep the id and the kind of each.\n'
 const TRIAGE = {
   type: 'object',
   required: ['clear', 'questions', 'size', 'reason', 'modules'],
@@ -332,6 +354,7 @@ try {
     `Write ${dir}/tasks.md as a checklist: "- [ ] T-1 <title> (AC-1, AC-2)"; end the line of a setup task with " [setup]" and of a ui task (it changes what the user sees) with " [ui]". A spec with ui tasks has a "## UI" section, and a criterion only a browser can show carries one "- **Check (browser):** ..." line (see "Task kinds" in your instructions). Every criterion of a setup task needs a "- **Verify:** \`<command>\`" line in spec.md (or "- **Verify (manual):**" only when no automatic check exists). In a repo with no test suite, put the setup task that installs the test framework before the first tdd task.\n` +
     stateStep +
     'If .tdd-flow/ is not in .gitignore, do not change .gitignore - just mention it in assumptions.\n' +
+    KINDS +
     (decisions.length
       ? 'Earlier decisions of other specs are below. An open question that one of them answers (same subject, same behaviour) is not listed as open: put it under ## Resolved questions as ' +
         '"- Q-<n> <question> - **Answer:** <answer>, as decided in <slug> Q-<m> (<dd.MM.yyyy of that decision>) → <where it went>", and apply the answer to the criteria. ' +
@@ -435,6 +458,7 @@ try {
   // The last revision is checked by no critic: it says itself what it could not fix (deferred).
   const revise = (issues, last) => run(
     `Revise ${dir}/spec.md and ${dir}/tasks.md to fix these review issues. Where an issue needs information only the user has, add it to Open questions with your assumption instead of guessing.\n` +
+    KINDS +
     'Do not change what ## Resolved questions decided: a finding against one of them becomes a new Open question that names that Q id.\n' +
     'An existing test that asserts what the spec changes: if no criterion says existing tests stay unchanged, name the test (file:line) and its new assertion in the AC and in the task that makes the change, so the test-writer updates it in RED. If a criterion says they stay unchanged, the spec contradicts itself: add an Open question (which wins), with your assumption; do not resolve it silently.\n' +
     'A task-order issue: the full suite must be green after every task. Merge the tasks, move the update of the existing test into the task that breaks it, or narrow the check; keep the task table and tasks.md in step.\n' +
@@ -501,6 +525,36 @@ try {
   const testHits = hits('existing-tests'), crossHits = hits('cross-spec')
   if (testHits.length) log(`Existing tests assert what the spec changes: ${testHits.length}`)
   if (crossHits.length) log(`Contradictions with other specs: ${crossHits.length}`)
+  // ---------- Settle ----------
+  // Engineering choices are not asked: an agent answers each [tech] open question from the repo, and the CLI takes an
+  // answer only with a file:line of a tracked file, moves it to Resolved questions and lists what is still open.
+  let openQuestions = spec.openQuestions, settledQuestions = [], settleNote = ''
+  if (spec.acCount > 0 && (spec.openQuestions || []).some(q => /\[tech\]/i.test(q))) {
+    phase('Settle')
+    const answered = await run(
+      `Answer the [tech] questions under ## Open questions of ${dir}/spec.md from the repository. Leave the [user] questions alone.\n` +
+      'For each [tech] question, find how this repo already does the same kind of thing (a neighbouring class, an existing config key, a test of the same shape, a convention in a README or CLAUDE.md) and take that. ' +
+      'Without a precedent, take the assumption when it is the cheaper choice to undo. Return each as {id, answer (one sentence with the reason), basis, where}: ' +
+      '`basis` is "<file>:<line>" of a file tracked in git that shows the precedent or the code the choice is about (path from the repo root; never a spec file); `where` names the ids the answer touches, or "no change".\n' +
+      'If the question turns out to change what a user sees or gets, or you find no file to ground the answer on, leave it out: it will be asked.\n' +
+      `When your answer differs from the assumption the spec was written on, change the criteria, the task table, ${dir}/tasks.md and the Verify lines to match, keeping the ids` +
+      (recheck ? '; if the spec says Status: approved (or later) and you change criteria or tasks, set Status: draft' : '') + '. ' +
+      'Do not move, retag or edit the question lines themselves: the next step does that.',
+      { agentType: A('requirements-analyst'), model: M.strong, schema: SETTLE, label: 'settle', phase: 'Settle' })
+    if (limitHit) throw new Error(LIMIT)
+    if (answered && answered.settled.length) {
+      const r = await cli('settle-questions', { slug: req.slug, settled: answered.settled }, SETTLED, { label: 'settle-questions', phase: 'Settle' })
+      if (r.ok) {
+        settledQuestions = r.result.settled
+        openQuestions = r.result.open.map(q => `${q.id} [${q.kind}] ${q.question} - assumption if unanswered: ${q.assumption}`)
+        if (r.result.refused.length) log(`Not settled, left for the user: ${r.result.refused.map(x => `${x.id} (${x.reason})`).join('; ')}`)
+        log(`Settled ${settledQuestions.length} engineering question(s) from the code; ${openQuestions.length} open`)
+      } else {
+        // A relay that failed may still have run the command: the spec file says what is open.
+        settleNote = `Settling the [tech] questions may not have finished (${r.error}): read ## Open questions and ## Resolved questions of spec.md instead of the openQuestions listed here.`
+      }
+    }
+  }
   const found = {
     // Round two reports an unfixed round-one issue again: count each critic's issue at one place once.
     critiqueFixesApplied: Math.max(0, new Set(all.filter(isSerious).map(i => `${i.critic} ${i.where}`)).size - unresolved.length),
@@ -518,9 +572,10 @@ try {
       // acCount is 0 only in the placeholder, which a revision replaces.
       specChanged: spec.acCount > 0,
       // Every open question of the revised spec. Without a revision the spec on disk is unchanged and not read here.
-      ...(spec.acCount > 0 ? { openQuestions: spec.openQuestions } : {}),
+      ...(spec.acCount > 0 ? { openQuestions, settledQuestions } : {}),
+      ...(settleNote ? { settleNote } : {}),
       ...found,
-      next: 'Show the user what the recheck changed in spec.md and tasks.md (diff against the copies taken before the run), with existingTestsChanged, crossSpecFindings and unresolvedFindings (review issues the revision could not fix, now open questions). Ask the open questions the spec has now, one at a time. Do not run the recheck again in this conversation. A spec whose Status went back to draft needs the user\'s approval again.',
+      next: 'Show the user what the recheck changed in spec.md and tasks.md (diff against the copies taken before the run), with existingTestsChanged, crossSpecFindings and unresolvedFindings (review issues the revision could not fix, now open questions). Print settledQuestions (engineering questions answered from the code: id, answer, basis) as a list, one line each, without asking about them. Ask only the open questions the spec has now, one at a time. Do not run the recheck again in this conversation. A spec whose Status went back to draft needs the user\'s approval again.',
     }
   }
   return {
@@ -531,7 +586,10 @@ try {
     tasksPath: spec.tasksPath,
     acceptanceCriteria: spec.acCount,
     tasks: spec.tasks,
-    openQuestions: spec.openQuestions,
+    openQuestions,
+    // Engineering questions answered from the code ({id, question, answer, basis}); they are under ## Resolved questions.
+    settledQuestions,
+    ...(settleNote ? { settleNote } : {}),
     assumptions: spec.assumptions || [],
     // Which analysis ran: "small" (one draft, three critics, one revision) or "full"; escalated = why a small one became full.
     size: lane,
@@ -539,7 +597,7 @@ try {
     ...(escalated ? { escalated } : {}),
     ...found,
     ...(active ? { stateKept: `.tdd-flow/state.json still names ${active.feature} (spec ${active.specStatus}), so commands without a slug work on that feature. Pass {feature: "${req.slug}"} to tdd-implement, document and deploy, or delete ${active.feature}'s spec folder if it is abandoned.` } : {}),
-    next: 'GATE: say which analysis ran (size with sizeReason, and escalated when set; a small one can be run again with {input, size: "full"}). Show the user the spec summary, including existingTestsChanged (existing tests the spec changes), crossSpecFindings (contradictions with other specs, fixed from an earlier decision or now an open question) and unresolvedFindings (review issues the last revision could not fix, now open questions). Print the open questions in chat as a numbered list, then ask them one at a time and update spec.md after each answer (/tdd-flow:resolve-questions <slug>). After they approve, set "Status: approved" in spec.md, then run /tdd-flow:tdd-implement.',
+    next: 'GATE: say which analysis ran (size with sizeReason, and escalated when set; a small one can be run again with {input, size: "full"}). Show the user the spec summary, including existingTestsChanged (existing tests the spec changes), crossSpecFindings (contradictions with other specs, fixed from an earlier decision or now an open question) and unresolvedFindings (review issues the last revision could not fix, now open questions). Print settledQuestions (engineering questions answered from the code) as a list, one line each: id, answer, basis; do not ask about them, the user reopens one by naming it (/tdd-flow:resolve-questions <slug> Q-<n>). Then print the open questions in chat as a numbered list, ask only those one at a time and update spec.md after each answer (/tdd-flow:resolve-questions <slug>). After they approve, set "Status: approved" in spec.md, then run /tdd-flow:tdd-implement.',
   }
 } catch (e) {
   if (!limitHit) throw e

@@ -51,7 +51,8 @@ TDD_FLOW_JSON
 A **plan question** is about how the approved behaviour gets built, and its answer changes only `tasks.md`, the task table, test files and **Verify** lines. No Given/When/Then outcome of any acceptance criterion or edge case changes. These count:
 - how tasks are cut or ordered, for example two tasks that must be one because the suite is red between them, or a check that belongs to a later task;
 - in which task an existing test is updated, when an approved criterion already states the new value that the test will assert;
-- a test fixture or verify command that must use a file tracked in git instead of an ignored one, with the same content checked.
+- a test fixture or verify command that must use a file tracked in git instead of an ignored one, with the same content checked;
+- a name, package, config key or file place the spec left open, when the repo already has the same kind of thing: take the precedent and name its `file:line` in the answer.
 
 These do **not** count and stay a decision for the user: two criteria that contradict each other; a criterion that the code, the framework or the data cannot satisfy as written; removing or loosening an assertion of today's behaviour that no approved criterion changes; a criterion that forbids the test edit you need (an allow-list of test changes); a review finding that needs a product call. If you are not sure which kind it is, it is a decision for the user.
 
@@ -65,7 +66,7 @@ For a plan question, do not stop:
 A task that blocks again after your own decision is reported as a decision for the user: say in the question what you decided and why it did not hold.
 
 **Report a decision and stop** is the same as report blocked, for a block that only the user can resolve because it needs a choice, not a fix. Examples: the spec contradicts itself or the code, an acceptance criterion allows two behaviours, or a review finding needs a product call. Technical failures (a red test, the environment, a merge conflict, the agent limit) stay **report blocked**. Do not guess the answer and do not go on with later tasks.
-1. Add the question to `## Open questions` in `.tdd-flow/features/<slug>/spec.md`, numbered after the highest `Q-<n>` in Open and Resolved questions: `- Q-<n> <question> - *assumption if unanswered:* <your recommendation>`. Then the options and the tasks it blocks, on indented lines.
+1. Add the question to `## Open questions` in `.tdd-flow/features/<slug>/spec.md`, numbered after the highest `Q-<n>` in Open and Resolved questions: `- Q-<n> [user] <question> - *assumption if unanswered:* <your recommendation>`. Then the options and the tasks it blocks, on indented lines.
 2. Commit only that file: `git add .tdd-flow/features/<slug>/spec.md && git commit -m "docs(<slug>): open question Q-<n>"`. Then set the rest of the uncommitted work aside with `tdd-flow set-aside` and `{"slug": "<slug>", "label": "decision-Q-<n>"}`. The restart needs a clean worktree, and the answer may change the blocked task, so it is redone from the committed code. Mention the patch path in `details`.
 3. Report it:
    ```bash
