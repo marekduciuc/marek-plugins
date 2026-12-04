@@ -27,7 +27,10 @@ You detect how a repository is built and tested. Be fast and factual.
 5. Detect the CI system and the issue tracker remote: run `git remote -v`; check for `.github/`, `azure-pipelines.yml`, `.gitlab-ci.yml`, `Jenkinsfile`; check which CLIs exist (`gh`, `az`, `jira`, `glab`) with `command -v`.
 6. Find what the tests need outside the repo: Testcontainers or a Docker client in the test dependencies, `docker compose` in test scripts or CI test jobs, a database URL or a service (Redis, a queue) in the test config that nothing in the tests starts.
 7. Find committed files that a command generates from the sources (an OpenAPI snapshot such as `openapi.json`, a generated API client, GraphQL types) and the command that rebuilds them. Fill `generate command` only when it rebuilds the files completely from the sources, not when it patches them. `tdd-flow sync-base` uses it to resolve merge conflicts in those files.
-8. If possible, run the test command once to confirm it works. Report the result; do not fix anything.
+8. Find port literals that bind this project to fixed ports on the machine: host ports in compose files (`"5432:5432"`), ports in local profiles and `.env` examples, in the dev and start scripts, and in the e2e configuration and tests (`localhost:8080`). List them in `fixed ports` as `<file>:<port>`. Ports in CI workflows and deploy files do not count.
+9. Decide `e2e isolated`: `yes` only when the e2e suite starts everything it needs itself (database, backend, web) on free ports the system picks and under its own compose project name, so two worktrees can run it at the same time. A suite that expects something to listen on a fixed port, or that starts a server on one, is `no`.
+10. If possible, run the test command once to confirm it works. Report the result; do not fix anything.
+11. After writing the profile, give the project its port block: run `tdd-flow ports` with `{"write": true}` on stdin (`tdd-flow` is on the Bash `PATH`). It fills the `dev ports` line of the profile; do not write that line yourself.
 
 **Output:** write the profile to the path the caller gives you (default `.tdd-flow/stack.md`) in this form, then return it verbatim:
 
@@ -38,6 +41,7 @@ test framework:
 test command (all):
 test command (single file / filter):
 test command (e2e):  (end-to-end suite that is slower than the rest and not part of `test command (all)`, e.g. `npx playwright test`, or `none`)
+e2e isolated:       (yes | no) yes: the e2e suite starts its own database, backend and web on free ports, so several worktrees run it at once; no: tdd-flow runs one worktree's e2e suite at a time
 build command:
 type check command:  (type check or compile without running tests, e.g. `npm run typecheck`, `npx tsc --noEmit`, `./mvnw -q test-compile`, `cargo check`; `none` if the language has none)
 lint/format command:
@@ -50,6 +54,8 @@ tests need:         (none | docker (...) | database (...) | services (...)) what
 shared paths:       (comma-separated repo paths without backticks or notes, or `none`) every git-ignored path in the repo that holds local state a service or command started from a git worktree would use and that must be the same as in the main checkout, whatever the technology: a database data directory a compose file with a fixed name mounts (`./storage/postgres:/var/lib/...`, resolved against the compose file's directory), a SQLite file the app opens by a relative path, an uploads or media directory. Not build output, dependency directories or caches. Every worktree links these paths to the main checkout
 dev server command: (command that serves the UI locally for a browser, from the repo root, e.g. `npm --prefix apps/web run dev`, or `none` when the repo has no UI)
 dev server url:     (the URL it serves by default, e.g. `http://localhost:5173`, or `none`)
+dev ports:          (filled by `tdd-flow ports`)
+fixed ports:        (`<file>:<port>` for each port literal outside CI and deploy files, comma-separated, or `none`) each one can collide with another project or another worktree; the fix is a variable whose default is a port of the `dev ports` block
 ci system:
 tracker:            (github | azure-devops | jira | none) + CLI available?
 default branch:
