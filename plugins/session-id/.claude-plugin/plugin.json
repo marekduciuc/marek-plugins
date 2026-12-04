@@ -1,0 +1,8 @@
+{
+  "name": "session-id",
+  "version": "0.1.0",
+  "description": "A row above the prompt with the session id and a button that copies the whole id to the clipboard.",
+  "author": { "name": "Marek Duciuc" },
+  "license": "MIT",
+  "keywords": ["session", "clipboard"]
+}
