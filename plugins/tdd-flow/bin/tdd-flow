@@ -1334,8 +1334,14 @@ function runSession(sessions, run, wtPath) {
   if (Number.isFinite(s.startedAt)) return s.startedAt >= recorded ? s : undefined;
   return Date.now() - recorded < START_GRACE_MS ? undefined : s;
 }
-/** What to pass to `claude attach`: the session name when it is one word and unique, else the id. */
-const attachRef = (sessions, s) => (s.name && !/\s/.test(s.name) && sessions.filter((x) => x.name === s.name).length === 1 ? s.name : s.id);
+/**
+ * What to pass to `claude attach`: the session name when it is one word and no other session's name contains it,
+ * else the id. `claude attach` takes a part of a name too, so `csv-export` with a `csv-export-31` beside it (the
+ * session of an earlier run) makes it ask which one is meant. `gone`: ids of sessions the list still holds but that
+ * were just removed.
+ */
+const attachRef = (sessions, s, gone = []) => (s.name && !/\s/.test(s.name)
+  && !sessions.some((x) => x.id !== s.id && !gone.includes(x.id) && String(x.name || '').includes(s.name)) ? s.name : s.id);
 
 /** Specs the autopilot can start, and why the others are skipped. Input: {slugs?: [...]} to limit the selection. */
 /** The autopilot needs specs in git, and no tracked state.json (parallel PRs would conflict on it). */
@@ -2185,8 +2191,9 @@ function answerDecision(inp) {
     if (c.code !== 0) throw new Error(`git commit failed: ${(c.err || c.out).split('\n').slice(-5).join(' ')}`);
   });
 
-  const { session, name } = restartSpec({ slug, oldSession: run.session, sessions: claudeSessions(true), name: inp.name, notes, step });
-  return { slug, id, answer, session, name, attach: `claude attach ${name}`, notes };
+  const sessions = claudeSessions(true);
+  const { session, name } = restartSpec({ slug, oldSession: run.session, sessions, name: inp.name, notes, step });
+  return { slug, id, answer, session, name, attach: `claude attach ${attachRef(sessions || [], { id: session, name }, [run.session])}`, notes };
 }
 
 /**
@@ -2258,7 +2265,7 @@ function restart(inp) {
   const { session, name } = restartSpec({ slug, oldSession, sessions, name: inp.name, notes, step });
   // A restart by a person starts the count of automatic ones afresh.
   if (!inp.auto) { try { fs.rmSync(autoRestartsFile(slug), { force: true }); } catch { /* the cap is only a guard */ } }
-  return { slug, session, name, attach: `claude attach ${name}`, notes };
+  return { slug, session, name, attach: `claude attach ${attachRef(sessions || [], { id: session, name }, [oldSession])}`, notes };
 }
 
 // ---------- open-session: the status pane's open button (macOS, iTerm2 and Terminal) ----------
@@ -2369,14 +2376,16 @@ function appleScript(app, script, arg) {
  * Brings a background session to the front: the status pane's open button. Input: {attach} ("claude attach <ref>").
  * A tab of iTerm2 or Terminal where that command runs (found by its tty) is selected and its app activated; otherwise
  * the command runs in a new tab of the terminal Claude Code runs in (TERM_PROGRAM), else iTerm2 when installed, else
- * Terminal. A session attached under another ref (its id instead of its name) is not found: a second attach opens.
+ * Terminal. A tab attached under the session's other ref (its name instead of its id, or the other way) is found too.
  * Returns {attach, app, action: "focused" | "opened"}.
  */
 function openSession(inp) {
   const m = ATTACH_COMMAND.exec(String(inp.attach ?? ''));
   if (!m) throw new Error(`attach must be "claude attach <name or id>", not ${JSON.stringify(inp.attach)}`);
   const apps = installedTerminals();
-  for (const tty of attachTtys(m[1])) {
+  const s = claudeSessions().find((x) => x.id === m[1] || x.name === m[1]);
+  const refs = [...new Set([m[1], ...(s ? [s.id, s.name].filter((r) => r && !/\s/.test(r)) : [])])];
+  for (const tty of refs.flatMap(attachTtys)) {
     for (const app of apps) if (appleScript(app, app.focus, tty) === 'focused') return { attach: inp.attach, app: app.name, action: 'focused' };
   }
   const app = apps.find((a) => a.termProgram === process.env.TERM_PROGRAM) || apps[0];
