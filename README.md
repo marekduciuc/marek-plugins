@@ -5,6 +5,7 @@ Personal Claude Code plugin marketplace.
 | Plugin | What it does |
 |---|---|
 | [tdd-flow](plugins/tdd-flow/README.md) | End-to-end dev pipeline on dynamic workflows: requirements analysis, TDD implementation, documentation, CI/CD deployment |
+| [session-id](plugins/session-id/README.md) | A row above the prompt with the session id and a button that copies it |
 
 ## Install
 
@@ -13,6 +14,7 @@ In Claude Code:
 ```
 /plugin marketplace add marekduciuc/marek-plugins
 /plugin install tdd-flow@marek-plugins
+/plugin install session-id@marek-plugins
 ```
 
 From a local clone:

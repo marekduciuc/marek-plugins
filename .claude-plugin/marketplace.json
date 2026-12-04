@@ -14,6 +14,15 @@
       "author": { "name": "Marek Duciuc" },
       "license": "MIT",
       "keywords": ["tdd", "workflows", "agents", "ci-cd"]
+    },
+    {
+      "name": "session-id",
+      "source": "./plugins/session-id",
+      "description": "A row above the prompt with the session id and a button that copies the whole id to the clipboard.",
+      "version": "0.1.0",
+      "author": { "name": "Marek Duciuc" },
+      "license": "MIT",
+      "keywords": ["session", "clipboard"]
     }
   ]
 }
