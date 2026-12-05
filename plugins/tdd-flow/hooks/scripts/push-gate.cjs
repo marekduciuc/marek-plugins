@@ -1,7 +1,8 @@
 'use strict';
 // push-gate: PreToolUse gate for Bash. Before Claude runs `git push` or `gh pr create`, run the target
 // repo's type check, lint and tests, and scan the unpushed commits for secrets with gitleaks. A git command
-// that skips the repo's own hooks (`--no-verify`) is blocked outright.
+// that skips the repo's own hooks (`--no-verify`) is blocked outright. With `test area` lines in .tdd-flow/stack.md only the
+// areas the pushed diff touches are tested; a pass is cached per tree and command, so the same content is not tested twice.
 // Exit 2 blocks the command and feeds stderr back to Claude. See plugins/tdd-flow/README.md "push-gate".
 const { execSync, execFileSync, spawn } = require('child_process');
 const crypto = require('crypto');
@@ -15,6 +16,12 @@ const GIT_PUSH_RE = /\bgit(?:\s+(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?))*\s+push\b/;
 const PUSH_RE = new RegExp(`${GIT_PUSH_RE.source}|\\bgh\\s+pr\\s+create\\b`);
 // Docs-only pushes skip the tests. No `.txt`: requirements.txt / CMakeLists.txt are build input.
 const DOC_RE = /(\.(md|mdx|rst|adoc|png|jpe?g|gif|svg|webp|ico|pdf)|(^|\/)(LICENSE|NOTICE|AUTHORS|CODEOWNERS)(\.\w+)?)$/i;
+// Other files no local suite tests: git's ignore list, CI and GitHub config, tdd-flow's notes, editor settings.
+// Not .eslintignore/.prettierignore/.editorconfig: lint and formatters read them.
+const NO_SUITE_RE = /(^|\/)(\.gitignore|\.mailmap)$|^(\.github|\.tdd-flow|\.vscode|\.idea)\//;
+/** True for a changed file that no test suite checks: docs, images, .gitignore, .github/ and the like. */
+const noSuite = (p) => DOC_RE.test(p) || NO_SUITE_RE.test(p);
+const CACHE_LINES = 200;
 const DIRTY_CMD = "git status --porcelain --untracked-files=no -- . ':(exclude).tdd-flow'";
 
 /** True only for a `git push` that cannot publish code (--dry-run/-n or --delete/-d, no later --no-d*). */
@@ -35,19 +42,28 @@ function publishesNothing(seg) {
 
 /**
  * Unquoted push/PR segments of a shell command with the directory each one runs in: `git -C <dir>` or
- * an earlier `cd <dir>` in the same command, else `cwd`. Quoted text and heredoc commit messages are
- * not commands. `bash -c "..."` and `eval` are not parsed (known gap).
+ * an earlier `cd <dir>` in the same command, also inside `( ... )` or `{ ...; }` (a subshell's cd ends with
+ * the subshell), else `cwd`. `head` is the branch of `gh pr create --head/-H <branch>` (an `owner:` prefix
+ * dropped). Quoted text and heredoc commit messages are not commands. `bash -c "..."` and `eval` are not
+ * parsed (known gap); a quoted --head value is not read.
  */
 function pushTargets(cmd, cwd) {
   const out = [];
   for (const piece of pieces(cmd)) {
     let dir = cwd;
+    const outer = []; // dir before each open subshell
     for (const seg of piece.split(/[;&|\n]+/)) {
-      const cd = seg.match(/^\s*cd\s+([^\s']+)\s*$/);
-      if (cd) { dir = path.resolve(dir, cd[1].replace(/^~(?=\/|$)/, process.env.HOME || '~')); continue; }
-      if (!PUSH_RE.test(seg)) continue;
-      const c = seg.match(/\bgit\s+(?:--[\w-]+(?:=\S+)?\s+)*-C\s+([^\s']+)/);
-      out.push({ seg, dir: c ? path.resolve(dir, c[1]) : dir });
+      for (let i = (seg.match(/^[\s({]*/)[0].match(/\(/g) || []).length; i > 0; i--) outer.push(dir);
+      const cd = seg.match(/^[\s({]*cd\s+([^\s'(){}]+)[\s)}]*$/);
+      if (cd) dir = path.resolve(dir, cd[1].replace(/^~(?=\/|$)/, process.env.HOME || '~'));
+      else if (PUSH_RE.test(seg)) {
+        const c = seg.match(/\bgit\s+(?:--[\w-]+(?:=\S+)?\s+)*-C\s+([^\s'()]+)/);
+        const t = { seg, dir: c ? path.resolve(dir, c[1]) : dir };
+        const h = /\bgh\s+pr\s+create\b/.test(seg) && seg.match(/\s(?:--head(?:=|\s+)|-H\s*)([^\s'(){}]+)/);
+        if (h) t.head = h[1].replace(/^[^:/]+:/, '');
+        out.push(t);
+      }
+      for (let i = (seg.match(/[\s)}]*$/)[0].match(/\)/g) || []).length; i > 0 && outer.length; i--) dir = outer.pop();
     }
   }
   return out;
@@ -144,17 +160,63 @@ function stackField(root, label) {
 }
 const stackTestCommand = (root) => stackField(root, 'test command (all)');
 
-/** True when the tdd-flow CLI has this exact test command as passed on the working tree as it is now (its PASS cache). */
-function passedInCli(root, cmd, env) {
+/**
+ * The commands of `cmds` the tdd-flow CLI has as passed on the working tree as it is now (its PASS cache:
+ * `tdd-flow test`, the commit step), plus `test command (all)` when that passed. Empty when the CLI cannot tell.
+ */
+function passedInCli(root, cmds, env) {
   try {
-    const out = execFileSync(process.execPath, [path.join(__dirname, '..', '..', 'bin', 'tdd-flow'), 'test-cached'], { cwd: root, input: '{}', encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 30000, env });
+    const out = execFileSync(process.execPath, [path.join(__dirname, '..', '..', 'bin', 'tdd-flow'), 'test-cached'], { cwd: root, input: JSON.stringify({ commands: cmds }), encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 30000, env });
     const r = JSON.parse(out).result;
-    return r.cached === true && r.command === cmd;
-  } catch { return false; }
+    return new Set([...(Array.isArray(r.passed) ? r.passed : []), ...(r.cached === true && r.command ? [r.command] : [])]);
+  } catch { return new Set(); }
 }
 
-/** Checks for the repo root: [{name, cmd, needs}]. `needs` is a path that must exist first. */
-function detectChecks(root, hasCmd) {
+// The gate's own record of passed checks: one line `<tree> <hash of the command>` per pass, newest first, in the
+// repo's common git dir (shared by its worktrees). A pass counts only for the same tree, i.e. the same content.
+const cmdHash = (cmd) => crypto.createHash('sha256').update(cmd).digest('hex').slice(0, 16);
+const readPasses = (file) => { try { return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+function recordPasses(file, tree, cmds) {
+  const add = cmds.map((c) => `${tree} ${cmdHash(c)}`);
+  const lines = [...add, ...readPasses(file).filter((l) => !add.includes(l))].slice(0, CACHE_LINES);
+  try { fs.writeFileSync(file, `${lines.join('\n')}\n`); } catch { /* cache is optional */ }
+}
+
+/** `test area (<path prefix>): \`<command>\`` lines of stack.md (the same format the tdd-flow CLI reads). */
+function stackAreas(root) {
+  let txt;
+  try { txt = fs.readFileSync(path.join(root, '.tdd-flow', 'stack.md'), 'utf8'); } catch { return []; }
+  const out = [];
+  const re = /^[ \t]*[-*]?[ \t]*test area[ \t]*\(([^)]+)\)[ \t]*:[ \t]*`([^`]+)`/gmi;
+  for (let m; (m = re.exec(txt));) {
+    const prefix = m[1].trim().replace(/^\.\//, '').replace(/\/*$/, '/');
+    const cmd = m[2].trim();
+    if (prefix !== '/' && cmd && !/^(unknown|none|n\/a)\b/i.test(cmd)) out.push({ prefix, cmd });
+  }
+  return out;
+}
+
+/**
+ * The stack.md test checks for the files the push changes (`changed`, null when unknown): with `test area` lines and
+ * every changed file that needs a suite inside some area, one check per changed area; when every area changed, a file
+ * lies outside all areas, or the diff is unknown, `test command (all)`.
+ */
+function stackTestChecks(root, changed) {
+  const all = stackTestCommand(root);
+  if (!all) return [];
+  const full = [{ name: 'tests (.tdd-flow/stack.md)', cmd: all, fromProfile: true, stackTests: true }];
+  const areas = stackAreas(root);
+  if (!areas.length || !changed) return full;
+  const files = changed.filter((f) => !noSuite(f));
+  if (!files.length || files.some((f) => !areas.some((a) => f.startsWith(a.prefix)))) return full;
+  const hit = areas.filter((a) => files.some((f) => f.startsWith(a.prefix)));
+  if (hit.length === areas.length) return full;
+  const cmds = [...new Set(hit.map((a) => a.cmd))];
+  return cmds.map((cmd) => ({ name: `tests of ${hit.filter((a) => a.cmd === cmd).map((a) => a.prefix).join(', ')} (.tdd-flow/stack.md test area)`, cmd, fromProfile: true, stackTests: true, area: true }));
+}
+
+/** Checks for the repo root: [{name, cmd, needs}]. `needs` is a path that must exist first. `changed`: see stackTestChecks. */
+function detectChecks(root, hasCmd, changed = null) {
   const has = (f) => fs.existsSync(path.join(root, f));
   const read = (f) => { try { return fs.readFileSync(path.join(root, f), 'utf8'); } catch { return ''; } };
   const checks = [];
@@ -186,14 +248,14 @@ function detectChecks(root, hasCmd) {
   }
   // A stack profile knows the repo better than the root manifests (a monorepo has none): its type check runs
   // first, unless the test command already contains it, and its test command replaces the detected one.
-  const stackTest = stackTestCommand(root);
+  const stackTests = stackTestChecks(root, changed);
   const stackTypeCheck = stackField(root, 'type check command');
-  if (stackTypeCheck && !(stackTest || '').includes(stackTypeCheck)) {
+  if (stackTypeCheck && !(stackTests.length && stackTests.every((c) => c.cmd.includes(stackTypeCheck)))) {
     const i = checks.findIndex((c) => c.name.startsWith('typecheck'));
     if (i >= 0) checks.splice(i, 1);
     checks.unshift({ name: 'type check (.tdd-flow/stack.md)', cmd: stackTypeCheck, fromProfile: true });
   }
-  if (stackTest) checks.push({ name: 'tests (.tdd-flow/stack.md)', cmd: stackTest, fromProfile: true, stackTests: true });
+  if (stackTests.length) checks.push(...stackTests);
   else if (test) checks.push({ name: 'tests', ...test });
   return checks;
 }
@@ -249,36 +311,66 @@ async function main(input, env = process.env) {
   const hasCmd = (c) => !!git(`command -v ${c}`, cwd);
   const deadline = Date.now() + BUDGET_MS;
 
-  const roots = [...new Set(targets.map((t) => git('git rev-parse --show-toplevel', t.dir)).filter(Boolean))];
-  for (const root of roots) {
-    const onlyGh = targets.every((t) => !GIT_PUSH_RE.test(t.seg));
+  const gitA = (args, dir) => { try { return execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30000, env: runEnv }).trim(); } catch { return ''; } };
+  const cacheFileOf = (root) => path.join(path.resolve(root, git('git rev-parse --git-common-dir', root) || '.git'), 'tdd-flow-push-gate');
 
-    // ---- Tests, lint, type check ----
+  /** The checks for `rev` of the repo at `root` (see README "push-gate": own gate, pre-push hook, no code changed). */
+  const planChecks = (root, rev, gitPush) => {
     const hooksDir = git('git config core.hooksPath', root) || git('git rev-parse --git-path hooks', root);
     const gitPrePush = (() => { try { fs.accessSync(path.resolve(root, hooksDir, 'pre-push'), fs.constants.X_OK); return true; } catch { return false; } })();
     let ownGate = false;
     try { ownGate = fs.readdirSync(path.join(root, '.claude', 'hooks')).some((f) => f.startsWith('pre-push-check')); } catch { /* no hooks dir */ }
     const defRef = git('git symbolic-ref --quiet --short refs/remotes/origin/HEAD', root) ||
       ['origin/main', 'origin/master'].find((r) => git(`git rev-parse --verify --quiet ${r}`, root)) || '';
-    const changed = defRef ? git(`git diff --name-only --no-renames ${defRef}...HEAD`, root).split('\n').filter(Boolean) : null;
-    const docsOnly = changed !== null && changed.length > 0 && changed.every((p) => DOC_RE.test(p));
-    const head = git('git rev-parse HEAD', root);
-    const cacheFile = path.resolve(root, git('git rev-parse --git-path tdd-flow-push-gate', root) || '.git/tdd-flow-push-gate');
-    const detected = ownGate || docsOnly || (gitPrePush && !onlyGh) ? [] : detectChecks(root, hasCmd);
-    // The cache key is HEAD plus the check commands, so a changed stack.md command reruns the checks for the same commit.
-    const cacheKey = head && detected.length ? `${head} ${crypto.createHash('sha256').update(detected.map((c) => c.cmd).join('\n')).digest('hex').slice(0, 16)}` : '';
-    let cached = false;
-    try { cached = !!cacheKey && fs.readFileSync(cacheFile, 'utf8').trim() === cacheKey; } catch { /* no cache */ }
+    const diff = defRef ? gitA(['diff', '--name-only', '--no-renames', `${defRef}...${rev}`, '--'], root) : null;
+    const changed = diff === null || (diff === '' && !gitA(['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], root)) ? null : diff.split('\n').filter(Boolean);
+    const noCode = changed !== null && changed.length > 0 && changed.every(noSuite);
+    return ownGate || noCode || (gitPrePush && gitPush) ? [] : detectChecks(root, hasCmd, changed);
+  };
+  /** Whether `cmd` passed on `tree` (the gate's record), or, for an area's command, `test command (all)` did. */
+  const passedOn = (passes, tree, root) => (c) => !!tree && [c.cmd, ...(c.area ? [stackTestCommand(root)] : [])].some((x) => passes.includes(`${tree} ${cmdHash(x)}`));
 
-    const checks = cached ? [] : detected;
+  const roots = new Map(); // repo root -> whether a `git push` (not only `gh pr create`) targets it
+  for (const t of targets) {
+    const top = git('git rev-parse --show-toplevel', t.dir);
+    if (!top) continue;
+    let root = top;
+    if (t.head) {
+      // gh pr create --head <branch>: check that branch where it is checked out, not the checkout the command runs in.
+      const wt = gitA(['worktree', 'list', '--porcelain'], top).split('\n\n')
+        .map((b) => ({ dir: (b.match(/^worktree (.+)$/m) || [])[1], branch: (b.match(/^branch refs\/heads\/(.+)$/m) || [])[1] }))
+        .find((w) => w.dir && w.branch === t.head);
+      if (wt) root = wt.dir;
+      else {
+        // Not checked out anywhere: its pushed head must already have passed the checks (the push of it ran them).
+        const pushed = gitA(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${t.head}^{commit}`], top);
+        if (!pushed) return block(`\`gh pr create --head ${t.head}\`: ${t.head} is not checked out in any worktree of ${top} and has no pushed head (origin/${t.head}), so the checks cannot run on it. Push it from its checkout first, and run \`gh pr create\` there, e.g. \`(cd <its worktree> && gh pr create ...)\`.`);
+        const tree = gitA(['rev-parse', `${pushed}^{tree}`], top);
+        const ok = passedOn(readPasses(cacheFileOf(top)), tree, top);
+        if (!planChecks(top, pushed, false).every(ok)) return block(`\`gh pr create --head ${t.head}\`: no passing check run is recorded for the pushed head of ${t.head} (origin/${t.head}, ${pushed.slice(0, 7)}), and ${t.head} is not checked out in any worktree of ${top}. Check it out (\`git switch ${t.head}\` or a worktree) and run \`gh pr create\` there, e.g. \`(cd <its worktree> && gh pr create ...)\`.`);
+        continue;
+      }
+    }
+    roots.set(root, roots.get(root) || GIT_PUSH_RE.test(t.seg));
+  }
+  for (const [root, gitPush] of roots) {
+    // ---- Tests, lint, type check ----
+    const detected = planChecks(root, 'HEAD', gitPush);
+    const tree = git('git rev-parse HEAD^{tree}', root);
+    const cacheFile = cacheFileOf(root);
+    const gatePassed = passedOn(readPasses(cacheFile), tree, root);
+    const checks = detected.filter((c) => !gatePassed(c));
     if (checks.length) {
       let skipped = false;
       const dirty = git(DIRTY_CMD, root);
       if (dirty) return block(`uncommitted changes in ${root}; the checks run on the working tree, so commit or stash them first:\n${dirty}`);
+      // A suite the tdd-flow CLI passed on these very files (`tdd-flow test`, the commit step) is not run a second time.
+      const stackCmds = checks.filter((c) => c.stackTests).map((c) => c.cmd);
+      const cli = stackCmds.length ? passedInCli(root, stackCmds, runEnv) : new Set();
+      const allPassed = cli.has(stackTestCommand(root));
       for (const c of checks) {
         if (c.needs && !fs.existsSync(path.join(root, c.needs))) return block(`${c.needs} is missing in ${root} - install dependencies first (e.g. \`npm ci\`).`);
-        // The suite the tdd-flow commit step ran on these very files is not run a second time.
-        if (c.stackTests && passedInCli(root, c.cmd, runEnv)) continue;
+        if (c.stackTests && (cli.has(c.cmd) || (c.area && allPassed))) continue;
         const left = deadline - Date.now();
         if (left < MIN_CHECK_MS) return block(`${c.name} not run: the ${BUDGET_MS / 1000} s check budget is used up.`);
         const r = await runCheck(c.cmd, root, left, runEnv);
@@ -293,8 +385,8 @@ async function main(input, env = process.env) {
       }
       const after = git(DIRTY_CMD, root);
       if (after) return block(`the checks modified tracked files (a lint --fix or formatter?). Review and commit them, then push again:\n${after}`);
-      // A skipped check verified nothing, so this commit is not marked as passed.
-      if (cacheKey && !skipped) { try { fs.writeFileSync(cacheFile, `${cacheKey}\n`); } catch { /* cache is optional */ } }
+      // A skipped check verified nothing, so this tree is not marked as passed.
+      if (tree && !skipped) recordPasses(cacheFile, tree, checks.map((c) => c.cmd));
     }
 
     // ---- Secret scan on commits that are on no remote yet ----
@@ -320,4 +412,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { main, pushTargets, skipsHooks, changesHeadBeforePush, publishesNothing, detectChecks, stackField, stackTestCommand, runCheck };
+module.exports = { main, pushTargets, skipsHooks, changesHeadBeforePush, publishesNothing, detectChecks, stackField, stackTestCommand, stackAreas, stackTestChecks, noSuite, runCheck };

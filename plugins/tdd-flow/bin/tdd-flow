@@ -3727,19 +3727,27 @@ function fixAttempt(inp) {
   return { allowed: true, attempt: attempts.length };
 }
 
-/** True when `command` is in the PASS cache for the working tree as it is now. */
-function isCachedPass(command) {
+/** The commands of `commands` that are in the PASS cache for the working tree as it is now (the tree is hashed once). */
+function cachedPasses(commands) {
   const top = gitOut('rev-parse', '--show-toplevel');
-  const cache = command && top ? testCache(command) : null;
-  const tree = cache ? worktreeHash(top) : '';
-  return !!tree && cache.entries.some((e) => e.key === cache.keyOf(tree));
+  const list = commands.filter(Boolean);
+  const caches = top && list.length ? list.map((c) => [c, testCache(c)]).filter(([, c]) => c) : [];
+  const tree = caches.length ? worktreeHash(top) : '';
+  return tree ? caches.filter(([, c]) => c.entries.some((e) => e.key === c.keyOf(tree))).map(([cmd]) => cmd) : [];
 }
+const isCachedPass = (command) => cachedPasses([command]).length > 0;
 
-/** Whether `test command (all)` already passed on the working tree as it is now (the PASS cache). For the push-gate, so the suite the commit step just ran is not run a second time before the push. */
-function testCached() {
+/**
+ * Whether `test command (all)` already passed on the working tree as it is now (the PASS cache), and which of the
+ * given `commands` (a test area's command, run as `tdd-flow test -- '<command>'` from the root) did. For the
+ * push-gate, so a suite that just passed on these files is not run a second time before the push.
+ */
+function testCached(input = {}) {
   const stack = readStack();
   const command = stack && !none(stack.testAll) ? stack.testAll : '';
-  return { command, cached: isCachedPass(command) };
+  const asked = Array.isArray(input.commands) ? input.commands.filter((c) => typeof c === 'string' && c) : [];
+  const passed = cachedPasses([...new Set([command, ...asked])]);
+  return { command, cached: !!command && passed.includes(command), passed: passed.filter((c) => asked.includes(c)) };
 }
 
 // ---------- palette ----------
