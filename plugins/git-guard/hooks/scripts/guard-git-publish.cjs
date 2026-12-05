@@ -12,7 +12,7 @@ const os = require('os')
 
 /**
  * The command behind a wrapper that only changes the environment or the priority (`env -u CI npm test`,
- * `time git status`, `nice -n 10 ...`, `nohup ...`, `command git ...`), or null when the line is no such wrapper or has
+ * `time git status`, `nice -n 10 ...`, `nohup ...`, `command git ...`, `timeout 60 ...`, `stdbuf -oL ...`), or null when the line is no such wrapper or has
  * an option this function does not know (`env -S`, `nohup --`): then the wrapper rule decides. `command -v` runs nothing.
  */
 function unwrap(tokens) {
@@ -29,15 +29,31 @@ function unwrap(tokens) {
       else break
     }
   } else if (name === 'command') { if (/^-[vV]$/.test(tokens[i] || '')) return [] } // `command -v git` only looks the name up
-  else return null
+  else if (name === 'timeout' || name === 'gtimeout') {
+    for (;;) {
+      const w = tokens[i] || ''
+      if (/^(-[fpv]|--foreground|--preserve-status|--verbose|-[sk].+|--signal=.*|--kill-after=.*)$/.test(w)) i++
+      else if (/^(-[sk]|--signal|--kill-after)$/.test(w)) i += 2 // the value is the next word
+      else break
+    }
+    if (!/^(\d+(\.\d*)?|\.\d+)[smhd]?$/.test(tokens[i] || '')) return null // the DURATION
+    i++
+  } else if (name === 'stdbuf' || name === 'gstdbuf') {
+    for (;;) {
+      const w = tokens[i] || ''
+      if (/^(-[ioe].+|--(input|output|error)=.*)$/.test(w)) i++
+      else if (/^(-[ioe]|--(input|output|error))$/.test(w)) i += 2 // the MODE is the next word
+      else break
+    }
+  } else return null
   if (i >= tokens.length || tokens[i].startsWith('-')) return null
   // `env cd x` runs /usr/bin/cd in a child and does not move the shell; `time cd` and `command cd` do.
-  if (/^(env|nice|nohup)$/.test(name) && /^(cd|pushd|popd)$/.test(tokens[i])) return null
+  if (/^(env|nice|nohup|g?timeout|g?stdbuf)$/.test(name) && /^(cd|pushd|popd)$/.test(tokens[i])) return null
   return tokens.slice(i)
 }
 
 const KEYWORD = /\b(git|gh|mvnw?|gradlew?|npm|pnpm|yarn|npx)\b/
-const WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'eval', 'xargs', 'exec', 'env', 'command', 'nohup', 'sudo', 'time', 'nice', 'watch', 'parallel'])
+const WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'eval', 'xargs', 'exec', 'env', 'command', 'nohup', 'sudo', 'time', 'nice', 'watch', 'parallel', 'timeout', 'gtimeout', 'stdbuf', 'gstdbuf'])
 const BRANCH_CHANGERS = new Set(['checkout', 'switch', 'worktree', 'stash', 'reset', 'pull', 'update-ref', 'rebase', 'merge', 'symbolic-ref', 'cherry-pick', 'revert', 'am'])
 // Marker segments for the parentheses of a subshell: a `cd` inside `( ... )` ends with it.
 const OPEN = '\u0000('
@@ -246,7 +262,7 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
     if (tokens[0] === OPEN) { outer.push({ dir, dirKnown }); continue }
     if (tokens[0] === CLOSE) { const before = outer.pop(); if (before) ({ dir, dirKnown } = before); continue }
     // Leading `!` and variable assignments (GIT_* can redirect git to another repo), then a wrapper that runs the rest
-    // of the line unchanged (`env`, `time`, `nice`, `nohup`, `command`): repeated, because each can follow the other
+    // of the line unchanged (`env`, `time`, `nice`, `nohup`, `command`, `timeout`, `stdbuf`): repeated, because each can follow the other
     // (`time FOO=1 env -u CI git push`). What is left is checked as the command itself.
     for (;;) {
       while (tokens.length && (tokens[0] === '!' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]))) {
