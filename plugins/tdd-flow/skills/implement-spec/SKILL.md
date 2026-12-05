@@ -241,6 +241,13 @@ None → skip. Otherwise record them once:
    - **Test plan**: the test command from `.tdd-flow/stack.md`, that it passed after the merge of `<base>` (step 4) and the push-gate checked the pushed commit, the e2e command and its result (step 3 and step 5) if there is one, and whether `sync-base` merged `<base>` or regenerated files
    - the attribution line your instructions give for PR descriptions
 7. Read the URL that `gh pr create` printed (or `gh pr view --json url`).
+8. With `tracker: github` in `stack.md`, confirm the PR before recording it:
+   ```bash
+   tdd-flow pr-status <<'TDD_FLOW_JSON'
+   {"branch": "feature/<slug>"}
+   TDD_FLOW_JSON
+   ```
+   `open` and `pushed` both true → record `done` with its `prUrl`. Otherwise report blocked with its `reason` (no PR, a PR that is not open, or one that does not show the local HEAD): a URL alone does not prove the push arrived.
 
 ## 6. Record the result
 

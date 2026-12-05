@@ -1159,25 +1159,40 @@ function preflight(inp) {
  * After deploy's push: is there an open PR for the branch, and does it show the local HEAD? deploy reports pr_open
  * only on this, never on the release-engineer's word: a push the push-gate refused left a URL in its answer anyway
  * (symple-crm, 04.12.2026), and an older PR of the branch stays open on the commit before the refused push.
+ * GitHub can show the old head for a moment after a push: when origin's branch already is HEAD (`git ls-remote`),
+ * it waits a moment (TDD_FLOW_PR_RETRY_MS) and asks once more.
  */
-function prStatus(inp) {
+const prRetryMs = () => envMs('TDD_FLOW_PR_RETRY_MS', 2500);
+async function prStatus(inp) {
   const tr = tracker();
   if (tr !== 'github') throw new Fallback(`tracker is ${tr}; the script handles GitHub only`);
   const branch = inp.branch || gitOut('branch', '--show-current');
   if (!branch) throw new Error('no branch given and HEAD is detached');
   const head = gitOut('rev-parse', 'HEAD');
-  const r = gh('pr', 'view', branch, '--json', 'url,state,headRefOid');
-  if (r.code !== 0) {
-    if (/no (open )?pull requests? found/i.test(r.err)) {
-      return { open: false, pushed: false, reason: `no pull request exists for ${branch}: the push or gh pr create did not go through` };
-    }
+  const view = () => {
+    const r = gh('pr', 'view', branch, '--json', 'url,state,headRefOid');
+    if (r.code === 0) return JSON.parse(r.out);
+    if (/no (open )?pull requests? found/i.test(r.err)) return null;
     throw new Error(r.err || `gh pr view exited ${r.code}`);
+  };
+  let p = view();
+  if (!p) return { open: false, pushed: false, reason: `no pull request exists for ${branch}: the push or gh pr create did not go through` };
+  let onOrigin = false;
+  if (p.state === 'OPEN' && head && p.headRefOid !== head) {
+    const ls = spawnSync('git', ['ls-remote', 'origin', `refs/heads/${branch}`], { encoding: 'utf8', timeout: 30000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    onOrigin = ls.status === 0 && (ls.stdout || '').split(/\s/)[0] === head;
+    if (onOrigin) {
+      await sleep(prRetryMs());
+      p = view() || p;
+    }
   }
-  const p = JSON.parse(r.out);
   const res = { open: p.state === 'OPEN', pushed: !!head && p.headRefOid === head, prUrl: p.url, state: p.state };
+  const shown = String(p.headRefOid).slice(0, 7);
   if (!res.open) res.reason = `the pull request for ${branch} (${p.url}) is ${p.state}, not open`;
-  else if (!res.pushed) {
-    res.reason = `the open pull request ${p.url} shows commit ${String(p.headRefOid).slice(0, 7)}, local HEAD is ${head.slice(0, 7)}: the push did not reach origin (a hook such as the push-gate may have refused it)`;
+  else if (!res.pushed && onOrigin) {
+    res.reason = `origin has ${branch} at local HEAD ${head.slice(0, 7)}, but the pull request ${p.url} still shows ${shown}; run pr-status again in a moment`;
+  } else if (!res.pushed) {
+    res.reason = `the open pull request ${p.url} shows commit ${shown}, local HEAD is ${head.slice(0, 7)}: the push did not reach origin (a hook such as the push-gate may have refused it)`;
   }
   return res;
 }

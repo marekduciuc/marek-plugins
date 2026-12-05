@@ -2142,8 +2142,9 @@ test('pr-status: an open PR counts only when it shows the local HEAD', () => {
   const view = (p) => scriptedGh({ 'pr view': { out: JSON.stringify(p) } });
   const ok = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: head })).result;
   assert.deepStrictEqual([ok.open, ok.pushed, ok.prUrl, ok.reason], [true, true, 'https://github.com/o/r/pull/9', undefined]);
-  // An older PR of the branch is open, but the refused push left it on an earlier commit.
-  const stale = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: 'abc1234def' })).result;
+  // An older PR of the branch is open, but the refused push left it on an earlier commit. (https is not allowed here:
+  // the ls-remote check fails at once instead of reaching the network, and the reason stays.)
+  const stale = run(dir, 'pr-status', { branch: 'feature/12-csv' }, { ...view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: 'abc1234def' }), GIT_ALLOW_PROTOCOL: 'file' }).result;
   assert.deepStrictEqual([stale.open, stale.pushed], [true, false]);
   assert.match(stale.reason, /the push did not reach origin/);
   const merged = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'MERGED', headRefOid: head })).result;
@@ -2154,6 +2155,39 @@ test('pr-status: an open PR counts only when it shows the local HEAD', () => {
   assert.match(none.reason, /no pull request exists for feature\/12-csv/);
   assert.match(run(dir, 'pr-status', {}, scriptedGh({ 'pr view': { err: 'HTTP 502', code: 1 } })).error, /HTTP 502/);
   assert.strictEqual(run(repo().dir, 'pr-status', {}).fallback, true);
+});
+
+test('pr-status: when origin already has HEAD but the PR lags, it asks GitHub once more', () => {
+  const { dir, g } = repo();
+  // A local bare repo whose path reads as GitHub: ls-remote works without the network.
+  const origin = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-')), 'github.com', 'o', 'r.git');
+  fs.mkdirSync(origin, { recursive: true });
+  execFileSync('git', ['init', '-q', '--bare', origin]);
+  g('remote', 'add', 'origin', origin);
+  g('switch', '-q', '-c', 'feature/12-csv');
+  const head = g('rev-parse', 'HEAD').toString().trim();
+  // gh answers with the old commit first, then with `second`; the count of calls is kept in a file.
+  const ghLagging = (second) => {
+    const n = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghn-')), 'n');
+    const view = (oid) => `printf '%s\\n' '${JSON.stringify({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: oid })}'`;
+    return { TDD_FLOW_PR_RETRY_MS: '1', TDD_FLOW_GH_BIN: fakeBin('gh', `echo x >> '${n}'\nif [ "$(wc -l < '${n}')" -gt 1 ]; then ${view(second)}; else ${view('abc1234def')}; fi`), N: n };
+  };
+  const calls = (env) => fs.readFileSync(env.N, 'utf8').split('\n').filter(Boolean).length;
+  // The branch is not on origin: the push did not arrive, no second question.
+  const notPushed = ghLagging(head);
+  const missing = run(dir, 'pr-status', { branch: 'feature/12-csv' }, notPushed).result;
+  assert.deepStrictEqual([missing.pushed, calls(notPushed)], [false, 1]);
+  assert.match(missing.reason, /the push did not reach origin/);
+  g('push', '-q', origin, 'feature/12-csv');
+  // Origin has HEAD and the PR catches up: pushed.
+  const catchesUp = ghLagging(head);
+  const ok = run(dir, 'pr-status', { branch: 'feature/12-csv' }, catchesUp).result;
+  assert.deepStrictEqual([ok.open, ok.pushed, ok.reason, calls(catchesUp)], [true, true, undefined, 2]);
+  // Origin has HEAD, the PR still shows the old commit: a reason that says so, not "the push did not reach origin".
+  const stays = ghLagging('abc1234def');
+  const lag = run(dir, 'pr-status', { branch: 'feature/12-csv' }, stays).result;
+  assert.deepStrictEqual([lag.pushed, calls(stays)], [false, 2]);
+  assert.match(lag.reason, /origin has .* but the pull request .* still shows abc1234; run pr-status again/);
 });
 
 /** Runs workflows/deploy.js (mode "pr") with scripted CLI outputs (by command) and agent replies (by label). */
@@ -2196,6 +2230,20 @@ test('deploy: the agent reporting a refused push is blocked with its reason', as
   assert.strictEqual(result.status, 'blocked');
   assert.match(result.details, /TS2740/);
   assert.match(result.next, /run \/tdd-flow:deploy again/);
+});
+
+test('deploy off GitHub: an agent reporting pushed false with a PR URL is blocked, not pr_open', async () => {
+  // The 04.12.2026 incident's reply shape. Off GitHub there is no pr-status, so the agent's `pushed` is the only check.
+  const { result, calls } = await runDeploy({
+    cliOut: { preflight: { ok: false, shape: '', fallback: true, error: 'tracker is azure-devops; the script handles GitHub only' } },
+    agents: {
+      'preflight (agent)': { slug: '12-csv', base: 'main', branch: 'feature/12-csv', cliReady: true, hasCi: true, openTasks: [], secretScan: 'not_github' },
+      'open PR': { pushed: false, prUrl: 'https://dev.azure.com/o/p/_git/r/pullrequest/9', blockReason: 'pre-push hook: lint failed' },
+    },
+  });
+  assert.ok(!calls.includes('pr-status'));
+  assert.strictEqual(result.status, 'blocked');
+  assert.match(result.details, /lint failed/);
 });
 
 test('deploy: an older open PR whose head is not the local HEAD is blocked; a confirmed PR is pr_open', async () => {
