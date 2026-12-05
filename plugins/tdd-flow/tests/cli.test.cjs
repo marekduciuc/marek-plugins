@@ -10,7 +10,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const CLI = path.join(__dirname, '..', 'bin', 'tdd-flow');
 const { parseSpec, parseTasks, parseTaskTable, compact, kebab, onMergeSummary, setSpecStatus, shapeOf, specTitle } = require(CLI);
 const { checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend } = require(CLI);
-const { specPaths, serialGroups, readStack } = require(CLI);
+const { specPaths, serialGroups, readStack, readPermit } = require(CLI);
 
 const SPEC = `- Source: https://github.com/o/r/issues/12
 - Slug: 12-csv
@@ -3709,4 +3709,64 @@ test('readStack reads serial paths, [] when the key is missing', () => {
     fs.writeFileSync('.tdd-flow/stack.md', 'serial paths: `backend/`, web/\n');
     assert.deepStrictEqual(readStack().serialPaths, ['backend/', 'web/']);
   } finally { process.chdir(cwd); }
+});
+
+/** A tracked repo with an origin remote; `permit` is the path of its merge permit file. */
+function permitRepo() {
+  const r = trackedRepo();
+  r.g('remote', 'add', 'origin', 'https://example.com/acme/app.git');
+  const permit = path.join(path.resolve(r.dir, execFileSync('git', ['-C', r.dir, 'rev-parse', '--git-common-dir']).toString().trim()), 'tdd-flow', 'merge-permit.json');
+  const inRepo = (fn) => { const cwd = process.cwd(); process.chdir(r.dir); try { return fn(); } finally { process.chdir(cwd); } };
+  return { ...r, permit, inRepo };
+}
+
+test('merge-permit writes the permit and readPermit lists the branches', () => {
+  const { dir, permit, inRepo } = permitRepo();
+  const res = run(dir, 'merge-permit', { slugs: ['a', 'b'] });
+  assert.strictEqual(res.ok, true);
+  const out = res.result;
+  assert.strictEqual(fs.realpathSync(out.file), fs.realpathSync(permit));
+  assert.deepStrictEqual(out.branches, ['feature/a', 'feature/b']);
+  const file = JSON.parse(fs.readFileSync(permit, 'utf8'));
+  assert.deepStrictEqual(Object.keys(file).sort(), ['branches', 'expires', 'repo']);
+  assert.strictEqual(file.repo, 'https://example.com/acme/app.git');
+  const left = Date.parse(file.expires) - Date.now();
+  assert.ok(left > 23.9 * 3600e3 && left <= 24 * 3600e3, `expires in ${left} ms`);
+  assert.deepStrictEqual(inRepo(readPermit).branches, ['feature/a', 'feature/b']);
+  // A new permit replaces the old one.
+  run(dir, 'merge-permit', { slugs: ['c'] });
+  assert.deepStrictEqual(inRepo(readPermit).branches, ['feature/c']);
+});
+
+test('readPermit is null when expired, for another origin, or missing', () => {
+  const { dir, g, permit, inRepo } = permitRepo();
+  assert.strictEqual(inRepo(readPermit), null);
+  run(dir, 'merge-permit', { slugs: ['a'] });
+  const file = JSON.parse(fs.readFileSync(permit, 'utf8'));
+  fs.writeFileSync(permit, JSON.stringify({ ...file, expires: new Date(Date.now() - 3600e3).toISOString() }));
+  assert.strictEqual(inRepo(readPermit), null);
+  fs.writeFileSync(permit, JSON.stringify(file));
+  assert.ok(inRepo(readPermit));
+  g('remote', 'set-url', 'origin', 'https://example.com/other/app.git');
+  assert.strictEqual(inRepo(readPermit), null);
+});
+
+test('merge-permit revoke deletes the file, also when there is none', () => {
+  const { dir, permit } = permitRepo();
+  assert.strictEqual(run(dir, 'merge-permit', { revoke: true }).ok, true);
+  run(dir, 'merge-permit', { slugs: ['a'] });
+  assert.ok(fs.existsSync(permit));
+  assert.strictEqual(run(dir, 'merge-permit', { revoke: true }).ok, true);
+  assert.ok(!fs.existsSync(permit));
+});
+
+test('merge-permit refuses bad slugs and a repo without origin', () => {
+  const { dir } = permitRepo();
+  for (const slugs of [undefined, [], 'a', [1]]) assert.strictEqual(run(dir, 'merge-permit', { slugs }).ok, false);
+  const bare = trackedRepo();
+  const out = run(bare.dir, 'merge-permit', { slugs: ['a'] });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.error, /origin/);
+  const cwd = process.cwd(); process.chdir(bare.dir);
+  try { assert.strictEqual(readPermit(), null); } finally { process.chdir(cwd); }
 });

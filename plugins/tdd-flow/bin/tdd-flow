@@ -4171,10 +4171,44 @@ function githubPlan(inp) {
   };
 }
 
+const PERMIT_FILE = () => path.join(commonDir(), 'tdd-flow', 'merge-permit.json');
+const originUrl = () => gitOut('remote', 'get-url', 'origin').trim();
+
+/**
+ * The merge permit of the current repo: {repo, branches, expires}, or null when there is none, it is expired, or it was
+ * written for another origin URL. `merge-pr` and git-guard merge only with a valid permit.
+ */
+function readPermit() {
+  const repoUrl = originUrl();
+  if (!repoUrl) return null;
+  let permit;
+  try { permit = JSON.parse(fs.readFileSync(PERMIT_FILE(), 'utf8')); } catch { return null; }
+  if (!permit || permit.repo !== repoUrl || !Array.isArray(permit.branches) || !(Date.parse(permit.expires) > Date.now())) return null;
+  return permit;
+}
+
+/**
+ * merge-permit {slugs: [...]} or {revoke: true}: lets one autopilot run merge the `feature/<slug>` PRs of its plan for
+ * 24 hours (<git common dir>/tdd-flow/merge-permit.json, replaces an older one). `revoke` deletes it.
+ * Output: {file, branches, expires}, or {file, revoked: true}.
+ */
+function mergePermit(inp) {
+  const file = PERMIT_FILE();
+  if (inp.revoke) { fs.rmSync(file, { force: true }); return { file, revoked: true }; }
+  if (!Array.isArray(inp.slugs) || !inp.slugs.length || !inp.slugs.every((s) => typeof s === 'string')) throw new Error('slugs must be a non-empty array of slugs');
+  const repoUrl = originUrl();
+  if (!repoUrl) throw new Error('no origin remote: a merge permit is tied to the origin URL, add one with git remote add origin <url>');
+  const branches = inp.slugs.map((s) => `feature/${checkSlug(s)}`);
+  const expires = new Date(Date.now() + 24 * 3600e3).toISOString();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ repo: repoUrl, branches, expires }, null, 2) + '\n');
+  return { file, branches, expires };
+}
+
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
 async function main(argv) {
@@ -4239,4 +4273,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, readPermit, mergePermit, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
