@@ -530,6 +530,95 @@ test('specs skips a running session and a blocked run unless named', () => {
   assert.deepStrictEqual(run(dir, 'specs', { slugs: ['12-csv'] }, fakeClaude([])).result.runnable, [{ slug: '12-csv', title: '', resume: false, lastRun: 'blocked' }]);
 });
 
+/** A tracked repo whose specs are only the given ones: {slug: {depends?: 'none' | 'a, b', paths?: ['x/y.js']}}; committed on main. */
+function queueRepo(defs, stack = '') {
+  const r = trackedRepo();
+  r.g('rm', '-rq', '.tdd-flow/features/12-csv');
+  if (stack) r.write('.tdd-flow/stack.md', `${r.read('.tdd-flow/stack.md')}${stack}\n`);
+  for (const [slug, d] of Object.entries(defs)) {
+    const dep = d.depends == null ? '' : `- Depends on: ${d.depends}\n`;
+    r.write(`.tdd-flow/features/${slug}/spec.md`, `# Spec ${slug}\n\n- Slug: ${slug}\n- Status: ${d.status || 'approved'}\n${dep}\n## Goal\nChange ${(d.paths || []).map((p) => `\`${p}\``).join(', ')}.\n`);
+    r.write(`.tdd-flow/features/${slug}/tasks.md`, '- [ ] T-1 Do it (AC-1)\n');
+  }
+  r.g('add', '-A', '.tdd-flow');
+  r.g('commit', '-qm', 'queue specs');
+  return r;
+}
+const pr = (slug, state, number = 7) => ({ number, state, url: `https://example.test/pr/${number}`, headRefName: `feature/${slug}` });
+const queue = (dir, input, prs = [], sessions = []) => run(dir, 'queue', input, { ...fakeGh(prs), ...fakeClaude(sessions) });
+
+test('queue starts a spec whose dependencies are merged and holds the rest', () => {
+  const { dir, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: {} });
+  const r = queue(dir, {});
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.ready, [{ slug: 'a', title: 'Spec a' }]);
+  assert.deepStrictEqual(r.result.waiting, [{ slug: 'b', why: 'depends on a (not started)' }]);
+  assert.deepStrictEqual(r.result.skipped, [{ slug: 'c', why: 'no Depends on field' }]);
+  assert.deepStrictEqual(r.result.merged, []);
+  assert.deepStrictEqual(r.result.text.split('\n').map((l) => l.split(' ')[0]), ['ready', 'waiting', 'skipped']);
+  // queue changes nothing: no file, no run file, no branch.
+  assert.strictEqual(g('status', '--porcelain').toString(), '');
+  assert.strictEqual(fs.existsSync(runFilePath(dir, 'a')), false);
+  assert.strictEqual(g('branch', '--list', 'feature/*').toString(), '');
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-a' });
+  const busy = queue(dir, {}, [], [{ id: 's-a', kind: 'background', name: 'a', state: 'working' }]).result;
+  assert.deepStrictEqual(busy.ready, []);
+  assert.deepStrictEqual(busy.waiting, [{ slug: 'b', why: 'depends on a (running)' }]);
+});
+
+test('queue starts the dependent of a merged spec and holds it while the PR is open or closed', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' } });
+  const merged = queue(dir, {}, [pr('a', 'MERGED')]).result;
+  assert.deepStrictEqual(merged.ready, [{ slug: 'b', title: 'Spec b' }]);
+  assert.deepStrictEqual(merged.merged, ['a']);
+  assert.deepStrictEqual(queue(dir, {}, [pr('a', 'OPEN')]).result.waiting, [{ slug: 'b', why: 'depends on a (PR #7 open)' }]);
+  assert.deepStrictEqual(queue(dir, {}, [pr('a', 'CLOSED')]).result.waiting.find((w) => w.slug === 'b'), { slug: 'b', why: 'depends on a (PR #7 closed)' });
+});
+
+test('queue holds a dependency that is not approved or has no spec yet', () => {
+  const { dir } = queueRepo({ a: { depends: 'none', status: 'draft' }, b: { depends: 'a' }, c: { depends: '#55' } });
+  const r = queue(dir, {}).result;
+  assert.deepStrictEqual(r.waiting, [{ slug: 'b', why: 'depends on a (not approved)' }, { slug: 'c', why: 'depends on #55 (no spec yet)' }]);
+  assert.deepStrictEqual(r.skipped, [{ slug: 'a', why: 'status draft' }]);
+});
+
+test('queue runs one spec per serial group', () => {
+  const { dir } = queueRepo({ a: { depends: 'none', paths: ['backend/x.java'] }, b: { depends: 'none', paths: ['backend/x.java'] },
+    c: { depends: 'none' }, d: { depends: 'none', paths: ['web/y.ts'] } }, 'serial paths: backend/');
+  const r = queue(dir, {}).result;
+  assert.deepStrictEqual(r.ready.map((x) => x.slug), ['a', 'd']);
+  assert.deepStrictEqual(r.waiting, [{ slug: 'b', why: 'serial group backend/ busy with a' }, { slug: 'c', why: 'serial group backend/ busy with a' }]);
+  // a's PR is open: the group stays busy until it is merged or closed.
+  const open = queue(dir, {}, [pr('a', 'OPEN')]).result;
+  assert.deepStrictEqual(open.ready.map((x) => x.slug), ['d']);
+  assert.deepStrictEqual(open.waiting, [{ slug: 'b', why: 'serial group backend/ busy with a' }, { slug: 'c', why: 'serial group backend/ busy with a' }]);
+  assert.deepStrictEqual(queue(dir, {}, [pr('a', 'MERGED')]).result.ready.map((x) => x.slug), ['b', 'd']);
+});
+
+test('queue skips specs in a dependency cycle', () => {
+  const { dir } = queueRepo({ a: { depends: 'b' }, b: { depends: 'a' }, c: { depends: 'none' } });
+  const r = queue(dir, {}).result;
+  assert.deepStrictEqual(r.skipped, [{ slug: 'a', why: 'dependency cycle: a → b → a' }, { slug: 'b', why: 'dependency cycle: b → a → b' }]);
+  assert.deepStrictEqual(r.ready.map((x) => x.slug), ['c']);
+});
+
+test('queue starts at most parallel minus the running specs', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none' } });
+  const r = queue(dir, { parallel: 1 }).result;
+  assert.deepStrictEqual(r.ready.map((x) => x.slug), ['a']);
+  assert.deepStrictEqual(r.waiting, [{ slug: 'b', why: 'parallel limit 1' }, { slug: 'c', why: 'parallel limit 1' }]);
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-a' });
+  const two = queue(dir, { parallel: 2 }, [], [{ id: 's-a', kind: 'background', name: 'a', state: 'working' }]).result;
+  assert.deepStrictEqual(two.ready.map((x) => x.slug), ['b']);
+  assert.deepStrictEqual(two.waiting, [{ slug: 'c', why: 'parallel limit 2' }]);
+  assert.deepStrictEqual(queue(dir, { slugs: ['c'] }).result.ready.map((x) => x.slug), ['c']);
+});
+
+test('queue fails when gh cannot list the pull requests', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' } });
+  assert.match(run(dir, 'queue', {}, { ...fakeGh(null), ...fakeClaude([]) }).error, /gh pr list failed: gh: not logged in/);
+});
+
 test('worktree creates .claude/worktrees/<slug> on feature/<slug>, excludes it, and is reused', () => {
   const { dir, g } = trackedRepo();
   const r = run(dir, 'worktree', { slug: '12-csv' });

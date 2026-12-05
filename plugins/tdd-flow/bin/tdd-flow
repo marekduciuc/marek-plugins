@@ -1538,7 +1538,6 @@ function runSession(sessions, run, wtPath) {
 const attachRef = (sessions, s, gone = []) => (s.name && !/\s/.test(s.name)
   && !sessions.some((x) => x.id !== s.id && !gone.includes(x.id) && String(x.name || '').includes(s.name)) ? s.name : s.id);
 
-/** Specs the autopilot can start, and why the others are skipped. Input: {slugs?: [...]} to limit the selection. */
 /** The autopilot needs specs in git, and no tracked state.json (parallel PRs would conflict on it). */
 function checkSpecsInGit(base) {
   if (git('check-ignore', '-q', '--no-index', '--', '.tdd-flow/features/x/spec.md').code === 0) {
@@ -1656,7 +1655,12 @@ function specDigest(s) {
   return { slug: s.slug, title: specTitle(s.text), status: p.status || 'none', path: s.path, acs, outOfScope };
 }
 
-function specs(inp) {
+/**
+ * The specs the autopilot looks at, for `specs` and `queue`. Input: {slugs?: [...]} to limit the selection.
+ * `selected`: the slugs asked for (all spec folders when none are named); `all`: every spec folder plus the named
+ * branch-only specs; `entry(slug)`: what one spec is and why `specs` skips it (`why`), computed once per slug.
+ */
+function specSelection(inp) {
   const root = mainRoot();
   const base = baseBranch();
   checkSpecsInGit(base);
@@ -1673,45 +1677,151 @@ function specs(inp) {
   const unknown = wanted ? [...wanted].filter((s) => !slugs.includes(s) && !branchOnly.has(s)) : [];
   if (unknown.length) throw new Error(`no spec folder for: ${unknown.map((s) => `.tdd-flow/features/${s}`).join(', ')}`);
   const sessions = claudeSessions();
+  const all = [...slugs, ...branchOnly];
+  const ctx = { root, base, sessions, wanted, branchOnly };
+  const cache = new Map();
+  const entry = (slug) => { if (!cache.has(slug)) cache.set(slug, specEntry(slug, ctx)); return cache.get(slug); };
+  return { root, base, sessions, id, all, selected: all.filter((s) => !wanted || wanted.has(s)), entry };
+}
+
+/**
+ * One spec of specSelection: its text (feature/<slug>, else the base branch, else the working tree), status there and
+ * on the base, Depends on, run file, and `why` the autopilot cannot start it (unset when it can).
+ */
+function specEntry(slug, { root, base, sessions, wanted, branchOnly }) {
+  if (!SLUG.test(slug)) return { slug, specText: '', textOf: () => '', status: 'none', baseStatus: 'none', dependsOn: null, run: null, why: 'folder name is not a valid slug' };
+  const specPath = `${featureDir(slug)}/spec.md`;
+  const branch = `feature/${slug}`;
+  const hasBranch = git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0;
+  const onBranch = hasBranch ? showFile(branch, specPath) : null;
+  const committed = branchOnly.has(slug) ? null : showFile(base, specPath);
+  // A file of the spec folder from the same place as spec.md.
+  const textOf = (name) => {
+    const file = `${featureDir(slug)}/${name}`;
+    const r = onBranch && onBranch.code === 0 ? showFile(branch, file) : committed && committed.code === 0 ? showFile(base, file) : null;
+    return r ? (r.code === 0 ? r.out : '') : read(file) || '';
+  };
+  const specText = onBranch && onBranch.code === 0 ? onBranch.out : committed && committed.code === 0 ? committed.out : read(specPath) || '';
+  const parsed = parseSpec(specText);
+  const status = parsed.status || 'none';
+  const baseStatus = committed && committed.code === 0 ? parseSpec(committed.out).status || 'none' : 'none';
+  const run = readRun(slug);
+  const wtPath = path.join(root, WORKTREES, slug);
+  const e = { slug, specText, textOf, status, baseStatus, dependsOn: parsed.dependsOn, run };
+  const skip = (why) => ({ ...e, why });
+  if (status !== 'approved') return skip(`status ${status}${run && run.prUrl ? ` (${run.prUrl})` : ''}`);
+  if (committed) {
+    if (committed.code !== 0) return skip(`spec is not committed on ${base} - commit it to ${base} first`);
+    if (gitOut('status', '--porcelain', '--', specPath, `${featureDir(slug)}/tasks.md`)) {
+      return skip(`uncommitted changes in spec.md or tasks.md - commit them to ${base} first`);
+    }
+  }
+  if (isLive(findSession(sessions, run, wtPath))) return skip('a session is still running on it');
+  // Being started right now (by another autopilot): a second session on the same worktree is never wanted.
+  if (runState(slug, sessions, root).status === 'starting') return skip('is starting: its session is not working yet');
+  if (run && run.status === 'blocked' && !(wanted && wanted.has(slug))) {
+    return skip(`blocked last time: ${String(run.details || '').split('\n')[0]} - fix it, then start it by name`);
+  }
+  const hasWorktree = fs.existsSync(wtPath);
+  if (hasWorktree && exec('git', ['-C', wtPath, 'status', '--porcelain', '--untracked-files=no'], undefined, true).out.trim()) {
+    return skip(`${WORKTREES}/${slug} has uncommitted changes - commit or discard them first`);
+  }
+  // The title lets the autopilot give the background session a readable name.
+  return { ...e, title: specTitle(specText), resume: hasWorktree || !!onBranch, lastRun: run ? run.status : null };
+}
+
+/** Specs the autopilot can start, and why the others are skipped. Input: {slugs?: [...]} to limit the selection. */
+function specs(inp) {
+  const sel = specSelection(inp);
   const runnable = [];
   const skipped = [];
-  for (const slug of [...slugs, ...branchOnly]) {
-    if (wanted && !wanted.has(slug)) continue;
-    const skip = (why) => skipped.push({ slug, why });
-    if (!SLUG.test(slug)) { skip('folder name is not a valid slug'); continue; }
-    const specPath = `${featureDir(slug)}/spec.md`;
-    const branch = `feature/${slug}`;
-    const onBranch = git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0 ? showFile(branch, specPath) : null;
-    const committed = branchOnly.has(slug) ? null : showFile(base, specPath);
-    const specText = onBranch && onBranch.code === 0 ? onBranch.out : committed && committed.code === 0 ? committed.out : read(specPath) || '';
-    const status = parseSpec(specText).status || 'none';
-    const run = readRun(slug);
-    const wtPath = path.join(root, WORKTREES, slug);
-    if (status !== 'approved') { skip(`status ${status}${run && run.prUrl ? ` (${run.prUrl})` : ''}`); continue; }
-    if (committed) {
-      if (committed.code !== 0) { skip(`spec is not committed on ${base} - commit it to ${base} first`); continue; }
-      if (gitOut('status', '--porcelain', '--', specPath, `${featureDir(slug)}/tasks.md`)) {
-        skip(`uncommitted changes in spec.md or tasks.md - commit them to ${base} first`);
-        continue;
-      }
-    }
-    if (isLive(findSession(sessions, run, wtPath))) { skip('a session is still running on it'); continue; }
-    // Being started right now (by another autopilot): a second session on the same worktree is never wanted.
-    if (runState(slug, sessions, root).status === 'starting') { skip('is starting: its session is not working yet'); continue; }
-    if (run && run.status === 'blocked' && !(wanted && wanted.has(slug))) {
-      skip(`blocked last time: ${String(run.details || '').split('\n')[0]} - fix it, then start it by name`);
-      continue;
-    }
-    const hasWorktree = fs.existsSync(wtPath);
-    if (hasWorktree && exec('git', ['-C', wtPath, 'status', '--porcelain', '--untracked-files=no'], undefined, true).out.trim()) {
-      skip(`${WORKTREES}/${slug} has uncommitted changes - commit or discard them first`);
-      continue;
-    }
-    // The title lets the autopilot give the background session a readable name.
-    const title = specTitle(specText);
-    runnable.push({ slug, title, resume: hasWorktree || !!onBranch, lastRun: run ? run.status : null });
+  for (const e of sel.selected.map(sel.entry)) {
+    if (e.why) skipped.push({ slug: e.slug, why: e.why });
+    else runnable.push({ slug: e.slug, title: e.title, resume: e.resume, lastRun: e.lastRun });
   }
-  return { base, runnable, skipped, ...(id.warning ? { warnings: [id.warning] } : {}) };
+  return { base: sel.base, runnable, skipped, ...(sel.id.warning ? { warnings: [sel.id.warning] } : {}) };
+}
+
+/**
+ * The order the autopilot starts specs in. Input: {slugs?: [...], parallel?: n}. A spec is `ready` when `specs`
+ * would start it, it has a `Depends on` field, every spec it depends on is merged, no spec of its serial group (stack.md
+ * `serial paths`) runs or has an open PR, and fewer than `parallel` specs run. `running`: specs whose session runs or
+ * whose PR is open. PR states come from one `gh pr list`; changes nothing.
+ * Output: {ready: [{slug, title}], waiting: [{slug, why}], skipped: [{slug, why}], merged: [slug], running: [{slug, why}], text}.
+ */
+function queue(inp) {
+  const parallel = inp.parallel == null ? Infinity : Number(inp.parallel);
+  if (!(parallel >= 1)) throw new Error(`parallel must be a number of at least 1, not ${JSON.stringify(inp.parallel)}`);
+  const sel = specSelection(inp);
+  const r = gh('pr', 'list', '--state', 'all', '--json', 'number,state,url,headRefName', '--limit', '200');
+  if (r.code !== 0) throw new Error(ghError('gh pr list', r));
+  let prs;
+  try { prs = JSON.parse(r.out || '[]'); } catch { prs = null; }
+  if (!Array.isArray(prs)) throw new Error(`gh pr list did not return a JSON list: ${r.out.split('\n')[0]}`);
+  // gh lists the newest first: an open PR of the branch wins, then a merged one, then the newest.
+  const prOf = (slug) => {
+    const mine = prs.filter((p) => p.headRefName === `feature/${slug}`);
+    return mine.find((p) => p.state === 'OPEN') || mine.find((p) => p.state === 'MERGED') || mine[0] || null;
+  };
+  const known = new Set(sel.all);
+  const states = new Map();
+  const stateOf = (slug) => {
+    if (states.has(slug)) return states.get(slug);
+    const e = sel.entry(slug);
+    const pr = SLUG.test(slug) ? prOf(slug) : null;
+    const byUrl = e.run && e.run.prUrl ? prs.find((p) => p.url === e.run.prUrl) : null;
+    let st;
+    if (!SLUG.test(slug)) st = { kind: 'unapproved', why: 'not approved' };
+    else if ((pr && pr.state === 'MERGED') || (['implemented', 'done'].includes(e.baseStatus) && byUrl && byUrl.state === 'MERGED')) st = { kind: 'merged' };
+    else if (['running', 'starting'].includes(runState(slug, sel.sessions, sel.root).status)
+      || isLive(findSession(sel.sessions, e.run, path.join(sel.root, WORKTREES, slug)))) st = { kind: 'running', why: 'running' };
+    else if (pr && pr.state === 'OPEN') st = { kind: 'open', why: `PR #${pr.number} open` };
+    else if (pr && pr.state === 'CLOSED') st = { kind: 'closed', why: `PR #${pr.number} closed` };
+    else if (e.status !== 'approved') st = { kind: 'unapproved', why: 'not approved' };
+    else st = { kind: 'idle', why: 'not started' };
+    states.set(slug, st);
+    return st;
+  };
+  const serial = (readStack() || { serialPaths: [] }).serialPaths;
+  const groupsOf = (e) => (serial.length ? serialGroups(specPaths(e.specText, e.textOf('tasks.md')), serial) : []);
+  // A serial group is busy while a spec of it runs or its PR is open (it clashes at merge otherwise).
+  const busy = new Map();
+  for (const slug of sel.all) {
+    if (!['running', 'open'].includes(stateOf(slug).kind)) continue;
+    for (const g of groupsOf(sel.entry(slug))) if (!busy.has(g)) busy.set(g, slug);
+  }
+  let slots = parallel - sel.all.filter((s) => stateOf(s).kind === 'running').length;
+  const graph = new Map(sel.all.map((s) => [s, (sel.entry(s).dependsOn || []).filter((d) => !d.startsWith('#'))]));
+  const ready = [], waiting = [], skipped = [], merged = [], running = [];
+  for (const slug of sel.selected) {
+    const e = sel.entry(slug);
+    const st = stateOf(slug);
+    if (st.kind === 'merged') { merged.push(slug); continue; }
+    if (st.kind === 'running' || st.kind === 'open') { running.push({ slug, why: st.why }); continue; }
+    if (e.why) { skipped.push({ slug, why: e.why }); continue; }
+    if (e.dependsOn == null) { skipped.push({ slug, why: 'no Depends on field' }); continue; }
+    const cycle = dependencyCycle(graph, slug);
+    const at = cycle ? cycle.indexOf(slug) : -1;
+    if (at >= 0) { skipped.push({ slug, why: `dependency cycle: ${[...cycle.slice(at, -1), ...cycle.slice(0, at), slug].join(' → ')}` }); continue; }
+    const unmet = e.dependsOn.map((d) => (d.startsWith('#') || !known.has(d) ? `depends on ${d} (no spec yet)`
+      : stateOf(d).kind === 'merged' ? null : `depends on ${d} (${stateOf(d).why})`)).find(Boolean);
+    if (unmet) { waiting.push({ slug, why: unmet }); continue; }
+    const groups = groupsOf(e);
+    const taken = groups.find((g) => busy.has(g));
+    if (taken) { waiting.push({ slug, why: `serial group ${taken} busy with ${busy.get(taken)}` }); continue; }
+    if (slots <= 0) { waiting.push({ slug, why: `parallel limit ${parallel}` }); continue; }
+    slots--;
+    for (const g of groups) busy.set(g, slug);
+    ready.push({ slug, title: specTitle(e.specText) });
+  }
+  const text = [
+    ...ready.map((x) => `ready ${x.slug}${x.title ? `: ${x.title}` : ''}`),
+    ...running.map((x) => `running ${x.slug}: ${x.why}`),
+    ...waiting.map((x) => `waiting ${x.slug}: ${x.why}`),
+    ...skipped.map((x) => `skipped ${x.slug}: ${x.why}`),
+    ...merged.map((s) => `merged ${s}`),
+  ].join('\n');
+  return { ready, waiting, skipped, merged, running, text, ...(sel.id.warning ? { warnings: [sel.id.warning] } : {}) };
 }
 
 // ---------- stack profile ----------
@@ -4063,7 +4173,7 @@ function githubPlan(inp) {
 
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
-  'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
+  'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
