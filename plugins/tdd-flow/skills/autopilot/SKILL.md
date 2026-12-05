@@ -97,7 +97,7 @@ tdd-flow merge-permit <<'TDD_FLOW_JSON'
 TDD_FLOW_JSON
 ```
 
-Say in one line which branches it covers and until when (`expires`). Only these PRs can be merged unasked, and only until then.
+Say in one line which branches it covers and until when (`expires`). Only these PRs can be merged unasked, and only until then. PRs that an earlier run left open (`running` entries whose `why` is `PR #<n> open`) are merged now, before step 2: run **Merge** (step 3) for each of them, then `queue` again, so step 2 starts what those merges unblocked.
 
 ## 2. Start sessions
 
@@ -156,7 +156,7 @@ When `runs-wait` returns `limited: true`, a session stopped at the usage limit. 
 
 ### Merge (only with `--merge`)
 
-For each spec that `runs-wait` returned as `done`, run with the Bash tool and `timeout: 600000`, and while the result has `"again": true` (CI or a generate command still runs), run the identical command again:
+For each spec that `runs-wait` returned as `done` (and, once at the start, each PR an earlier run left open), run with the Bash tool and `timeout: 600000`, and while the result has `"again": true` (CI or a generate command still runs), run the identical command again:
 
 ```bash
 tdd-flow merge-pr <<'TDD_FLOW_JSON'
@@ -164,7 +164,7 @@ tdd-flow merge-pr <<'TDD_FLOW_JSON'
 TDD_FLOW_JSON
 ```
 
-- `merged: true` → one line: `<slug>: merged PR #<pr>`, plus `unblocked`. A `step` with it (`base`, `cleanup`) means the merge happened but that step did not: note its `reason` for the summary.
+- `merged: true` → one line: `<slug>: merged <pr>` (`pr` is the PR URL), plus `unblocked`. A `step` with it (`base`, `cleanup`) means the merge happened but that step did not: note its `reason` for the summary.
 - `step: "checks"` (red CI) or `step: "sync"` with a conflict → one repair, once per PR in this run:
   1. For a `sync` conflict, start the merge in the worktree yourself, so the fixer resolves it rather than runs it: `git -C .claude/worktrees/<slug> merge origin/<base>` (it stops with the conflicts).
   2. Dispatch the `tdd-flow:fixer` agent with the Agent tool, `model: "fable"` and `effort: "high"`, and a prompt that gives the slug, the base branch, the step (`merge-pr <step>`) and the full `reason`, and says: the worktree is `<absolute path of .claude/worktrees/<slug>>`; begin every Bash command with `cd <that path> && `; for a sync conflict, the merge is in progress: resolve the conflicted files so the spec's criteria hold and finish it with `git commit --no-edit`. Wait for its report.
@@ -175,7 +175,7 @@ TDD_FLOW_JSON
 
 ### Refill
 
-Then run `queue` again (same input as the plan) and start what is `ready` (step 2). Start `runs-wait` again for the running slugs with the latest `progress`. Leave finished slugs out: `runs-wait` returns at once for them. Repeat until nothing runs and nothing is ready. Without `--merge`, a spec waiting on an open PR stays waiting: do not poll GitHub for the merge. When nothing runs and only such waits remain, go to the summary. If `runs-wait` reports `timedOut`, list the running sessions with their `attach` commands and ask the user whether to keep waiting.
+Then run `queue` again (same input as the plan) and start what is `ready` (step 2). Start `runs-wait` again for the running slugs with the latest `progress`. Leave finished slugs out: `runs-wait` returns at once for them. Repeat until no session is left for `runs-wait` and `queue` has nothing `ready`, then go to the summary. `running` entries that are only open PRs (`PR #<n> open`: `merge blocked`, or without `--merge` waiting for your merge) do not keep the loop going. Without `--merge`, do not poll GitHub for a merge. If `runs-wait` reports `timedOut`, list the running sessions with their `attach` commands and ask the user whether to keep waiting.
 
 ### Decisions
 
