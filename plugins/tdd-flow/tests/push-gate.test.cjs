@@ -216,6 +216,7 @@ test('pushTargets reads the branch of gh pr create --head / -H', () => {
   assert.deepStrictEqual(heads('gh pr create --base main --head feature/y --fill'), ['feature/y']);
   assert.deepStrictEqual(heads('gh pr create --head=feature/y --fill'), ['feature/y']);
   assert.deepStrictEqual(heads('gh pr create -H owner:feature/y'), ['feature/y']);
+  assert.deepStrictEqual(heads('gh pr create -Hfeature/y --fill'), ['feature/y']);
   assert.deepStrictEqual(heads('(gh pr create --fill --head feature/y)'), ['feature/y']);
   assert.deepStrictEqual(heads('gh pr create --fill && git push --head-x'), ['', '']);
 });
@@ -231,6 +232,13 @@ test('stackTestChecks runs only the test areas the diff touches, else test comma
   assert.deepStrictEqual(cmds(['apps/apix/a.ts']), [markCmd('all')]); // a prefix is a directory, not a name start
   assert.deepStrictEqual(gate.stackTestChecks(repo(`test command (all): \`${markCmd('all')}\`\n`), ['apps/web/a.ts']).map((c) => c.cmd), [markCmd('all')]);
   assert.deepStrictEqual(gate.stackTestChecks(repo(null), ['a.ts']), []);
+});
+
+test('detectChecks keeps the stack type check unless every selected test command contains it', () => {
+  const dir = repo('type check command: tsc -b\ntest command (all): tsc -b && x\n- test area (a/): `tsc -b && pytest a`\n- test area (b/): `vitest`\n- test area (c/): `go test`\n');
+  const names = (changed) => gate.detectChecks(dir, () => true, changed).map((c) => c.cmd);
+  assert.deepStrictEqual(names(['a/x.py', 'b/x.ts']), ['tsc -b', 'tsc -b && pytest a', 'vitest']);
+  assert.deepStrictEqual(names(['a/x.py']), ['tsc -b && pytest a']);
 });
 
 test('noSuite: docs, .gitignore, .github/ and .tdd-flow/ need no suite; build files do', () => {

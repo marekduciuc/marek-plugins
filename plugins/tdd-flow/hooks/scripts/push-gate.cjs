@@ -59,7 +59,7 @@ function pushTargets(cmd, cwd) {
       else if (PUSH_RE.test(seg)) {
         const c = seg.match(/\bgit\s+(?:--[\w-]+(?:=\S+)?\s+)*-C\s+([^\s'()]+)/);
         const t = { seg, dir: c ? path.resolve(dir, c[1]) : dir };
-        const h = /\bgh\s+pr\s+create\b/.test(seg) && seg.match(/\s(?:--head(?:=|\s+)|-H\s+)([^\s'(){}]+)/);
+        const h = /\bgh\s+pr\s+create\b/.test(seg) && seg.match(/\s(?:--head(?:=|\s+)|-H\s*)([^\s'(){}]+)/);
         if (h) t.head = h[1].replace(/^[^:/]+:/, '');
         out.push(t);
       }
@@ -250,7 +250,7 @@ function detectChecks(root, hasCmd, changed = null) {
   // first, unless the test command already contains it, and its test command replaces the detected one.
   const stackTests = stackTestChecks(root, changed);
   const stackTypeCheck = stackField(root, 'type check command');
-  if (stackTypeCheck && !stackTests.some((c) => c.cmd.includes(stackTypeCheck))) {
+  if (stackTypeCheck && !(stackTests.length && stackTests.every((c) => c.cmd.includes(stackTypeCheck)))) {
     const i = checks.findIndex((c) => c.name.startsWith('typecheck'));
     if (i >= 0) checks.splice(i, 1);
     checks.unshift({ name: 'type check (.tdd-flow/stack.md)', cmd: stackTypeCheck, fromProfile: true });
