@@ -10,6 +10,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const CLI = path.join(__dirname, '..', 'bin', 'tdd-flow');
 const { parseSpec, parseTasks, parseTaskTable, compact, kebab, onMergeSummary, setSpecStatus, shapeOf, specTitle } = require(CLI);
 const { checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend } = require(CLI);
+const { specPaths, serialGroups, readStack } = require(CLI);
 
 const SPEC = `- Source: https://github.com/o/r/issues/12
 - Slug: 12-csv
@@ -3595,4 +3596,28 @@ test('suite with e2e takes no turn when stack.md says e2e isolated: yes', () => 
   const r = run(dir, 'suite', { e2e: true }, { TDD_FLOW_CALL_MS: '300' }).result;
   assert.deepStrictEqual([r.ran, r.pass, r.waiting], [true, true, undefined]);
   assert.strictEqual(fs.readFileSync(turn, 'utf8'), held);
+});
+
+test('serialGroups keeps the serial entries that prefix a touched path, all of them when no path is known', () => {
+  assert.deepStrictEqual(serialGroups(['backend/src/A.java'], ['backend/', 'web/']), ['backend/']);
+  assert.deepStrictEqual(serialGroups(['openapi.json'], ['openapi.json']), ['openapi.json']);
+  assert.deepStrictEqual(serialGroups([], ['backend/', 'web/']), ['backend/', 'web/']);
+});
+
+test('specPaths takes backtick tokens with a slash or an extension from spec and tasks', () => {
+  assert.deepStrictEqual(specPaths('Edit `backend/src/A.java` and `foo`', 'also `openapi.json`, `web/`'),
+    ['backend/src/A.java', 'openapi.json', 'web/']);
+});
+
+test('readStack reads serial paths, [] when the key is missing', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-serial-'));
+  fs.mkdirSync(path.join(dir, '.tdd-flow'));
+  const cwd = process.cwd();
+  try {
+    process.chdir(dir);
+    fs.writeFileSync('.tdd-flow/stack.md', 'default branch: main\n');
+    assert.deepStrictEqual(readStack().serialPaths, []);
+    fs.writeFileSync('.tdd-flow/stack.md', 'serial paths: `backend/`, web/\n');
+    assert.deepStrictEqual(readStack().serialPaths, ['backend/', 'web/']);
+  } finally { process.chdir(cwd); }
 });

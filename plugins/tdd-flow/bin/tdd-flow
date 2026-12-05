@@ -287,6 +287,20 @@ function forgetSharedLinks(root, wtPath, removed, where = '') {
   return notes;
 }
 
+/** Backtick-quoted tokens of a spec and its tasks that look like paths (contain `/` or end in an extension), in order, unique. */
+function specPaths(specText, tasksText) {
+  const out = [];
+  for (const m of `${specText || ''}\n${tasksText || ''}`.matchAll(/`([^`\s]+)`/g)) {
+    if ((m[1].includes('/') || /\.[A-Za-z0-9]+$/.test(m[1])) && !out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+/** The `serial` entries that prefix any of `paths`; all of `serial` when no path is known. */
+function serialGroups(paths, serial) {
+  return paths.length ? serial.filter((s) => paths.some((p) => p.startsWith(s))) : [...serial];
+}
+
 /** Fields of .tdd-flow/stack.md (see agents/stack-detector.md), or null if the file is missing. */
 function readStack() {
   const txt = read('.tdd-flow/stack.md');
@@ -300,7 +314,9 @@ function readStack() {
   };
   const needs = testsNeed(txt, get('tests need'));
   const shared = sharedPaths(get('shared paths'));
+  const serial = none(get('serial paths')) ? [] : get('serial paths').split(',').map((x) => x.trim().replace(/^`+|`+$/g, '').trim()).filter(Boolean);
   return {
+    serialPaths: serial,
     testsNeed: needs.need, testsNeedInferred: needs.inferred, sharedPaths: shared.paths, sharedPathErrors: shared.errors,
     language: get('language(s)'), testAll: get('test command (all)', true), testSingle: get('test command (single file / filter)', true),
     testE2e: get('test command (e2e)', true), lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
@@ -4113,4 +4129,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
