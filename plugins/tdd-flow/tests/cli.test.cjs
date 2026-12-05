@@ -440,6 +440,29 @@ test('setSpecStatus replaces only the status word', () => {
   assert.strictEqual(setSpecStatus(f, 'done'), false);
 });
 
+test('parseSpec reads Depends on', () => {
+  assert.deepStrictEqual(parseSpec('**Depends on:** 62-limits, 35-f1\n').dependsOn, ['62-limits', '35-f1']);
+  assert.deepStrictEqual(parseSpec('- Depends on: none\n').dependsOn, []);
+  assert.strictEqual(parseSpec(SPEC).dependsOn, null);
+  assert.deepStrictEqual(parseSpec('**Depends on:** #55\n').dependsOn, ['#55']);
+});
+
+test('set-depends writes the field and refuses unknown slugs and cycles', () => {
+  const { dir, read, write } = trackedRepo();
+  write('.tdd-flow/features/a/spec.md', SPEC.replace('12-csv', 'a'));
+  write('.tdd-flow/features/b/spec.md', SPEC.replace('12-csv', 'b'));
+  const specA = '.tdd-flow/features/a/spec.md';
+  const r = run(dir, 'set-depends', { slug: 'a', dependsOn: ['b'] });
+  assert.deepStrictEqual(r.result, { slug: 'a', dependsOn: ['b'], committed: false });
+  assert.match(read(specA), /- Status: approved\n\*\*Depends on:\*\* b\n/);
+  assert.match(run(dir, 'set-depends', { slug: 'b', dependsOn: ['a'] }).error, /cycle: b → a → b/);
+  assert.match(run(dir, 'set-depends', { slug: 'a', dependsOn: ['zz'] }).error, /no spec folder for: zz/);
+  assert.strictEqual(run(dir, 'set-depends', { slug: 'a', dependsOn: ['#55'] }).result.dependsOn[0], '#55');
+  run(dir, 'set-depends', { slug: 'a', dependsOn: [] });
+  assert.match(read(specA), /\*\*Depends on:\*\* none/);
+  assert.strictEqual(read(specA).match(/Depends on/g).length, 1);
+});
+
 test('commit with specStatus marks the spec implemented in the same commit', () => {
   const { dir, g, read, write } = trackedRepo();
   g('switch', '-q', '-c', 'feature/12-csv');

@@ -719,7 +719,12 @@ function setSpecStatus(file, value) {
 const CRIT_ID = String.raw`(?:AC|EC)-\d+[a-z]*(?![A-Za-z0-9])`;
 const CRIT_IDS = new RegExp(String.raw`\b${CRIT_ID}`, 'g');
 
+const DEPENDS_LINE = /^([ \t]*[-*]?[ \t]*)\**Depends on\**[ \t]*:[ \t]*\**[ \t]*(.*)$/mi;
+
 function parseSpec(spec) {
+  const dep = spec.match(DEPENDS_LINE);
+  // null: no field; []: "none"; else the slugs and `#<n>` issue references as written.
+  const dependsOn = !dep ? null : dep[2].replace(/\*+/g, '').trim().toLowerCase() === 'none' ? [] : dep[2].replace(/\*+/g, '').split(',').map((x) => x.trim()).filter(Boolean);
   const status = ((spec.match(STATUS_LINE) || [])[2] || '').toLowerCase();
   const source = ((spec.match(/^[ \t]*[-*]?[ \t]*\**Source\**[ \t]*:[ \t]*\**[ \t]*(.+)$/mi) || [])[1] || '').trim();
   const crit = {};
@@ -760,7 +765,51 @@ function parseSpec(spec) {
     if (g) cur.parts.push(g[1].replace(/\*\*/g, ''));
   }
   const text = (c) => [c.name, c.parts.join(' ')].filter(Boolean).join(': ');
-  return { status, source, crit, text };
+  return { status, source, dependsOn, crit, text };
+}
+
+/** A cycle in {slug: [slugs it depends on]} as a path that starts and ends at the same slug (from `from` if given), else null. */
+function dependencyCycle(graph, from) {
+  const done = new Set();
+  const walk = (node, trail) => {
+    if (trail.includes(node)) return [...trail.slice(trail.indexOf(node)), node];
+    if (done.has(node)) return null;
+    for (const next of graph.get(node) || []) { const c = walk(next, [...trail, node]); if (c) return c; }
+    done.add(node);
+    return null;
+  };
+  for (const start of from ? [from, ...graph.keys()] : graph.keys()) { const c = walk(start, []); if (c) return c; }
+  return null;
+}
+
+/** set-depends {slug, dependsOn}: writes the spec's `Depends on` field after its Status line (main checkout, not committed). */
+function setDepends(inp) {
+  const { slug } = inp;
+  const list = [...new Set((inp.dependsOn || []).map((x) => String(x).trim()).filter(Boolean))];
+  if (!SLUG.test(slug || '')) throw new Error(`invalid slug: ${slug}`);
+  const root = mainRoot();
+  const specFile = (x) => path.join(root, featureDir(x), 'spec.md');
+  if (read(specFile(slug)) == null) throw new Error(`no spec folder for: ${slug}`);
+  const graph = new Map();
+  for (const d of fs.readdirSync(path.join(root, '.tdd-flow/features'))) {
+    const text = read(specFile(d));
+    if (text != null) graph.set(d, (parseSpec(text).dependsOn || []).filter((x) => !x.startsWith('#')));
+  }
+  for (const d of list) {
+    if (d.startsWith('#')) { if (!/^#\d+$/.test(d)) throw new Error(`invalid issue reference: ${d}`); continue; }
+    if (!SLUG.test(d) || !graph.has(d)) throw new Error(`no spec folder for: ${d}`);
+  }
+  graph.set(slug, list.filter((x) => !x.startsWith('#')));
+  const cycle = dependencyCycle(graph, slug);
+  if (cycle) throw new Error(`cycle: ${cycle.join(' → ')}`);
+  const text = read(specFile(slug));
+  const line = `**Depends on:** ${list.length ? list.join(', ') : 'none'}`;
+  let next;
+  if (DEPENDS_LINE.test(text)) next = text.replace(DEPENDS_LINE, () => line);
+  else if (STATUS_LINE.test(text)) next = text.replace(/^.*Status\**[ \t]*:.*$/mi, (m) => `${m}\n${line}`);
+  else throw new Error(`no "Status:" line in ${featureDir(slug)}/spec.md`);
+  fs.writeFileSync(specFile(slug), next);
+  return { slug, dependsOn: list, committed: false };
 }
 
 // Task kinds: tdd (red-green-refactor), setup (verify commands), refactor (characterize, then behaviour-preserving change),
@@ -3999,7 +4048,7 @@ function githubPlan(inp) {
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
 async function main(argv) {
@@ -4064,4 +4113,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
