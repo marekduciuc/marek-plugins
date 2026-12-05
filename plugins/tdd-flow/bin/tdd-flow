@@ -1286,12 +1286,33 @@ async function prStatus(inp) {
 function gitDir() { return path.resolve(gitOut('rev-parse', '--git-dir') || '.git'); }
 
 function prChecks(pr) {
-  const r = gh('pr', 'checks', String(pr), '--json', 'name,state,bucket,link,workflow');
+  const r = gh('pr', 'checks', String(pr), '--json', 'name,state,bucket,link,workflow,completedAt');
   if (!r.out) {
     if (/no checks/i.test(r.err)) return { checks: [] };
     return { error: r.err || `gh pr checks exited ${r.code}` };
   }
-  return { checks: JSON.parse(r.out).map((c) => ({ name: c.workflow ? `${c.workflow} / ${c.name}` : c.name, bucket: c.bucket, link: c.link })) };
+  return { checks: JSON.parse(r.out).map((c) => ({ name: c.workflow ? `${c.workflow} / ${c.name}` : c.name, bucket: c.bucket, link: c.link, completedAt: c.completedAt })) };
+}
+
+/**
+ * Polls `snap()` ({checks} or {error}) until no check is pending, up to `callEnd`. No checks count as pending until
+ * NO_CHECKS_GRACE_MS after `start` (CI may take a while to register checks for a new push), then as `none`.
+ * Returns {error} | {status: passed|failed|none|timeout, checks} | {status: 'pending', again: true, checks}.
+ */
+async function pollChecks(snap, start, callEnd, maxMs = Infinity) {
+  for (;;) {
+    const s = snap();
+    if (s.error) return { error: s.error };
+    const checks = s.checks;
+    const elapsed = Date.now() - start;
+    let status = 'pending';
+    if (!checks.length) status = elapsed > NO_CHECKS_GRACE_MS ? 'none' : 'pending';
+    else if (!checks.some((c) => c.bucket === 'pending')) status = checks.some((c) => c.bucket === 'fail' || c.bucket === 'cancel') ? 'failed' : 'passed';
+    if (status !== 'pending') return { status, checks };
+    if (elapsed > maxMs) return { status: 'timeout', checks };
+    if (Date.now() + POLL_MS > callEnd) return { status, again: true, checks };
+    await sleep(POLL_MS);
+  }
 }
 
 function commitRuns(sha) {
@@ -1338,34 +1359,25 @@ async function ciWatch(inp) {
   if (!st || st.key !== key || Date.now() - st.start > maxMs + 600000) { st = { key, start: Date.now() }; writeJSON(stFile, st); }
   const callEnd = Date.now() + (inp.callSeconds ? inp.callSeconds * 1000 : CALL_MS);
   const finish = (r) => { try { fs.unlinkSync(stFile); } catch { /* gone */ } return r; };
-  for (;;) {
-    const snap = inp.pr ? prChecks(inp.pr) : commitRuns(sha);
-    if (snap.error) return finish({ status: 'unknown', error: snap.error });
-    const checks = snap.checks;
-    const elapsed = Date.now() - st.start;
-    let status = 'pending';
-    if (!checks.length) status = elapsed > NO_CHECKS_GRACE_MS ? 'none' : 'pending';
-    else if (!checks.some((c) => c.bucket === 'pending')) status = checks.some((c) => c.bucket === 'fail' || c.bucket === 'cancel') ? 'failed' : 'passed';
-    if (status !== 'pending') {
-      const res = { status };
-      const failed = checks.find((c) => c.bucket === 'fail' || c.bucket === 'cancel');
-      const runLink = ((failed || checks[0] || {}).link || '').replace(/(\/actions\/runs\/\d+).*$/, '$1');
-      if (runLink) res.runUrl = runLink;
-      if (failed) { res.failingJob = failed.name; res.log = failedLog(failed.link) || `(no log available; see ${failed.link || 'the PR checks'})`; }
-      if (inp.pr) {
-        const pv = gh('pr', 'view', String(inp.pr), '--json', 'reviewDecision');
-        res.reviewDecision = (pv.code === 0 && JSON.parse(pv.out).reviewDecision) || 'NONE';
-        res.onMerge = onMergeSummary(inp.base || baseBranch());
-      } else {
-        res.commit = sha;
-        res.deployments = deployments(sha);
-      }
-      return finish(res);
-    }
-    if (elapsed > maxMs) return finish({ status: 'timeout' });
-    if (Date.now() + POLL_MS > callEnd) return { again: true, status: 'pending', pendingChecks: checks.filter((c) => c.bucket === 'pending').map((c) => c.name) };
-    await sleep(POLL_MS);
+  const w = await pollChecks(() => (inp.pr ? prChecks(inp.pr) : commitRuns(sha)), st.start, callEnd, maxMs);
+  if (w.error) return finish({ status: 'unknown', error: w.error });
+  if (w.again) return { again: true, status: 'pending', pendingChecks: w.checks.filter((c) => c.bucket === 'pending').map((c) => c.name) };
+  const { status, checks } = w;
+  if (status === 'timeout') return finish({ status });
+  const res = { status };
+  const failed = checks.find((c) => c.bucket === 'fail' || c.bucket === 'cancel');
+  const runLink = ((failed || checks[0] || {}).link || '').replace(/(\/actions\/runs\/\d+).*$/, '$1');
+  if (runLink) res.runUrl = runLink;
+  if (failed) { res.failingJob = failed.name; res.log = failedLog(failed.link) || `(no log available; see ${failed.link || 'the PR checks'})`; }
+  if (inp.pr) {
+    const pv = gh('pr', 'view', String(inp.pr), '--json', 'reviewDecision');
+    res.reviewDecision = (pv.code === 0 && JSON.parse(pv.out).reviewDecision) || 'NONE';
+    res.onMerge = onMergeSummary(inp.base || baseBranch());
+  } else {
+    res.commit = sha;
+    res.deployments = deployments(sha);
   }
+  return finish(res);
 }
 
 function kebab(s, max = 40) {
@@ -4215,12 +4227,15 @@ function mergePermit(inp) {
 }
 
 /**
- * merge-pr {slug, rerunFailed?}: merges the PR of a finished autopilot run when a merge permit lists its branch. Steps,
- * in order, each stopping with its name: permit, run (done, with a prUrl), pr (open), sync (sync-base in the spec's
- * worktree; new commits are pushed and CI waited for), checks (all green; no checks counts as green), merge (squash,
- * branch deleted), base (fast-forward of the local base branch in the main checkout), cleanup (this spec's worktree).
+ * merge-pr {slug, rerunFailed?, callSeconds?}: merges the PR of a finished autopilot run when a merge permit lists its
+ * branch. Steps, in order, each stopping with its name: permit, run (done, with a prUrl), pr (open), sync (sync-base in
+ * the spec's worktree; new commits are pushed and CI waited for), checks (polled like ci-watch; no checks count as
+ * green only after NO_CHECKS_GRACE_MS for this head), merge (squash, branch deleted), base (fast-forward of the local
+ * base branch in the main checkout), cleanup (this spec's worktree). A PR that is already merged (also with its run
+ * file gone) goes on from base, so a repeated call finishes an interrupted one.
  * rerunFailed: before checks, reruns the failed workflow runs of the head commit, once per run (`mergeRetried` in the
- * run file); red checks write `mergeBlocked` there.
+ * run file); red checks that completed before the rerun count as pending until the grace has passed. Red checks write
+ * `mergeBlocked` into the run file.
  * Output: {slug, pr, merged, step?, reason?, unblocked: [specs ready now that waited on this one]}; `again: true` while
  * CI or sync-base's generate command still runs (the identical call resumes).
  */
@@ -4228,17 +4243,23 @@ async function mergePr(inp) {
   const slug = checkSlug(inp.slug);
   const root = mainRoot();
   const branch = `feature/${slug}`;
-  const run = readRun(slug);
+  let run = readRun(slug);
   const pr = (run && run.prUrl) || '';
   const stop = (step, reason, extra = {}) => ({ slug, pr, merged: false, step, reason, unblocked: [], ...extra });
   const permit = readPermit();
   if (!permit || !permit.branches.includes(branch)) return stop('permit', `no valid merge permit lists ${branch} (autopilot --merge writes one for its plan, valid 24 h)`);
-  if (!run || run.status !== 'done' || !pr) return stop('run', !run ? 'no run recorded' : run.status !== 'done' ? `the run is ${run.status}, not done` : 'the run recorded no PR');
+  if (!run) {
+    // Cleanup deletes the run file: a merged PR of the branch means an earlier call merged it.
+    const l = gh('pr', 'list', '--head', branch, '--state', 'merged', '--json', 'url,state', '--limit', '1');
+    const done = l.code === 0 && JSON.parse(l.out || '[]').find((x) => x.state === 'MERGED');
+    return done ? afterMerge(slug, done.url, [], root) : stop('run', 'no run recorded');
+  }
+  if (run.status !== 'done' || !pr) return stop('run', run.status !== 'done' ? `the run is ${run.status}, not done` : 'the run recorded no PR');
   const view = gh('pr', 'view', pr, '--json', 'state,headRefOid');
   if (view.code !== 0) return stop('pr', ghError('gh pr view', view));
   const p = JSON.parse(view.out);
+  if (p.state === 'MERGED') return afterMerge(slug, pr, run.waitingOnThis || [], root);
   if (p.state !== 'OPEN') return stop('pr', `the PR is ${String(p.state).toLowerCase()}, not open`);
-  const waitingOnThis = queue({}).waiting.filter((w) => w.why.startsWith(`depends on ${slug} (`) || w.why.endsWith(` busy with ${slug}`)).map((w) => w.slug);
 
   const wt = path.join(root, WORKTREES, slug);
   let sync;
@@ -4251,7 +4272,10 @@ async function mergePr(inp) {
     return stop('sync', `${sync.merged ? `merged ${sync.base}` : `regenerated ${sync.regenerated.join(', ')}`} and pushed: CI runs again`, { again: true });
   }
 
-  const retried = run.mergeRetried === true;
+  const save = (fields) => { run = { ...readRun(slug), ...fields }; writeRun(slug, run); };
+  // The no-checks grace counts from the first call that saw this head (CI registers the checks of a push late).
+  if (!run.checksSince || run.checksSince.sha !== p.headRefOid) save({ checksSince: { sha: p.headRefOid, at: new Date().toISOString() } });
+  const retried = Boolean(run.mergeRetried);
   if (inp.rerunFailed && !retried) {
     const runs = commitRuns(p.headRefOid);
     if (runs.error) return stop('checks', runs.error);
@@ -4261,28 +4285,42 @@ async function mergePr(inp) {
       if (r.code !== 0) return stop('checks', ghError(`gh run rerun ${c.id}`, r));
     }
     if (failed.length) {
-      writeRun(slug, { ...readRun(slug), mergeRetried: true });
+      save({ mergeRetried: true, rerunAt: new Date().toISOString() });
       return stop('checks', `reran the failed jobs of ${failed.map((c) => c.name).join(', ')}`, { again: true });
     }
   }
-  const snap = prChecks(pr);
-  if (snap.error) return stop('checks', snap.error);
-  const named = (buckets) => snap.checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name);
-  const pending = named(['pending']);
-  if (pending.length) return stop('checks', `CI pending: ${pending.join(', ')}`, { again: true });
-  const red = named(['fail', 'cancel']);
-  if (red.length) {
-    const reason = `failed checks: ${red.join(', ')}${inp.rerunFailed && retried ? ' (the failed jobs were already retried once)' : ''}`;
-    writeRun(slug, { ...readRun(slug), mergeBlocked: reason });
+  // Until the rerun shows up, GitHub still lists the old red result: pending, up to the grace.
+  const rerunAt = Date.parse(run.rerunAt);
+  const stale = (c) => ['fail', 'cancel'].includes(c.bucket) && Date.parse(c.completedAt) < rerunAt && Date.now() - rerunAt < NO_CHECKS_GRACE_MS;
+  const snap = () => { const s = prChecks(pr); return s.error ? s : { checks: s.checks.map((c) => (stale(c) ? { ...c, bucket: 'pending' } : c)) }; };
+  const callEnd = Date.now() + (inp.callSeconds ? inp.callSeconds * 1000 : CALL_MS);
+  const w = await pollChecks(snap, Date.parse(run.checksSince.at), callEnd);
+  if (w.error) return stop('checks', w.error);
+  const named = (buckets) => w.checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name);
+  if (w.again) return stop('checks', w.checks.length ? `CI pending: ${named(['pending']).join(', ')}` : 'no checks reported yet', { again: true });
+  if (w.status === 'failed') {
+    const reason = `failed checks: ${named(['fail', 'cancel']).join(', ')}${inp.rerunFailed && retried ? ' (the failed jobs were already retried once)' : ''}`;
+    save({ mergeBlocked: reason });
     return stop('checks', reason);
   }
 
+  // Taken now and kept in the run file, so a call that resumes after the merge still knows who waited.
+  let waitingOnThis = [];
+  try {
+    waitingOnThis = queue({}).waiting.filter((x) => x.why.startsWith(`depends on ${slug} (`) || x.why.endsWith(` busy with ${slug}`)).map((x) => x.slug);
+  } catch { /* unblocked stays empty; the autopilot's next queue call starts them anyway */ }
+  save({ waitingOnThis });
   const m = gh('pr', 'merge', branch, '--squash', '--delete-branch');
   if (m.code !== 0) {
     // gh exits non-zero also when only the local branch could not be deleted (it is checked out in the worktree).
     const after = gh('pr', 'view', pr, '--json', 'state');
     if (!(after.code === 0 && JSON.parse(after.out).state === 'MERGED')) return stop('merge', ghError('gh pr merge', m));
   }
+  return afterMerge(slug, pr, waitingOnThis, root);
+}
+
+/** merge-pr's steps after the merge: base (fast-forward only), cleanup of this spec's worktree, the specs it unblocked. */
+function afterMerge(slug, pr, waitingOnThis, root) {
   const done = (step, reason) => ({ slug, pr, merged: true, step, reason, unblocked: [] });
   const base = baseBranch();
   const onBase = gitOut('branch', '--show-current') === base;
@@ -4292,15 +4330,17 @@ async function mergePr(inp) {
   if (ff.code !== 0) return done('base', `fast-forward of ${base} failed: ${(ff.err || ff.out).split('\n')[0]}`);
   const sessions = claudeSessions(true);
   if (!sessions) return done('cleanup', 'claude agents is not available, so running sessions cannot be checked');
-  const entry = worktreeList().find((w) => w.path === realpath(wt));
+  const entry = worktreeList().find((w) => w.path === realpath(path.join(root, WORKTREES, slug)));
   const notes = [];
   if (entry) {
     const c = cleanupWorktree(entry, sessions, notes);
     git('worktree', 'prune');
     if (!c.removed) return done('cleanup', c.kept || c.skipped);
   }
-  const ready = queue({}).ready.map((x) => x.slug);
-  return { slug, pr, merged: true, unblocked: waitingOnThis.filter((s) => ready.includes(s)), ...(notes.length ? { notes } : {}) };
+  const extra = notes.length ? { notes } : {};
+  let ready;
+  try { ready = queue({}).ready.map((x) => x.slug); } catch (e) { return { slug, pr, merged: true, reason: `merged, but queue failed: ${e.message}`, unblocked: [], ...extra }; }
+  return { slug, pr, merged: true, unblocked: waitingOnThis.filter((s) => ready.includes(s)), ...extra };
 }
 
 const COMMANDS = {

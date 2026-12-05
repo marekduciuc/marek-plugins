@@ -3433,7 +3433,7 @@ test('roadmapAppend adds nodes, overview rows and a phase without changing exist
  * `FAIL_CREATE_AT=<n>` makes `issue create` fail once when the next issue number is n. Returns the env, a reader of the store
  * and `calls()`, every gh call so far (one line each). Pull requests: `init` may also seed `{origin: <bare repo>, prs: [{number,
  * state, url, headRefName, headRefOid}], checks: [gh pr checks rows], runs: [gh run list rows]}`; `pr merge <branch>` marks the PR
- * MERGED, moves origin's main to the branch tip and deletes the branch there; `run rerun` only logs.
+ * MERGED, moves origin's main to the branch tip and deletes the branch there; `run rerun` only logs. `update(fn)` changes the store.
  */
 function fakeGhStore(init = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghstore-'));
@@ -3485,7 +3485,9 @@ else if (a[0] === 'run' && a[1] === 'rerun') { /* logged above */ }
 else fail('fake gh: unsupported ' + a.join(' '));
 `, { mode: 0o755 });
   const calls = () => { try { return fs.readFileSync(path.join(d, 'calls'), 'utf8'); } catch { return ''; } };
-  return { env: { TDD_FLOW_GH_BIN: f }, store: () => JSON.parse(fs.readFileSync(storeFile, 'utf8')), calls };
+  const store = () => JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+  const update = (fn) => { const db = store(); fn(db); fs.writeFileSync(storeFile, JSON.stringify(db)); };
+  return { env: { TDD_FLOW_GH_BIN: f }, store, update, calls };
 }
 
 test('github-plan creates the repo, commits the files, then epics, children with real numbers and the roadmap', () => {
@@ -3809,7 +3811,7 @@ function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass',
   run(r.dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: url });
   if (permit) run(r.dir, 'merge-permit', { slugs: ['12-csv'] });
   const gh = fakeGhStore({ origin, prs: [{ number: 7, state: 'OPEN', url, headRefName: 'feature/12-csv', headRefOid: tip }], checks, runs });
-  const mergePr = (input = {}) => run(r.dir, 'merge-pr', { slug: '12-csv', ...input }, { ...gh.env, ...fakeClaude([]) });
+  const mergePr = (input = {}) => run(r.dir, 'merge-pr', { slug: '12-csv', callSeconds: 1, ...input }, { ...gh.env, ...fakeClaude([]) });
   return { ...r, wt, tip, url, gh, mergePr };
 }
 const MERGE_CALL = 'pr merge feature/12-csv --squash --delete-branch';
@@ -3869,7 +3871,9 @@ test('merge-pr reruns the failed jobs once; a second rerunFailed is refused', ()
     { databaseId: 99, name: 'ci', workflowName: 'ci', status: 'completed', conclusion: 'failure', url: 'https://example.test/actions/runs/99' },
     { databaseId: 98, name: 'lint', workflowName: 'lint', status: 'completed', conclusion: 'success', url: 'https://example.test/actions/runs/98' },
   ];
-  const { dir, gh, tip, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }], runs });
+  // The red check completed after the rerun (a time in the future): the rerun did not help.
+  const later = new Date(Date.now() + 3600e3).toISOString();
+  const { dir, gh, tip, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci', completedAt: later }], runs });
   const first = mergePr({ rerunFailed: true });
   assert.strictEqual(first.ok, true, first.error);
   assert.strictEqual(first.again, true);
@@ -3885,4 +3889,55 @@ test('merge-pr reruns the failed jobs once; a second rerunFailed is refused', ()
   assert.deepStrictEqual(gh.calls().split('\n').filter((l) => l.startsWith('run rerun')), ['run rerun 99 --failed']);
   assert.match(runFile(dir, '12-csv').mergeBlocked, /ci \/ test/);
   assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+});
+
+test('merge-pr waits while no checks are reported yet, and counts none as green after the grace', () => {
+  const { dir, gh, mergePr } = mergeRepo({ checks: [] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  // The grace started with the first call for this head: once it has passed, no checks is green.
+  const rf = runFile(dir, '12-csv');
+  fs.writeFileSync(runFilePath(dir, '12-csv'), JSON.stringify({ ...rf, checksSince: { ...rf.checksSince, at: new Date(Date.now() - 10 * 60000).toISOString() } }));
+  const after = mergePr();
+  assert.strictEqual(after.ok, true, after.error);
+  assert.strictEqual(after.result.merged, true);
+});
+
+test('merge-pr treats red checks that completed before the rerun as pending', () => {
+  const runs = [{ databaseId: 99, name: 'ci', workflowName: 'ci', status: 'completed', conclusion: 'failure', url: 'https://example.test/actions/runs/99' }];
+  const before = new Date(Date.now() - 60000).toISOString();
+  const { dir, gh, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci', completedAt: before }], runs });
+  assert.strictEqual(mergePr({ rerunFailed: true }).again, true);
+  const stale = mergePr({ rerunFailed: true });
+  assert.strictEqual(stale.ok, true, stale.error);
+  assert.strictEqual(stale.again, true);
+  assert.strictEqual(stale.result.step, 'checks');
+  assert.strictEqual(runFile(dir, '12-csv').mergeBlocked, undefined);
+  assert.deepStrictEqual(gh.calls().split('\n').filter((l) => l.startsWith('run rerun')), ['run rerun 99 --failed']);
+});
+
+test('merge-pr called again after the merge finishes it without a second gh pr merge', () => {
+  const { url, gh, mergePr } = mergeRepo();
+  assert.strictEqual(mergePr().result.merged, true);
+  const again = mergePr();
+  assert.strictEqual(again.ok, true, again.error);
+  assert.deepStrictEqual(again.result, { slug: '12-csv', pr: url, merged: true, unblocked: [] });
+  assert.strictEqual(gh.calls().split('\n').filter((l) => l === MERGE_CALL).length, 1);
+});
+
+test('merge-pr on a PR merged before it ran fast-forwards main and cleans up', () => {
+  const { dir, g, wt, tip, url, gh, mergePr } = mergeRepo();
+  // Merged on GitHub, but the process stopped before base and cleanup.
+  gh.update((db) => { db.prs[0].state = 'MERGED'; });
+  execFileSync('git', ['push', '-q', 'origin', 'feature/12-csv:main'], { cwd: wt });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: true, unblocked: [] });
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.strictEqual(g('rev-parse', 'main').toString().trim(), tip);
+  assert.ok(!fs.existsSync(wt));
+  assert.ok(!fs.existsSync(runFilePath(dir, '12-csv')));
 });
