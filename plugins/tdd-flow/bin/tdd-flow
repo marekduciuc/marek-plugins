@@ -321,14 +321,17 @@ function testAreas() {
   return out;
 }
 
-// Files a branch changes that no suite tests: tdd-flow's own notes and Markdown documents (CHANGELOG, README, docs).
-const SUITE_NEUTRAL = (p) => p.startsWith('.tdd-flow/') || /\.md$/i.test(p);
+// Files a branch changes that no suite tests: tdd-flow's own notes, and Markdown documents (CHANGELOG, README, docs)
+// outside every test area. Markdown inside an area counts for it: prompts, plugin and docs-site repos test it.
+const SUITE_NEUTRAL = (p, areas) => p.startsWith('.tdd-flow/') || (/\.md$/i.test(p) && !areas.some((a) => p.startsWith(a.prefix)));
 
 /**
  * The suite for what this branch changes: `test command (all)`, or, when stack.md lists `test area` lines and every
- * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands joined with &&. Changed = the
- * diff from the merge base with the base branch (commits and working tree) plus untracked files. A file outside every
- * area, a failing git call or no area touched falls back to the full suite. Output: {command, areas, reason}.
+ * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands, each in a subshell and joined
+ * with && (one area keeps its command text, so its cached pass stays valid). Changed = the diff from the merge base
+ * with the base branch (commits and working tree; a rename counts as delete + add, so a moved file runs both areas)
+ * plus untracked files. A file outside every area, a failing git call or no area touched falls back to the full
+ * suite. Output: {command, areas, reason}.
  */
 function suiteCommand(stack) {
   const all = stack && !none(stack.testAll) ? stack.testAll : '';
@@ -338,16 +341,17 @@ function suiteCommand(stack) {
   const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
   const mb = ref ? gitOut('merge-base', 'HEAD', ref) : '';
   if (!mb) return { command: all, areas: [], reason: `no merge base with ${base}` };
-  const diff = git('diff', '--name-only', '-z', mb);
+  const diff = git('diff', '--name-only', '--no-renames', '-z', mb);
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
   if (diff.code !== 0 || untracked.code !== 0) return { command: all, areas: [], reason: 'git diff failed' };
-  const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f));
+  const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f, areas));
   const outside = files.find((f) => !areas.some((a) => f.startsWith(a.prefix)));
   if (outside) return { command: all, areas: [], reason: `${outside} is outside every test area` };
   const hit = areas.filter((a) => files.some((f) => f.startsWith(a.prefix)));
   if (!hit.length) return { command: all, areas: [], reason: 'no test area changed' };
   if (hit.length === areas.length) return { command: all, areas: hit.map((a) => a.prefix), reason: 'every test area changed' };
-  return { command: hit.map((a) => a.command).join(' && '), areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
+  const command = hit.length === 1 ? hit[0].command : hit.map((a) => `(${a.command})`).join(' && ');
+  return { command, areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
 }
 
 function baseBranch() {
@@ -983,9 +987,10 @@ async function commit(inp) {
     const scoped = suiteCommand(stack);
     if (scoped.command) {
       const t = await runTestsTwice(scoped.command);
+      const which = scoped.command === stack.testAll ? 'the full test suite' : `the test suite of ${scoped.areas.join(', ')}`;
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
-      if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `the full test suite (\`${t.command}\`) is still running` };
-      if (!t.pass) return { committed: false, ticked, reason: `full test suite failed (\`${t.command}\`):\n${t.summary}` };
+      if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `${which} (\`${t.command}\`) is still running` };
+      if (!t.pass) return { committed: false, ticked, reason: `${which} failed (\`${t.command}\`):\n${t.summary}` };
     }
   }
   // Tracked files are staged (changes and deletions). Untracked ones only if they exist and are not ignored. A new
@@ -1175,25 +1180,40 @@ function preflight(inp) {
  * After deploy's push: is there an open PR for the branch, and does it show the local HEAD? deploy reports pr_open
  * only on this, never on the release-engineer's word: a push the push-gate refused left a URL in its answer anyway
  * (symple-crm, 04.12.2026), and an older PR of the branch stays open on the commit before the refused push.
+ * GitHub can show the old head for a moment after a push: when origin's branch already is HEAD (`git ls-remote`),
+ * it waits a moment (TDD_FLOW_PR_RETRY_MS) and asks once more.
  */
-function prStatus(inp) {
+const prRetryMs = () => envMs('TDD_FLOW_PR_RETRY_MS', 2500);
+async function prStatus(inp) {
   const tr = tracker();
   if (tr !== 'github') throw new Fallback(`tracker is ${tr}; the script handles GitHub only`);
   const branch = inp.branch || gitOut('branch', '--show-current');
   if (!branch) throw new Error('no branch given and HEAD is detached');
   const head = gitOut('rev-parse', 'HEAD');
-  const r = gh('pr', 'view', branch, '--json', 'url,state,headRefOid');
-  if (r.code !== 0) {
-    if (/no (open )?pull requests? found/i.test(r.err)) {
-      return { open: false, pushed: false, reason: `no pull request exists for ${branch}: the push or gh pr create did not go through` };
-    }
+  const view = () => {
+    const r = gh('pr', 'view', branch, '--json', 'url,state,headRefOid');
+    if (r.code === 0) return JSON.parse(r.out);
+    if (/no (open )?pull requests? found/i.test(r.err)) return null;
     throw new Error(r.err || `gh pr view exited ${r.code}`);
+  };
+  let p = view();
+  if (!p) return { open: false, pushed: false, reason: `no pull request exists for ${branch}: the push or gh pr create did not go through` };
+  let onOrigin = false;
+  if (p.state === 'OPEN' && head && p.headRefOid !== head) {
+    const ls = spawnSync('git', ['ls-remote', 'origin', `refs/heads/${branch}`], { encoding: 'utf8', timeout: 30000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    onOrigin = ls.status === 0 && (ls.stdout || '').split(/\s/)[0] === head;
+    if (onOrigin) {
+      await sleep(prRetryMs());
+      p = view() || p;
+    }
   }
-  const p = JSON.parse(r.out);
   const res = { open: p.state === 'OPEN', pushed: !!head && p.headRefOid === head, prUrl: p.url, state: p.state };
+  const shown = String(p.headRefOid).slice(0, 7);
   if (!res.open) res.reason = `the pull request for ${branch} (${p.url}) is ${p.state}, not open`;
-  else if (!res.pushed) {
-    res.reason = `the open pull request ${p.url} shows commit ${String(p.headRefOid).slice(0, 7)}, local HEAD is ${head.slice(0, 7)}: the push did not reach origin (a hook such as the push-gate may have refused it)`;
+  else if (!res.pushed && onOrigin) {
+    res.reason = `origin has ${branch} at local HEAD ${head.slice(0, 7)}, but the pull request ${p.url} still shows ${shown}; run pr-status again in a moment`;
+  } else if (!res.pushed) {
+    res.reason = `the open pull request ${p.url} shows commit ${shown}, local HEAD is ${head.slice(0, 7)}: the push did not reach origin (a hook such as the push-gate may have refused it)`;
   }
   return res;
 }
@@ -1702,14 +1722,15 @@ function unionConflict(file) {
 /**
  * Runs the generate command as a watched job and lists what it changed against the index: {ok, files (generated
  * files to stage), other (files outside `generated files` it changed), summary}, or {running, elapsedS, idleS} while
- * it still runs after one call. Tracked files it changed outside them are restored.
+ * it still runs after one call. Tracked files it changed outside them are restored. `untrackedBefore`: the untracked
+ * files from before the command started; they are not its changes (but a generated file among them is still staged).
  */
-async function regenerate(cmd, isGenerated) {
+async function regenerate(cmd, isGenerated, untrackedBefore) {
   // Keyed by HEAD and MERGE_HEAD, not by the working tree: the command changes the tree by design.
   const r = await watchJob(cmd, `${gitOut('rev-parse', 'HEAD')}:${gitOut('rev-parse', '-q', '--verify', 'MERGE_HEAD')}`);
   if (r.running) return { running: true, elapsedS: r.elapsedS, idleS: r.idleS };
   const changed = [...new Set([...pathList(gitOut('diff', '--name-only')), ...pathList(gitOut('ls-files', '--others', '--exclude-standard'))])];
-  const other = changed.filter((f) => !isGenerated(f));
+  const other = changed.filter((f) => !isGenerated(f) && !untrackedBefore.includes(f));
   const tracked = other.filter((f) => git('ls-files', '--error-unmatch', '--', f).code === 0);
   if (tracked.length) git('checkout', '--', ...tracked);
   const failed = r.code !== 0;
@@ -1752,15 +1773,17 @@ async function syncBase(inp) {
   const ref = `origin/${base}`;
   const isAppendOnly = appendOnlyMatcher(stack.appendOnlyFiles);
   let unioned = resume ? resume.unioned || [] : [];
+  // Taken once, before the generator first starts: a resumed call must not count what the generator wrote meanwhile.
+  const untrackedBefore = resume ? resume.untrackedBefore || [] : pathList(gitOut('ls-files', '--others', '--exclude-standard'));
   const later = (g, conflicts) => {
-    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts, unioned });
+    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts, unioned, untrackedBefore });
     return { ...res, again: true, running: true, elapsedS: g.elapsedS, idleS: g.idleS };
   };
 
   if (resume ? !resume.mergeHead : git('merge-base', '--is-ancestor', ref, 'HEAD').code === 0) {
     res.upToDate = true;
     if (!generate) return res;
-    const g = await regenerate(generate, isGenerated);
+    const g = await regenerate(generate, isGenerated, untrackedBefore);
     if (g.running) return later(g, []);
     if (!g.ok) return { ...res, generateFailed: true, reason: g.summary || `the generate command changed files outside generated files: ${g.other.join(', ')}` };
     if (!g.files.length) return res;
@@ -1792,7 +1815,7 @@ async function syncBase(inp) {
   }
   let regenerated = [];
   if (generate) {
-    const g = await regenerate(generate, isGenerated);
+    const g = await regenerate(generate, isGenerated, untrackedBefore);
     if (g.running) return later(g, conflicts);
     if (!g.ok) return abort({ generateFailed: true, reason: g.summary || `the generate command changed files outside generated files: ${g.other.join(', ')}` });
     regenerated = g.files;
@@ -3399,7 +3422,8 @@ function releaseE2eTurn(me) {
 }
 
 /**
- * The full suite from stack.md, run here so a workflow need not trust an agent's report. ran = false: no test command.
+ * The suite from stack.md (the test areas the branch changes, else `test command (all)`; see suiteCommand), run here
+ * so a workflow need not trust an agent's report. ran = false: no test command. `areas`: the areas a scoped run covered.
  * Input: {phase?, e2e?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
  * e2e: true runs `test command (e2e)` instead (implement-spec, before the push: too slow for the push-gate).
  * One e2e run per repo at a time (`waiting` with `again` while another worktree's runs), unless stack.md says

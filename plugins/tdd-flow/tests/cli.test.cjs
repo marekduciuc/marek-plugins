@@ -267,6 +267,50 @@ test('suite and test run only the test areas the branch changes, and the full su
   assert.strictEqual(suite().command, 'node -e 0 && node -e 1');
 });
 
+/** A repo with three test areas a/, b/, c/ (commands given) on a feature branch, a/ and b/ holding one committed file. */
+function areaRepo(cmdA, cmdB) {
+  const r = repo();
+  r.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\n' +
+    `- test area (a/): \`${cmdA}\`\n- test area (b/): \`${cmdB}\`\n- test area (c/): \`node -e 2\`\ndefault branch: main\n`);
+  r.write('a/x.ts', 'x\n');
+  r.write('b/y.ts', 'y\n');
+  r.g('add', 'a', 'b');
+  r.g('commit', '-qm', 'areas');
+  r.g('switch', '-q', '-c', 'feature/x');
+  r.suite = () => run(r.dir, 'suite', {}).result;
+  return r;
+}
+
+test('suite runs each changed area in its own subshell: one failing area fails the suite, cd in one does not move the next', () => {
+  const red = areaRepo('false', 'echo x || true');
+  red.write('a/x.ts', 'x2\n');
+  red.write('b/y.ts', 'y2\n');
+  const r = red.suite();
+  assert.deepStrictEqual([r.command, r.pass], ['(false) && (echo x || true)', false]);
+  const cd = areaRepo('cd a && ls x.ts', 'cd b && ls y.ts');
+  cd.write('a/x.ts', 'x2\n');
+  cd.write('b/y.ts', 'y2\n');
+  assert.strictEqual(cd.suite().pass, true);
+  // One area keeps its command text unchanged (cached passes stay valid).
+  cd.write('b/y.ts', 'y\n');
+  assert.strictEqual(cd.suite().command, 'cd a && ls x.ts');
+});
+
+test('suite runs both areas of a file moved from one area to another', () => {
+  const { g, suite } = areaRepo('node -e 0', 'node -e 1');
+  g('mv', 'a/x.ts', 'b/x.ts');
+  assert.deepStrictEqual(suite().areas, ['a/', 'b/']);
+});
+
+test('suite counts a Markdown file inside an area; outside every area Markdown and .tdd-flow/ stay neutral', () => {
+  const { write, suite } = areaRepo('node -e 0', 'node -e 1');
+  write('a/README.md', 'doc\n');
+  write('b/y.ts', 'y2\n');
+  write('NOTES.md', 'n\n');
+  write('.tdd-flow/notes.txt', 'n\n');
+  assert.deepStrictEqual(suite().areas, ['a/', 'b/']);
+});
+
 test('suite runs a red suite once more: a pass is kept as flaky, a second failure counts, and it is not run a third time', () => {
   const { dir, write } = repo();
   const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-flaky-')), 'runs');
@@ -2050,6 +2094,40 @@ test('sync-base without a merge commits stale generated files, and refuses a gen
   assert.strictEqual(s.g('status', '--porcelain', '--untracked-files=no').toString(), '');
 });
 
+test('sync-base: an untracked file that was there before the generate command is not counted as its change', () => {
+  const s = syncRepo();
+  s.write('notes/todo.txt', 'later\n');
+  s.commitHere({ 'src/b.txt': 'b\n', 'gen.json': '["a.txt","b.txt"]\n' });
+  s.onBase({ 'src/c.txt': 'c\n', 'gen.json': '["a.txt","c.txt"]\n' });
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual(r, { base: 'main', merged: true, upToDate: false, regenerated: ['gen.json'] });
+  assert.strictEqual(s.g('status', '--porcelain').toString(), '?? notes/\n');
+  // Resumed after `again`: the list is the one taken before the generator started, so a file it wrote still counts.
+  s.commitHere({ 'gen.js': "require('fs').writeFileSync('stray.txt', 'x\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);\n" }, 'slow generator');
+  s.onBaseAfterPull({ 'src/d.txt': 'd\n' });
+  const first = run(s.dir, 'sync-base', { base: 'main' }, { TDD_FLOW_CALL_MS: '300' }).result;
+  assert.strictEqual(first.running, true);
+  let next = first;
+  for (let i = 0; i < 20 && next.running; i++) next = run(s.dir, 'sync-base', { base: 'main' }, { TDD_FLOW_CALL_MS: '300' }).result;
+  assert.strictEqual(next.generateFailed, true);
+  assert.match(next.reason, /outside generated files: stray\.txt$/);
+});
+
+test('sync-base: a CHANGELOG union followed by a failing generate command leaves the branch as it was', () => {
+  const s = syncRepo();
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n' }, 'seed');
+  s.g('push', '-q', 'origin', 'HEAD:main');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- mine\n- old\n', 'gen.js': 'process.exit(3);\n' });
+  s.onBaseAfterPull({ 'CHANGELOG.md': '# Changelog\n\n- theirs\n- old\n' });
+  const head = s.head();
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual([r.generateFailed, r.merged], [true, false]);
+  assert.strictEqual(s.head(), head);
+  assert.strictEqual(spawnSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { cwd: s.dir }).status, 1);
+  assert.strictEqual(s.g('status', '--porcelain').toString(), '');
+  assert.strictEqual(s.read('CHANGELOG.md'), '# Changelog\n\n- mine\n- old\n');
+});
+
 test('sync-base refuses the base branch and uncommitted changes', () => {
   const s = syncRepo(false);
   s.write('src/a.txt', 'dirty\n');
@@ -2169,8 +2247,9 @@ test('pr-status: an open PR counts only when it shows the local HEAD', () => {
   const view = (p) => scriptedGh({ 'pr view': { out: JSON.stringify(p) } });
   const ok = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: head })).result;
   assert.deepStrictEqual([ok.open, ok.pushed, ok.prUrl, ok.reason], [true, true, 'https://github.com/o/r/pull/9', undefined]);
-  // An older PR of the branch is open, but the refused push left it on an earlier commit.
-  const stale = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: 'abc1234def' })).result;
+  // An older PR of the branch is open, but the refused push left it on an earlier commit. (https is not allowed here:
+  // the ls-remote check fails at once instead of reaching the network, and the reason stays.)
+  const stale = run(dir, 'pr-status', { branch: 'feature/12-csv' }, { ...view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: 'abc1234def' }), GIT_ALLOW_PROTOCOL: 'file' }).result;
   assert.deepStrictEqual([stale.open, stale.pushed], [true, false]);
   assert.match(stale.reason, /the push did not reach origin/);
   const merged = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'MERGED', headRefOid: head })).result;
@@ -2181,6 +2260,39 @@ test('pr-status: an open PR counts only when it shows the local HEAD', () => {
   assert.match(none.reason, /no pull request exists for feature\/12-csv/);
   assert.match(run(dir, 'pr-status', {}, scriptedGh({ 'pr view': { err: 'HTTP 502', code: 1 } })).error, /HTTP 502/);
   assert.strictEqual(run(repo().dir, 'pr-status', {}).fallback, true);
+});
+
+test('pr-status: when origin already has HEAD but the PR lags, it asks GitHub once more', () => {
+  const { dir, g } = repo();
+  // A local bare repo whose path reads as GitHub: ls-remote works without the network.
+  const origin = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-')), 'github.com', 'o', 'r.git');
+  fs.mkdirSync(origin, { recursive: true });
+  execFileSync('git', ['init', '-q', '--bare', origin]);
+  g('remote', 'add', 'origin', origin);
+  g('switch', '-q', '-c', 'feature/12-csv');
+  const head = g('rev-parse', 'HEAD').toString().trim();
+  // gh answers with the old commit first, then with `second`; the count of calls is kept in a file.
+  const ghLagging = (second) => {
+    const n = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghn-')), 'n');
+    const view = (oid) => `printf '%s\\n' '${JSON.stringify({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: oid })}'`;
+    return { TDD_FLOW_PR_RETRY_MS: '1', TDD_FLOW_GH_BIN: fakeBin('gh', `echo x >> '${n}'\nif [ "$(wc -l < '${n}')" -gt 1 ]; then ${view(second)}; else ${view('abc1234def')}; fi`), N: n };
+  };
+  const calls = (env) => fs.readFileSync(env.N, 'utf8').split('\n').filter(Boolean).length;
+  // The branch is not on origin: the push did not arrive, no second question.
+  const notPushed = ghLagging(head);
+  const missing = run(dir, 'pr-status', { branch: 'feature/12-csv' }, notPushed).result;
+  assert.deepStrictEqual([missing.pushed, calls(notPushed)], [false, 1]);
+  assert.match(missing.reason, /the push did not reach origin/);
+  g('push', '-q', origin, 'feature/12-csv');
+  // Origin has HEAD and the PR catches up: pushed.
+  const catchesUp = ghLagging(head);
+  const ok = run(dir, 'pr-status', { branch: 'feature/12-csv' }, catchesUp).result;
+  assert.deepStrictEqual([ok.open, ok.pushed, ok.reason, calls(catchesUp)], [true, true, undefined, 2]);
+  // Origin has HEAD, the PR still shows the old commit: a reason that says so, not "the push did not reach origin".
+  const stays = ghLagging('abc1234def');
+  const lag = run(dir, 'pr-status', { branch: 'feature/12-csv' }, stays).result;
+  assert.deepStrictEqual([lag.pushed, calls(stays)], [false, 2]);
+  assert.match(lag.reason, /origin has .* but the pull request .* still shows abc1234; run pr-status again/);
 });
 
 /** Runs workflows/deploy.js (mode "pr") with scripted CLI outputs (by command) and agent replies (by label). */
@@ -2223,6 +2335,20 @@ test('deploy: the agent reporting a refused push is blocked with its reason', as
   assert.strictEqual(result.status, 'blocked');
   assert.match(result.details, /TS2740/);
   assert.match(result.next, /run \/tdd-flow:deploy again/);
+});
+
+test('deploy off GitHub: an agent reporting pushed false with a PR URL is blocked, not pr_open', async () => {
+  // The 04.12.2026 incident's reply shape. Off GitHub there is no pr-status, so the agent's `pushed` is the only check.
+  const { result, calls } = await runDeploy({
+    cliOut: { preflight: { ok: false, shape: '', fallback: true, error: 'tracker is azure-devops; the script handles GitHub only' } },
+    agents: {
+      'preflight (agent)': { slug: '12-csv', base: 'main', branch: 'feature/12-csv', cliReady: true, hasCi: true, openTasks: [], secretScan: 'not_github' },
+      'open PR': { pushed: false, prUrl: 'https://dev.azure.com/o/p/_git/r/pullrequest/9', blockReason: 'pre-push hook: lint failed' },
+    },
+  });
+  assert.ok(!calls.includes('pr-status'));
+  assert.strictEqual(result.status, 'blocked');
+  assert.match(result.details, /lint failed/);
 });
 
 test('deploy: an older open PR whose head is not the local HEAD is blocked; a confirmed PR is pr_open', async () => {

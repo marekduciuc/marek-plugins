@@ -138,7 +138,7 @@ const REFAC = {
 }
 const BRANCH = { type: 'object', required: ['branch'], properties: { branch: str, phaseReset: str } }
 const COMMIT = { type: 'object', required: ['committed'], properties: { committed: { type: 'boolean' }, nothingToCommit: { type: 'boolean' }, ticked: { type: 'boolean' }, specStatus: str, specStatusSkipped: str, sha: str, reason: str, unexpected: strs, extraStaged: strs, unstaged: strs, already: { type: 'boolean' } } }
-const SUITE = { type: 'object', required: ['ran', 'pass'], properties: { ran: { type: 'boolean' }, pass: { type: 'boolean' }, command: str, cached: { type: 'boolean' }, summary: str } }
+const SUITE = { type: 'object', required: ['ran', 'pass'], properties: { ran: { type: 'boolean' }, pass: { type: 'boolean' }, command: str, cached: { type: 'boolean' }, summary: str, areas: strs } }
 const BLOCK = { type: 'object', required: ['logged'], properties: { logged: { type: 'boolean' }, unticked: { type: 'boolean' }, alreadyCommitted: { type: 'boolean' } } }
 // A CLI call that runs the test suite returns `"again": true` every ~8.5 minutes while the suite still runs (a slow
 // suite is watched for hangs, not cut by a wall clock); the runner repeats it. 9 calls reach the CLI's 60-minute
@@ -536,7 +536,7 @@ async function uiStep(task, findings = null) {
 }
 
 // Refactor task (behaviour-preserving change, e.g. a simplify proposal). CHARACTERIZE: the test-writer names or writes
-// tests that pin today's behaviour; they are committed on their own after the CLI ran the full suite on the old code,
+// tests that pin today's behaviour; they are committed on their own after the CLI ran the suite on the old code,
 // so any later edit of them shows in the review diff. REFACTOR: the implementer applies the proposal, without
 // touching those tests, until suite, lint and type check pass.
 // Returns {ok:true, files, info} | {ok:false, notApplicable:true, reason} | {ok:false, step, details}
@@ -673,7 +673,7 @@ try {
       : `ACs in scope: ${task.behaviours.map(b => b.ref).join(', ') || 'none'}.`
     let review = null
     for (let round = 1; !skipReason && round <= MAX_REVIEW_ROUNDS + 1; round++) {
-      // The CLI runs the full suite itself, so a wrong suitePass from the implementer cannot reach the commit.
+      // The CLI runs the suite itself (only the test areas the branch changes, if stack.md lists them), so a wrong suitePass from the implementer cannot reach the commit.
       // When the implementer really ran it, this and the reviewer's own run are cache hits. It also sets the phase
       // REVIEW in state.json (the status pane shows it); the commit sets IDLE again.
       const checked = checksSuite() ? await cli('suite', { phase: 'REVIEW' }, SUITE, { label: `${task.id} suite ${round}`, phase: 'Review', ...TEST_RUN }) : null
@@ -681,7 +681,7 @@ try {
       const suite = checked && checked.ok && checked.result.ran ? checked.result : null
       review = await run(
         `Review task ${task.id} (${task.title}). ${ctx}\nScope: uncommitted changes (\`git diff HEAD\` plus untracked files). ${isUi ? uiScope() : ''}${scope}\n` +
-        (suite ? `The CLI ran the full suite on these files: ${suite.pass ? 'PASS' : 'FAIL'} (\`${suite.command}\`).${suite.pass ? '' : '\n' + suite.summary}\n` : '') +
+        (suite ? `The CLI ran ${suite.areas && suite.areas.length ? `the suite of the changed test areas ${suite.areas.join(', ')}` : 'the full suite'} on these files: ${suite.pass ? 'PASS' : 'FAIL'} (\`${suite.command}\`).${suite.pass ? '' : '\n' + suite.summary}\n` : '') +
         (testFixes.length ? `These tests were changed by the test-writer after the implementer reported them as wrong, so they were never seen failing in that form. Check each still asserts its behaviour fully (no weakened or removed assertion); a weakened one is a blocker with behavioural=true:\n${testFixes.map(f => '- ' + f).join('\n')}\n` : '') +
         `Write your review to ${dir}/review.md (append a "## ${task.id} round ${round}" section). Mark each finding behavioural=true if fixing it changes observable behaviour (needs a test), false for structure/naming/style. ` +
         'Put the proof of each finding in `evidence`: the quoted line(s) or the command output. A blocker or major finding you cannot prove is minor.',

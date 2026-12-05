@@ -161,7 +161,7 @@ try {
   phase('Commit')
   const files = [...new Set(ok.flatMap(r => [...r.wrote.files, ...((r.fixed && r.fixed.files) || [])]))]
   const touchedSource = targets.some(t => t.kind === 'api')
-  // Doc comments in source files: the CLI runs the full suite first and does not commit if it fails.
+  // Doc comments in source files: the CLI runs the suite (the changed test areas, else the full suite) first and does not commit if it fails.
   const committed = await cli('commit', { message: `docs(${survey.slug}): update documentation`, files, runTests: touchedSource }, COMMIT, { label: 'commit', ...(touchedSource ? TEST_RUN : {}) })
   const commit = committed.ok ? committed.result : null
   if (!commit || (!commit.committed && !commit.nothingToCommit)) {
