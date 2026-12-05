@@ -9,7 +9,7 @@ All changes reach `main` through a pull request. Use `gh` for everything on GitH
 
 ## Rules
 
-- Never commit directly to `main`, and never push to `main`.
+- Never commit directly to `main`, and never push to `main` (the only exception is syncing `construsoftplugins`, see step 6).
 - Commit, push, open a PR, merge or tag only when the user asks for it in the current conversation.
 - Never merge a PR on your own initiative.
 
@@ -93,3 +93,18 @@ git push origin <plugin>-v<version>
 ```
 
 Tag format: `<plugin>-v<version>`, e.g. `tdd-flow-v0.3.0`.
+
+## 6. Second remote: construsoftplugins
+
+`git@github.com:marekduciuc/construsoftplugins.git` is a copy of this repo, used to work on the plugins with a model that is not available here.
+
+In the user's local clone, `origin` fetches from `marek-plugins` and pushes to both repositories, so every `git push origin ...` (branches, tags) also lands in `construsoftplugins`. The remote `construsoft` points only to `construsoftplugins`. This setup lives in the clone's `.git/config`, not in the repo: other clones and cloud sessions push only to `marek-plugins`.
+
+PRs are squash-merged on GitHub, so `main` in `construsoftplugins` does not update by itself. Bring it up to date only when the user asks:
+
+```bash
+git switch main && git pull --ff-only
+git push construsoft main --tags
+```
+
+This is the one allowed push to a `main` branch; it only copies what is already on `marek-plugins/main`.
