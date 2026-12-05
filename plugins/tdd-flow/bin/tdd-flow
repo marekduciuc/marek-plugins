@@ -1709,6 +1709,8 @@ async function syncBase(inp) {
     conflicts = pathList(gitOut('diff', '--name-only', '--diff-filter=U'));
     if (m.code !== 0 && !conflicts.length) { abort({}); throw new Error(`git merge ${ref} failed: ${m.err || m.out}`); }
     unioned = conflicts.filter((p) => !isGenerated(p) && isAppendOnly(p) && unionConflict(p));
+    // Staged now, so the generate command's check of what it changed does not see them as its own edits.
+    if (unioned.length) git('add', '--', ...unioned);
     const other = conflicts.filter((p) => !isGenerated(p) && !unioned.includes(p));
     if (other.length) return abort({ conflict: true, files: conflicts, reason: `${ref} conflicts with this branch in ${other.join(', ')}` });
     const toGenerate = conflicts.filter((p) => !unioned.includes(p));

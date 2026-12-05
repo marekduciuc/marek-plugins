@@ -1890,6 +1890,19 @@ test('sync-base keeps both sides of a CHANGELOG and of a listed append-only file
   assert.deepStrictEqual([s.parents(), s.g('status', '--porcelain', '--untracked-files=no').toString()], [2, '']);
 });
 
+test('sync-base keeps both sides of a CHANGELOG and regenerates a conflicting generated file in the same merge', () => {
+  const s = syncRepo();
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n' }, 'seed');
+  s.g('push', '-q', 'origin', 'HEAD:main');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- mine\n- old\n', 'src/b.txt': 'b\n', 'gen.json': '["a.txt","b.txt"]\n' });
+  s.onBaseAfterPull({ 'CHANGELOG.md': '# Changelog\n\n- theirs\n- old\n', 'src/c.txt': 'c\n', 'gen.json': '["a.txt","c.txt"]\n' });
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual(r, { base: 'main', merged: true, upToDate: false, regenerated: ['gen.json'], unioned: ['CHANGELOG.md'] });
+  assert.strictEqual(s.read('CHANGELOG.md'), '# Changelog\n\n- mine\n- theirs\n- old\n');
+  assert.strictEqual(s.read('gen.json'), '["a.txt","b.txt","c.txt"]\n');
+  assert.deepStrictEqual([s.parents(), s.g('status', '--porcelain').toString()], [2, '']);
+});
+
 test('sync-base does not union a CHANGELOG whose line one side changed, a deleted one, or one next to a real conflict', () => {
   for (const [mine, theirs, alsoConflict] of [
     ['# Changelog\n\n- old, reworded\n', '# Changelog\n\n- theirs\n- old\n', false],
