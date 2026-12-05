@@ -519,7 +519,7 @@ async function uiStep(task, findings = null) {
       `The tests of this task are green. Now the part no test can observe. Read the "## UI" section of ${dir}/spec.md first.\n` +
       `Browser checks - build what each one asks for, then check each in a browser and report every one in checkResults with its ref:\n${checks.map(c => `- ${c.ref}: ${c.text}\n  Check: ${c.check}`).join('\n') || '- none'}\n` +
       (plan.devServer ? `Dev server: \`${plan.devServer}\`${plan.devUrl ? ` (usually ${plan.devUrl})` : ''}. ` : 'stack.md names no dev server command: find it in the project (package scripts, README). ') +
-      'Other worktrees may run the same server: start yours on a free port, use the URL your own server prints (never assume the usual URL is yours), and stop it when you are done.\n' +
+      'Other worktrees may run the same server: start yours on a free port, use the URL your own server prints (never assume the usual URL is yours), and stop it when you are done. Start it as a plain background Bash command (port as a `VAR=value` prefix or a flag), never behind nohup, env, timeout, bash -c or xargs; stop it by its port (`lsof -ti tcp:<port>`, then kill), never with `pkill -f`.\n' +
       (findings && findings.length ? `Address these review findings first, then check everything again:\n${JSON.stringify(findings, null, 1)}\n` : findings ? 'The code changed after your last check (review fixes): check everything again.\n' : '') +
       `Save screenshots under \`$(git rev-parse --git-path tdd-flow-ui)/${task.id}/\` (outside the working tree, never committed) and list them per check. ` +
       `Run the suite (\`tdd-flow test\`); it must stay green. Append a UI entry for ${task.id} to ${dir}/tdd-log.md.` + extra,
