@@ -482,7 +482,8 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
         branch = args[j]
         break
       }
-      const otherRepo = args.some(t => /^(-R|--repo)(=|$)/.test(t))
+      // -R/--repo (also attached `-Rx/y`) and GH_REPO/GH_HOST anywhere in the command point gh at another repo.
+      const otherRepo = args.some(t => /^(-R|--repo)/.test(t)) || /\bGH_(REPO|HOST)=/.test(command)
       const listed = branch && !otherRepo && dirKnown && !unreadable(branch) ? permittedBranches(dir) : null
       if (!listed || !listed.includes(branch)) raise('ask', 'gh pr merge merges a pull request')
     }
