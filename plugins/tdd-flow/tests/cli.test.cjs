@@ -1493,6 +1493,77 @@ test('commit with stageChanged also takes a new file in a new directory that a f
   assert.deepStrictEqual(r.result.unstaged.sort(), ['scratch/unrelated.txt', 'test/fixtures/data.json']);
 });
 
+test('commit with stageChanged does not take a new file whose name is only a word or a substring in a file of the commit', () => {
+  const { dir, g, write } = taskRepo();
+  write('src/a.js', "// index of types; see config and test modules\nimport x from './data.ts';\nimport y from './schema.ts';\n"
+    + "import z from './feature/index.ts';\nconst config = {}; // types\ntest('x', () => {});\n");
+  const loose = ['scratch/index.ts', 'tmp/config.json', '.idea/modules.xml', 'data/types.ts', 'notes/test.md', 'scratch/a.ts', 'junk/ma.ts', 'old/x.ts', 'tmp/index.ts'];
+  for (const p of loose) write(p, 'x\n');
+  const r = run(dir, 'commit', { message: 'feat(12-csv): T-2 Export header', files: ['src/a.js'], stageChanged: true });
+  assert.strictEqual(r.result.committed, true, r.result.reason || r.error);
+  assert.deepStrictEqual(committedFiles(g), ['src/a.js']);
+  assert.deepStrictEqual(r.result.unstaged.sort(), [...loose].sort());
+});
+
+test('commit with stageChanged takes a new file a path of the commit points to, and a new test that points to the commit', () => {
+  const { dir, g, write } = taskRepo();
+  write('src/a.js', "import { make } from '@/test/helpers/makeTenant';\nimport u from './utils/index';\nimport h from \"./helpers/index\";\n");
+  write('test/helpers/makeTenant.ts', 'export const make = 1;\n');
+  write('src/utils/index.ts', 'export default 1;\n');
+  write('other/utils/index.ts', 'export default 2;\n');
+  write('lib/helpers/index.ts', 'export default 3;\n');
+  write('tests/unit/exportCsv.test.js', "const a = require('../../src/a');\n");
+  write('tests/unit/other.test.js', "const b = require('../../src/c');\n");
+  const r = run(dir, 'commit', { message: 'feat(12-csv): T-2 Export header', files: ['src/a.js'], stageChanged: true });
+  assert.strictEqual(r.result.committed, true, r.result.reason || r.error);
+  assert.deepStrictEqual(committedFiles(g), ['src/a.js', 'src/utils/index.ts', 'test/helpers/makeTenant.ts', 'tests/unit/exportCsv.test.js']);
+  assert.deepStrictEqual(r.result.unstaged.sort(), ['lib/helpers/index.ts', 'other/utils/index.ts', 'tests/unit/other.test.js']);
+});
+
+test('commit with stageChanged takes a new file whose dotted name the path writes without the extension', () => {
+  const { dir, g, write } = taskRepo();
+  write('src/a.js', "import { UsersService } from './users/users.service';\nimport t from '../test/factories/tenant.factory';\n");
+  write('src/users/users.service.ts', 'export class UsersService {}\n');
+  write('test/factories/tenant.factory.ts', 'export default 1;\n');
+  write('test/unit/a.spec.ts', "import a from '../../src/a';\n");
+  const r = run(dir, 'commit', { message: 'feat(12-csv): T-2 Export header', files: ['src/a.js'], stageChanged: true });
+  assert.strictEqual(r.result.committed, true, r.result.reason || r.error);
+  assert.deepStrictEqual(committedFiles(g), ['src/a.js', 'src/users/users.service.ts', 'test/factories/tenant.factory.ts', 'test/unit/a.spec.ts']);
+});
+
+test('left-out with commit runs the secret check and leaves a file with a secret out', () => {
+  const { dir, g, write } = trackedRepo();
+  write('src/App.java', 'class App { String c = "config.json"; String f = "raynet-sample.json"; }\n');
+  g('add', '-A');
+  g('commit', '-qm', 'app');
+  g('switch', '-qc', 'feature/12-csv');
+  write('tmp/config.json', '{"db":"postgres://user:hunter22@host/db"}\n');
+  write('fixtures/raynet-sample.json', '{}\n');
+  const r = run(dir, 'left-out', { commit: true }).result;
+  assert.deepStrictEqual(r.referenced, ['fixtures/raynet-sample.json']);
+  assert.deepStrictEqual(r.other, ['tmp/config.json']);
+  assert.deepStrictEqual(r.withheld, [{ path: 'tmp/config.json', why: 'possible secret in added lines' }]);
+  assert.deepStrictEqual(committedFiles(g), ['fixtures/raynet-sample.json']);
+  assert.strictEqual(g('status', '--porcelain').toString(), '?? tmp/\n');
+});
+
+test('left-out with commit commits nothing when gitleaks flags the staged changes without a file', () => {
+  const { dir, g, write } = trackedRepo();
+  write('src/App.java', 'class App { String f = "raynet-sample.json"; }\n');
+  g('add', '-A');
+  g('commit', '-qm', 'app');
+  g('switch', '-qc', 'feature/12-csv');
+  write('fixtures/raynet-sample.json', '{}\n');
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gitleaks-'));
+  fs.writeFileSync(path.join(bin, 'gitleaks'), '#!/bin/sh\necho "leak found"\nexit 3\n', { mode: 0o755 });
+  const head = g('rev-parse', 'HEAD').toString();
+  const r = run(dir, 'left-out', { commit: true }, { PATH: `${bin}:${process.env.PATH}` }).result;
+  assert.deepStrictEqual([r.referenced, r.other, r.sha], [[], ['fixtures/raynet-sample.json'], undefined]);
+  assert.match(r.reason, /^nothing committed - \(staged changes\): gitleaks: leak found/);
+  assert.strictEqual(g('rev-parse', 'HEAD').toString(), head);
+  assert.strictEqual(g('status', '--porcelain').toString(), '?? fixtures/\n');
+});
+
 test('commit without stageChanged stages only listed files, but a listed new file in a tracked .tdd-flow/ folder too', () => {
   const { dir, g, write } = taskRepo();
   write('src/a.js', 'a2\n');
