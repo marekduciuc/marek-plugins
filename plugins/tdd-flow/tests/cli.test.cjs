@@ -286,6 +286,22 @@ test('suite runs a red suite once more: a pass is kept as flaky, a second failur
   assert.strictEqual(runs(), 4);
 });
 
+test('suite runs the test command with CI=true and the e2e command without it', () => {
+  // A project tells its CI server from a local run by CI: the e2e suite of a local run must not see it.
+  const { dir, write } = repo();
+  write('.tdd-flow/stack.md', 'test command (all): `node -e "process.exit(process.env.CI === \'true\' ? 0 : 1)"`\n' +
+    'test command (e2e): `node -e "process.exit(process.env.CI || process.env.PLAYWRIGHT_HTML_OPEN !== \'never\' ? 1 : 0)"`\ne2e isolated: yes\ndefault branch: main\n');
+  // A CI variable the session itself runs with is passed on unchanged (first: a pass would be cached).
+  assert.strictEqual(run(dir, 'suite', { e2e: true }, { CI: 'true' }).result.pass, false);
+  const env = { CI: '' };
+  assert.strictEqual(run(dir, 'suite', {}, env).result.pass, true);
+  assert.strictEqual(run(dir, 'suite', { e2e: true }, env).result.pass, true);
+  // `tdd-flow test -- <e2e command>` (the fixer's re-check) runs it the same way; any other command gets CI=true.
+  const cli = (...cmd) => spawnSync(process.execPath, [CLI, 'test', '--', ...cmd], { cwd: dir, encoding: 'utf8', env: { ...process.env, CI: '', TDD_FLOW_TEST_CACHE: 'off' } });
+  assert.strictEqual(cli(`node -e "process.exit(process.env.CI || process.env.PLAYWRIGHT_HTML_OPEN !== 'never' ? 1 : 0)"`).status, 0);
+  assert.strictEqual(cli(`node -e "process.exit(process.env.CI === 'true' ? 0 : 1)"`).status, 0);
+});
+
 test('suite with e2e waits while another worktree holds the e2e turn, takes a stale one, and names files the run left', () => {
   const { dir, write } = repo();
   write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `node -e "require(\'fs\').writeFileSync(\'report.html\', \'x\')"`\ndefault branch: main\n');

@@ -406,13 +406,19 @@ function worktreeHash(top) {
 }
 
 /** {file, keyOf(tree), entries} for this command in this directory, or null when the cache does not apply. */
+/**
+ * True while this process runs the project's e2e command (`suite {e2e}`, `test -- <e2e command>`; one command per
+ * process): the job then runs without CI=true (see runWatcher), and its job file and cached pass are kept apart
+ * from a run of the same command with CI=true.
+ */
+let e2eJob = false;
 function testCache(cmd) {
   if (testCacheOff()) return null;
   const top = gitOut('rev-parse', '--show-toplevel');
   if (!top || fs.existsSync(path.join(top, '.gitmodules'))) return null;
   const file = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-test-cache'));
   const prefix = gitOut('rev-parse', '--show-prefix');
-  const keyOf = (tree) => crypto.createHash('sha256').update([cmd, prefix, tree].join('\0')).digest('hex');
+  const keyOf = (tree) => crypto.createHash('sha256').update([cmd, prefix, tree, ...(e2eJob ? ['e2e'] : [])].join('\0')).digest('hex');
   return { file, keyOf, entries: (readJSON(file) || {}).entries || [] };
 }
 
@@ -484,7 +490,11 @@ function runWatcher(file) {
   };
   return new Promise((resolve) => {
     const fd = fs.openSync(log, 'a');
-    const child = spawn('/bin/sh', ['-c', job.cmd], { cwd: job.cwd, env: { ...process.env, CI: 'true' }, detached: true, stdio: ['ignore', fd, fd] });
+    // CI=true puts watch-by-default runners (vitest, jest) into one-shot mode. Not for an e2e suite: a project tells its CI
+    // server from a local run by that variable (which stack to use, whether to build), and this run is local. A CI the
+    // session already has is passed on. PLAYWRIGHT_HTML_OPEN=never is insurance: no report server after a failure.
+    const env = job.e2e ? { ...process.env, PLAYWRIGHT_HTML_OPEN: 'never' } : { ...process.env, CI: 'true' };
+    const child = spawn('/bin/sh', ['-c', job.cmd], { cwd: job.cwd, env, detached: true, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
     let done = false;
     let logBytes = 0, cpuS = null, outputAt = job.startedAt, cpuAt = job.startedAt, sampledAt = job.startedAt, pausedMs = 0;
@@ -549,7 +559,7 @@ function readTail(file) {
 function startJob(file, cmd, tree) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const { log } = jobPaths(file);
-  const job = { cmd, cwd: process.cwd(), tree, startedAt: Date.now(), logFile: log, status: 'running', idleMs: testIdleMs(), capMs: testHardCapMs() };
+  const job = { cmd, cwd: process.cwd(), tree, startedAt: Date.now(), logFile: log, status: 'running', idleMs: testIdleMs(), capMs: testHardCapMs(), ...(e2eJob ? { e2e: true } : {}) };
   let fd;
   try { fd = fs.openSync(file, 'wx'); } catch (e) { if (e.code === 'EEXIST') return false; throw e; }
   try { fs.writeSync(fd, JSON.stringify(job) + '\n'); } finally { fs.closeSync(fd); }
@@ -602,7 +612,7 @@ function tidyJobs(dir, cmd, cwd) {
 async function watchJob(cmd, tree, treeNow) {
   const dir = jobsDir();
   const cwd = process.cwd();
-  let file = path.join(dir, `${crypto.createHash('sha256').update([cmd, cwd, tree].join('\0')).digest('hex').slice(0, 32)}.json`);
+  let file = path.join(dir, `${crypto.createHash('sha256').update([cmd, cwd, tree, ...(e2eJob ? ['e2e'] : [])].join('\0')).digest('hex').slice(0, 32)}.json`);
   let job = readJSON(file);
   if (job && job.status !== 'running' && Date.now() - (job.endedAt || 0) > RESULT_KEEP_MS) { removeJob(file); job = null; }
   if (!job && !fs.existsSync(file)) {
@@ -3379,6 +3389,7 @@ async function suite(inp) {
   const stack = readStack();
   const scoped = stack && !inp.e2e ? suiteCommand(stack) : null;
   const cmd = stack ? (inp.e2e ? stack.testE2e : scoped.command) : '';
+  e2eJob = Boolean(inp.e2e);
   if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
   const me = inp.e2e && !isCachedPass(cmd) ? realpath(gitOut('rev-parse', '--show-toplevel')) : '';
   // `e2e isolated: yes` in stack.md: the suite starts its own stack on free ports, so the worktrees need no turns.
@@ -3951,6 +3962,9 @@ async function main(argv) {
     if (!command) { process.stdout.write('tdd-flow test: no test command (pass one after --, or set "test command (all)" in .tdd-flow/stack.md)\n'); return 2; }
     // A command the agent gives runs where the agent is; the stack.md command runs at the root.
     if (given.length) process.chdir(callerDir);
+    // The e2e command, also with a spec file added inside its closing parenthesis, runs as `suite {e2e}` runs it.
+    const e2eCmd = stack && !none(stack.testE2e) ? stack.testE2e.replace(/\)\s*$/, '') : '';
+    e2eJob = Boolean(e2eCmd) && command.startsWith(e2eCmd);
     const t = await runTests(command);
     if (t.running) {
       process.stdout.write(`RUNNING (${t.elapsedS} s, no output for ${t.idleS} s) \`${command}\`\nThe tests still run in the background. Run the identical command again to keep waiting for this run; it does not start a second one.\n`);
