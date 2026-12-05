@@ -3814,7 +3814,7 @@ function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass',
   const mergePr = (input = {}) => run(r.dir, 'merge-pr', { slug: '12-csv', callSeconds: 1, ...input }, { ...gh.env, ...fakeClaude([]) });
   return { ...r, wt, tip, url, gh, mergePr };
 }
-const MERGE_CALL = 'pr merge feature/12-csv --squash --delete-branch';
+const mergeCall = (tip) => `pr merge feature/12-csv --squash --delete-branch --match-head-commit ${tip}`;
 
 test('merge-pr refuses without a merge permit and never calls gh pr merge', () => {
   const { gh, mergePr, url } = mergeRepo({ permit: false });
@@ -3832,7 +3832,7 @@ test('merge-pr merges a green PR, fast-forwards main, removes the worktree and n
   assert.strictEqual(out.ok, true, out.error);
   assert.strictEqual(out.again, undefined);
   assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: true, unblocked: ['13-chart'] });
-  assert.ok(gh.calls().split('\n').includes(MERGE_CALL), gh.calls());
+  assert.ok(gh.calls().split('\n').includes(mergeCall(tip)), gh.calls());
   assert.strictEqual(g('rev-parse', 'main').toString().trim(), tip);
   assert.ok(!fs.existsSync(wt));
   assert.strictEqual(g('branch', '--list', 'feature/12-csv').toString(), '');
@@ -3920,12 +3920,12 @@ test('merge-pr treats red checks that completed before the rerun as pending', ()
 });
 
 test('merge-pr called again after the merge finishes it without a second gh pr merge', () => {
-  const { url, gh, mergePr } = mergeRepo();
+  const { url, gh, tip, mergePr } = mergeRepo();
   assert.strictEqual(mergePr().result.merged, true);
   const again = mergePr();
   assert.strictEqual(again.ok, true, again.error);
   assert.deepStrictEqual(again.result, { slug: '12-csv', pr: url, merged: true, unblocked: [] });
-  assert.strictEqual(gh.calls().split('\n').filter((l) => l === MERGE_CALL).length, 1);
+  assert.strictEqual(gh.calls().split('\n').filter((l) => l === mergeCall(tip)).length, 1);
 });
 
 test('merge-pr on a PR merged before it ran fast-forwards main and cleans up', () => {
@@ -3940,4 +3940,17 @@ test('merge-pr on a PR merged before it ran fast-forwards main and cleans up', (
   assert.strictEqual(g('rev-parse', 'main').toString().trim(), tip);
   assert.ok(!fs.existsSync(wt));
   assert.ok(!fs.existsSync(runFilePath(dir, '12-csv')));
+});
+
+test('merge-pr waits while the PR does not show the worktree HEAD yet', () => {
+  const { gh, wt, mergePr } = mergeRepo();
+  // A push GitHub has not shown yet: the PR still lists the older head, whose checks are green.
+  gh.update((db) => { db.prs[0].headRefOid = '0000000000000000000000000000000000000001'; });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.ok(fs.existsSync(wt));
 });

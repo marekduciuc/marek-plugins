@@ -4230,7 +4230,8 @@ function mergePermit(inp) {
  * merge-pr {slug, rerunFailed?, callSeconds?}: merges the PR of a finished autopilot run when a merge permit lists its
  * branch. Steps, in order, each stopping with its name: permit, run (done, with a prUrl), pr (open), sync (sync-base in
  * the spec's worktree; new commits are pushed and CI waited for), checks (polled like ci-watch; no checks count as
- * green only after NO_CHECKS_GRACE_MS for this head), merge (squash, branch deleted), base (fast-forward of the local
+ * green only after NO_CHECKS_GRACE_MS for this head; the PR must show the worktree's HEAD), merge (squash, branch
+ * deleted, only at the head that was checked), base (fast-forward of the local
  * base branch in the main checkout), cleanup (this spec's worktree). A PR that is already merged (also with its run
  * file gone) goes on from base, so a repeated call finishes an interrupted one.
  * rerunFailed: before checks, reruns the failed workflow runs of the head commit, once per run (`mergeRetried` in the
@@ -4272,6 +4273,9 @@ async function mergePr(inp) {
     return stop('sync', `${sync.merged ? `merged ${sync.base}` : `regenerated ${sync.regenerated.join(', ')}`} and pushed: CI runs again`, { again: true });
   }
 
+  // GitHub may still show the head before a push: its green checks would pass a head CI never ran on.
+  const head = exec('git', ['rev-parse', 'HEAD'], undefined, false, wt).out;
+  if (head && p.headRefOid !== head) return stop('checks', `the PR shows ${String(p.headRefOid).slice(0, 7)}, ${branch} is at ${head.slice(0, 7)}: waiting for GitHub to show the push`, { again: true });
   const save = (fields) => { run = { ...readRun(slug), ...fields }; writeRun(slug, run); };
   // The no-checks grace counts from the first call that saw this head (CI registers the checks of a push late).
   if (!run.checksSince || run.checksSince.sha !== p.headRefOid) save({ checksSince: { sha: p.headRefOid, at: new Date().toISOString() } });
@@ -4310,7 +4314,8 @@ async function mergePr(inp) {
     waitingOnThis = queue({}).waiting.filter((x) => x.why.startsWith(`depends on ${slug} (`) || x.why.endsWith(` busy with ${slug}`)).map((x) => x.slug);
   } catch { /* unblocked stays empty; the autopilot's next queue call starts them anyway */ }
   save({ waitingOnThis });
-  const m = gh('pr', 'merge', branch, '--squash', '--delete-branch');
+  // --match-head-commit: GitHub refuses the merge when a push came after the checks were read.
+  const m = gh('pr', 'merge', branch, '--squash', '--delete-branch', '--match-head-commit', p.headRefOid);
   if (m.code !== 0) {
     // gh exits non-zero also when only the local branch could not be deleted (it is checked out in the worktree).
     const after = gh('pr', 'view', pr, '--json', 'state');
