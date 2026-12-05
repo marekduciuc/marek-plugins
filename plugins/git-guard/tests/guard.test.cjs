@@ -123,6 +123,40 @@ test('a wrapper with no direct form asks the user', () => {
   ])
 })
 
+test('env, time, nice, nohup and command are looked through: the command behind them is checked', () => {
+  table([
+    // What stopped an unattended run: a test command behind env is no git command at all.
+    ['none', F, '(cd apps && env -u CI npm run test:e2e 2>&1 | tail -25)'],
+    ['none', F, 'env -u BAR FOO=1 git commit -m x'],
+    ['none', F, 'time git commit -m x'],
+    ['none', F, 'nice -n 10 nohup npm test'],
+    ['none', F, 'command -v gh'],
+    ['none', F, 'command git commit -m x'],
+    ['ask', M, 'env -u CI git commit -m x'],
+    ['ask', F, 'time gh pr merge 5 --squash'],
+    ['ask', F, 'env CI=1 npm publish'],
+    ['ask', F, 'env GIT_DIR=/tmp/x git commit -m x'],
+    ['deny', F, 'nohup env git push --force'],
+    ['deny', F, 'time git reset --hard HEAD~1'],
+    ['deny', F, 'time -p nice -n 5 env A=1 command git push --force'],
+    // A wrapper and an assignment or `!` can follow each other.
+    ['deny', F, 'time FOO=1 git push --force'],
+    ['deny', F, 'time ! git push --force'],
+    ['deny', F, '! git push --force'],
+    ['ask', F, 'time GIT_DIR=/x git commit -m x'],
+    // `env cd` does not move the shell: the commit still runs where the command started.
+    ['ask', M, `env cd ${F} && git commit -m x`],
+    ['ask', M, `nohup cd ${F} && git commit -m x`],
+    ['ask', M, `nice cd ${F} && git push origin HEAD`],
+    ['none', M, `command cd ${F} && git commit -m x`],
+    ['ask', F, 'nohup -- git push --force'],
+    ['ask', M, 'nohup -- git commit -m x'],
+    // An option the guard does not know keeps the old answer.
+    ['ask', F, 'env -S "git commit -m x"'],
+    ['none', F, 'env'],
+  ])
+})
+
 test('a literal absolute path makes the repo known again', () => {
   table([
     ['none', M, `cd "$X" && git -C ${F} commit -m x`],
