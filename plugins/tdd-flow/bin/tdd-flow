@@ -996,7 +996,18 @@ async function commit(inp) {
     const dirs = new Set([...listed, ...changed].map((p) => path.posix.dirname(p)).filter((d) => d !== '.'));
     const untracked = z('ls-files', '--others', '--exclude-standard', '-z').filter((p) => p !== STATE && !listed.includes(p));
     // A secret-looking new file (.env.local) is never pulled in: the secret check would block a task that never touched it.
-    const near = untracked.filter((p) => dirs.has(path.posix.dirname(p)) && bookkeepingOk(p) && !SECRET_FILE.test(p));
+    const near0 = untracked.filter((p) => dirs.has(path.posix.dirname(p)) && bookkeepingOk(p) && !SECRET_FILE.test(p));
+    // A new file in a new directory (a test helper, a fixture) is taken when a file of this commit names it: its file
+    // name, or its name without the extension as a word of 4+ characters, as leftOut does before the push.
+    const texts = [...new Set([...listed, ...changed, ...near0])].filter((f) => fs.existsSync(f) && !f.startsWith('.tdd-flow/'))
+      .map((f) => { try { const b = fs.readFileSync(f); return b.length < 2000000 && !b.includes(0) ? b.toString('utf8') : ''; } catch { return ''; } });
+    const namedHere = (f) => {
+      const name = path.posix.basename(f);
+      const stem = name.replace(/\.[^.]+$/, '');
+      const word = stem.length >= 4 && stem !== name ? new RegExp(`(^|[^\\w])${esc(stem)}([^\\w]|$)`) : null;
+      return texts.some((t) => t.includes(name) || (word && word.test(t)));
+    };
+    const near = [...near0, ...untracked.filter((p) => !near0.includes(p) && bookkeepingOk(p) && !SECRET_FILE.test(p) && !p.startsWith('.tdd-flow/') && namedHere(p))];
     changes.extraStaged = [...changed.filter((p) => !listed.includes(p)), ...near];
     changes.unstaged = untracked.filter((p) => !near.includes(p));
   }
