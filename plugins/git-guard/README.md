@@ -19,12 +19,14 @@ A `PreToolUse` hook that reads every Bash command before Claude runs it and step
 To check a commit or a push the guard has to know the repo and the branch. It cannot when:
 
 - the directory comes from a shell variable or `$(...)` (`git -C $W commit`), `cd -`, `pushd` or `popd`;
-- the command runs through a wrapper (`bash -c`, `eval`, `xargs`, `env`, `sudo`, `time`, ...);
+- the command runs through a wrapper (`bash -c`, `eval`, `xargs`, `sudo`, `watch`, ...);
 - git or gh is called by path (`/usr/bin/git`);
 - the branch changes earlier in the same command (`git switch -c x && git commit`);
 - the push target is computed, or a push has no refspec and no upstream.
 
 Such a command is usually harmless, so the guard does not ask the user. It denies the command and tells Claude how to write it in a readable form. The rewritten command is then checked as usual: a feature branch passes, the default branch asks. An unattended session therefore does not wait for the user because of a command the guard could not read.
+
+`env`, `time`, `nice`, `nohup` and `command` only change the environment or the priority, so the guard looks through them and checks the command behind: `env -u CI npm run test:e2e` passes, `env -u CI git commit` on the default branch asks. An option the guard does not know (`env -S`, `env -C`, `command -p`) keeps the wrapper rule, and `command -v git` is a lookup.
 
 One form is resolved instead of sent back: a variable set to a literal absolute path at the very start of the command.
 

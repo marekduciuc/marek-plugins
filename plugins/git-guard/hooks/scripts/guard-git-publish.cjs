@@ -10,6 +10,32 @@ const { execFileSync } = require('child_process')
 const path = require('path')
 const os = require('os')
 
+/**
+ * The command behind a wrapper that only changes the environment or the priority (`env -u CI npm test`,
+ * `time git status`, `nice -n 10 ...`, `nohup ...`, `command git ...`), or null when the line is no such wrapper or has
+ * an option this function does not know (`env -S`, `nohup --`): then the wrapper rule decides. `command -v` runs nothing.
+ */
+function unwrap(tokens) {
+  const name = tokens[0]
+  let i = 1
+  if (name === 'nohup') { /* no options */ }
+  else if (name === 'time') { while (tokens[i] === '-p') i++ }
+  else if (name === 'nice') { if (tokens[i] === '-n') i += 2; else if (/^-(n?\d+|-adjustment=\d+)$/.test(tokens[i] || '')) i++ }
+  else if (name === 'env') {
+    for (;;) {
+      const w = tokens[i] || ''
+      if (w === '-i' || w === '-' || /^--unset=/.test(w) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) i++
+      else if (w === '-u') i += 2
+      else break
+    }
+  } else if (name === 'command') { if (/^-[vV]$/.test(tokens[i] || '')) return [] } // `command -v git` only looks the name up
+  else return null
+  if (i >= tokens.length || tokens[i].startsWith('-')) return null
+  // `env cd x` runs /usr/bin/cd in a child and does not move the shell; `time cd` and `command cd` do.
+  if (/^(env|nice|nohup)$/.test(name) && /^(cd|pushd|popd)$/.test(tokens[i])) return null
+  return tokens.slice(i)
+}
+
 const KEYWORD = /\b(git|gh|mvnw?|gradlew?|npm|pnpm|yarn|npx)\b/
 const WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'eval', 'xargs', 'exec', 'env', 'command', 'nohup', 'sudo', 'time', 'nice', 'watch', 'parallel'])
 const BRANCH_CHANGERS = new Set(['checkout', 'switch', 'worktree', 'stash', 'reset', 'pull', 'update-ref', 'rebase', 'merge', 'symbolic-ref', 'cherry-pick', 'revert', 'am'])
@@ -219,10 +245,20 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
   for (let tokens of segments) {
     if (tokens[0] === OPEN) { outer.push({ dir, dirKnown }); continue }
     if (tokens[0] === CLOSE) { const before = outer.pop(); if (before) ({ dir, dirKnown } = before); continue }
-    // Leading variable assignments: GIT_* can redirect git to another repo.
-    while (tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
-      if (/^GIT_/.test(tokens[0])) raise('ask', `${tokens[0].split('=')[0]} changes which repo git uses`)
-      tokens = tokens.slice(1)
+    // Leading `!` and variable assignments (GIT_* can redirect git to another repo), then a wrapper that runs the rest
+    // of the line unchanged (`env`, `time`, `nice`, `nohup`, `command`): repeated, because each can follow the other
+    // (`time FOO=1 env -u CI git push`). What is left is checked as the command itself.
+    for (;;) {
+      while (tokens.length && (tokens[0] === '!' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]))) {
+        if (/^GIT_/.test(tokens[0])) raise('ask', `${tokens[0].split('=')[0]} changes which repo git uses`)
+        tokens = tokens.slice(1)
+      }
+      const rest = tokens.length ? unwrap(tokens) : null
+      if (!rest) break
+      for (const w of tokens.slice(1, tokens.length - rest.length)) {
+        if (/^GIT_[A-Za-z0-9_]*=/.test(w)) raise('ask', `${w.split('=')[0]} changes which repo git uses`)
+      }
+      tokens = rest
     }
     if (!tokens.length) continue
     const cmd = tokens[0]
