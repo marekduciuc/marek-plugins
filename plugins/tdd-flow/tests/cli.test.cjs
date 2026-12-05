@@ -241,6 +241,32 @@ test('suite runs the stack.md test command and reports a cache hit', () => {
   assert.strictEqual(run(dir, 'suite', {}).result.cached, true);
 });
 
+test('suite and test run only the test areas the branch changes, and the full suite outside them', () => {
+  const { dir, g, write } = repo();
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0 && node -e 1`\n' +
+    '- test area (apps/web/): `node -e "console.log(1)"`\n- test area (apps/api): `node -e "console.log(2)"`\ndefault branch: main\n');
+  g('switch', '-q', '-c', 'feature/x');
+  const suite = () => run(dir, 'suite', {}).result;
+  // Only Markdown changed: no area, so the full suite.
+  write('CHANGELOG.md', 'x\n');
+  assert.strictEqual(suite().command, 'node -e 0 && node -e 1');
+  // A web file (committed) plus Markdown: only the web area.
+  write('apps/web/a.ts', 'x\n');
+  g('add', 'apps/web/a.ts');
+  g('commit', '-qm', 'web');
+  const web = suite();
+  assert.deepStrictEqual([web.command, web.areas, web.pass], ['node -e "console.log(1)"', ['apps/web/'], true]);
+  const t = spawnSync(process.execPath, [CLI, 'test'], { cwd: dir, encoding: 'utf8' }).stdout;
+  assert.match(t, /^PASS \(cached: .*\) `node -e "console\.log\(1\)"`/);
+  // An untracked file in the other area too: every area changed, so the full suite.
+  write('apps/api/b.ts', 'x\n');
+  assert.deepStrictEqual([suite().command, suite().areas], ['node -e 0 && node -e 1', undefined]);
+  // A file outside every area: the full suite.
+  fs.rmSync(path.join(dir, 'apps/api'), { recursive: true });
+  write('package.json', '{}\n');
+  assert.strictEqual(suite().command, 'node -e 0 && node -e 1');
+});
+
 test('suite runs a red suite once more: a pass is kept as flaky, a second failure counts, and it is not run a third time', () => {
   const { dir, write } = repo();
   const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-flaky-')), 'runs');

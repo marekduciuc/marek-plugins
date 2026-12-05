@@ -309,6 +309,47 @@ function readStack() {
   };
 }
 
+/** `test area (<path prefix>): \`<command>\`` lines of stack.md, in file order: the suite of one part of the repo. */
+function testAreas() {
+  const txt = read('.tdd-flow/stack.md') || '';
+  const out = [];
+  const re = /^[ \t]*[-*]?[ \t]*test area[ \t]*\(([^)]+)\)[ \t]*:[ \t]*`([^`]+)`/gmi;
+  for (let m; (m = re.exec(txt));) {
+    const prefix = m[1].trim().replace(/^\.\//, '').replace(/\/*$/, '/');
+    if (prefix !== '/' && !none(m[2])) out.push({ prefix, command: m[2].trim() });
+  }
+  return out;
+}
+
+// Files a branch changes that no suite tests: tdd-flow's own notes and Markdown documents (CHANGELOG, README, docs).
+const SUITE_NEUTRAL = (p) => p.startsWith('.tdd-flow/') || /\.md$/i.test(p);
+
+/**
+ * The suite for what this branch changes: `test command (all)`, or, when stack.md lists `test area` lines and every
+ * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands joined with &&. Changed = the
+ * diff from the merge base with the base branch (commits and working tree) plus untracked files. A file outside every
+ * area, a failing git call or no area touched falls back to the full suite. Output: {command, areas, reason}.
+ */
+function suiteCommand(stack) {
+  const all = stack && !none(stack.testAll) ? stack.testAll : '';
+  const areas = testAreas();
+  if (!all || !areas.length) return { command: all, areas: [], reason: areas.length ? 'no test command (all)' : 'no test areas in stack.md' };
+  const base = baseBranch();
+  const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
+  const mb = ref ? gitOut('merge-base', 'HEAD', ref) : '';
+  if (!mb) return { command: all, areas: [], reason: `no merge base with ${base}` };
+  const diff = git('diff', '--name-only', '-z', mb);
+  const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
+  if (diff.code !== 0 || untracked.code !== 0) return { command: all, areas: [], reason: 'git diff failed' };
+  const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f));
+  const outside = files.find((f) => !areas.some((a) => f.startsWith(a.prefix)));
+  if (outside) return { command: all, areas: [], reason: `${outside} is outside every test area` };
+  const hit = areas.filter((a) => files.some((f) => f.startsWith(a.prefix)));
+  if (!hit.length) return { command: all, areas: [], reason: 'no test area changed' };
+  if (hit.length === areas.length) return { command: all, areas: hit.map((a) => a.prefix), reason: 'every test area changed' };
+  return { command: hit.map((a) => a.command).join(' && '), areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
+}
+
 function baseBranch() {
   const s = readStack();
   const d = s && s.defaultBranch ? s.defaultBranch.split(/[\s(]/)[0].replace(/^origin\//, '') : '';
@@ -929,8 +970,9 @@ async function commit(inp) {
   }
   if (inp.runTests) {
     const stack = readStack();
-    if (stack && !none(stack.testAll)) {
-      const t = await runTestsTwice(stack.testAll);
+    const scoped = suiteCommand(stack);
+    if (scoped.command) {
+      const t = await runTestsTwice(scoped.command);
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
       if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `the full test suite (\`${t.command}\`) is still running` };
       if (!t.pass) return { committed: false, ticked, reason: `full test suite failed (\`${t.command}\`):\n${t.summary}` };
@@ -3295,7 +3337,8 @@ function releaseE2eTurn(me) {
 async function suite(inp) {
   if (inp.phase !== undefined) setPhase(inp.phase);
   const stack = readStack();
-  const cmd = stack ? (inp.e2e ? stack.testE2e : stack.testAll) : '';
+  const scoped = stack && !inp.e2e ? suiteCommand(stack) : null;
+  const cmd = stack ? (inp.e2e ? stack.testE2e : scoped.command) : '';
   if (none(cmd)) return { ran: false, pass: true, command: '', cached: false, summary: `no ${inp.e2e ? 'e2e ' : ''}test command in .tdd-flow/stack.md` };
   const me = inp.e2e && !isCachedPass(cmd) ? realpath(gitOut('rev-parse', '--show-toplevel')) : '';
   // `e2e isolated: yes` in stack.md: the suite starts its own stack on free ports, so the worktrees need no turns.
@@ -3314,6 +3357,7 @@ async function suite(inp) {
   // New files an e2e run leaves behind (a report, traces) that git does not ignore: they change the tree, so its pass is never cached.
   const wrote = t.running ? [] : newFiles().filter((p) => !before.includes(p) && !p.startsWith('.tdd-flow/'));
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}),
+    ...(scoped && scoped.areas.length && scoped.command !== stack.testAll ? { areas: scoped.areas } : {}),
     ...(wrote.length ? { wrote: wrote.slice(0, 10), wroteCount: wrote.length } : {}), ...running };
 }
 
@@ -3863,7 +3907,7 @@ async function main(argv) {
     const stack = readStack();
     const given = dash >= 0 ? rest.slice(dash + 1) : [];
     const shq = (a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
-    const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : stack && !none(stack.testAll) ? stack.testAll : '';
+    const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : suiteCommand(stack).command;
     if (!command) { process.stdout.write('tdd-flow test: no test command (pass one after --, or set "test command (all)" in .tdd-flow/stack.md)\n'); return 2; }
     // A command the agent gives runs where the agent is; the stack.md command runs at the root.
     if (given.length) process.chdir(callerDir);

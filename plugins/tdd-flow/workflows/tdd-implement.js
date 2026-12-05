@@ -245,7 +245,7 @@ if (br.phaseReset) log(`state.json said phase ${br.phaseReset} from an earlier r
 
 const dir = `.tdd-flow/features/${plan.slug}`
 const ctxFor = () => `Feature: ${plan.slug}. Spec: ${dir}/spec.md. ` +
-  (hasTests ? `Test all: \`${tests.all}\`. Single test: \`${tests.single}\`. Run tests as \`tdd-flow test -- '<command>'\` (prints only the exit code and the failure tail).` : 'No test suite yet.') +
+  (hasTests ? `Test all: \`${tests.all}\`. Single test: \`${tests.single}\`. Run tests as \`tdd-flow test -- '<command>'\` (prints only the exit code and the failure tail). Run "the suite" as plain \`tdd-flow test\`, with no command: it runs only the test areas this branch changes (\`test area\` lines in stack.md, else the full suite), and its PASS is reused by the review and the commit; typing the command out runs it again.` : 'No test suite yet.') +
   (plan.lint ? ` Lint: \`${plan.lint}\`.` : '') +
   (plan.typeCheck ? ` Type check: \`${plan.typeCheck}\`.` : '')
 let ctx = ctxFor()
@@ -369,7 +369,7 @@ async function tddStep(task, items, structural = []) {
       (model, extra, label) => run(
         `GREEN step. ${ctx}\nTask ${task.id}: ${task.title}\nFailing tests, in order:\n` +
         failing.map(t => `- ${t.ref}: ${t.testFile} :: ${t.testName}\n  Failure: ${t.reason}\n  Behaviour: ${batch.find(b => sameRef(b.ref, t.ref)).text}`).join('\n') + '\n' +
-        'Make them pass one at a time, in this order, with minimal code, running each single test as you go. Then refactor the code changed in this step and run the full suite.\n' +
+        'Make them pass one at a time, in this order, with minimal code, running each single test as you go. Then refactor the code changed in this step and run the suite (\`tdd-flow test\`).\n' +
         (withStructural ? `Also address these non-behavioural review findings without changing behaviour:\n${JSON.stringify(structural, null, 1)}\n` : '') +
         (verdicts ? `The test-writer has reviewed the tests you reported as wrong; the tests on disk are now authoritative:\n${verdicts}\n`
           : 'If a test itself is wrong (it contradicts the behaviour, a test helper is broken, it reads the wrong field), do not edit it and do not bend production code to it: report it in testDefects with its ref and the reason (file:line, what is wrong, what the behaviour says), and stop.\n') +
@@ -479,7 +479,7 @@ async function setupStep(task, findings = null) {
       `Verify commands - run each one and report every one in verifyResults with the exact command text:\n${checks.map(c => `- ${c.ref}: ${c.command}`).join('\n') || '- none'}\n` +
       (manual.length ? `Manual checks (do not run; make the files satisfy them):\n${manual.map(c => `- ${c.ref}: ${c.command}`).join('\n')}\n` : '') +
       (findings ? `Address these review findings:\n${JSON.stringify(findings, null, 1)}\n` : '') +
-      (hasTests ? 'Run the full test suite; it must stay green. ' : 'There is no test suite yet: report suitePass = true unless this task installs a test framework - then run the new suite. ') +
+      (hasTests ? 'Run the suite (`tdd-flow test`); it must stay green. ' : 'There is no test suite yet: report suitePass = true unless this task installs a test framework - then run the new suite. ') +
       `If this task installs or changes the test framework, update the test commands in .tdd-flow/stack.md and return testAll and testSingle. Append a SETUP entry for ${task.id} to ${dir}/tdd-log.md.` + extra,
       { agentType: A('implementer'), model, schema: SETUP, label, phase: findings ? 'Review' : 'Implement' }),
     r => r.suitePass && !failing(r).length,
@@ -522,7 +522,7 @@ async function uiStep(task, findings = null) {
       'Other worktrees may run the same server: start yours on a free port, use the URL your own server prints (never assume the usual URL is yours), and stop it when you are done.\n' +
       (findings && findings.length ? `Address these review findings first, then check everything again:\n${JSON.stringify(findings, null, 1)}\n` : findings ? 'The code changed after your last check (review fixes): check everything again.\n' : '') +
       `Save screenshots under \`$(git rev-parse --git-path tdd-flow-ui)/${task.id}/\` (outside the working tree, never committed) and list them per check. ` +
-      `Run the full test suite; it must stay green. Append a UI entry for ${task.id} to ${dir}/tdd-log.md.` + extra,
+      `Run the suite (\`tdd-flow test\`); it must stay green. Append a UI entry for ${task.id} to ${dir}/tdd-log.md.` + extra,
       { agentType: A('implementer'), model, schema: UI, label, phase: findings ? 'Review' : 'Implement' }),
     r => r.suitePass && !failing(r).length,
     r => `Not done yet:\n${failing(r).join('\n') || ''}\n${r.failures || r.summary}\nFix the code (never the check), then check every browser check again.`)
@@ -577,7 +577,7 @@ async function refactorChange(task, info, findings = null) {
       `These tests pin the current behaviour and are committed. Never edit them:\n${pinnedList(info)}\n` +
       (findings ? `Address these review findings (a behaviour change must be undone, not tested away):\n${JSON.stringify(findings, null, 1)}\n` : 'Apply the proposal and nothing else. ') +
       'You may delete or adapt a test only if it exercises nothing but code this change removes; list each one in testsRemoved with the reason. ' +
-      'Run the full suite, lint and the type check or build (the typecheck script or `tsc --noEmit` for TypeScript, the compile step of a compiled language); suitePass = all of them pass. ' +
+      'Run the suite (`tdd-flow test`), lint and the type check or build (the typecheck script or `tsc --noEmit` for TypeScript, the compile step of a compiled language); suitePass = all of them pass. ' +
       'List every changed, created and deleted file in filesChanged, both paths of a rename. If the change cannot be made without changing behaviour, or no longer applies, set applicable = false with the reason and restore the files you changed.' + extra,
       { agentType: A('implementer'), model, schema: REFAC, label, phase: findings ? 'Review' : 'Implement' }),
     r => r.applicable !== false && r.suitePass && !touched(r).length,

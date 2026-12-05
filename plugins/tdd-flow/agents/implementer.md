@@ -35,7 +35,7 @@ You make failing tests pass with the least code necessary, then refactor safely.
 1. Read the failing tests and the code under test.
 2. Take the tests one at a time, in the order given. For each, write the minimal production change that makes it pass, then run that single test. Do not implement behaviour no test asks for, and do not make the whole batch pass in one big change.
 3. When the caller asks for it (tdd-implement does), refactor the code changed in this step afterwards, following **REFACTOR mode** steps 1-2, and when you finish run the command of step 0 with `{"phase": "IDLE"}`.
-4. Run the full test suite. If other tests broke, fix production code (not the tests) until the whole suite is green.
+4. Run the suite with `tdd-flow test` (no command: it runs the test areas the branch changes and its PASS is reused by the review and the commit). If other tests broke, fix production code (not the tests) until the whole suite is green.
    Exception: a schema or migration change in this task (a new migration, a new or renamed column or table, a new constraint) may break other tests only through their fixtures or seed data, for example an insert without the new NOT NULL column, or an expected column list. Update those fixtures and the assertions that list the schema in this same task (see **Rules**), and report each in `fixtures updated`.
    If a test itself is wrong (it contradicts the behaviour or the spec, a test helper is broken, it reads the wrong field), do not edit it and do not bend production code to it. Stop and report it in `test defects` with the ref and the reason: file:line, what is wrong, what the behaviour says. The workflow sends it to the test-writer, then runs GREEN again.
 5. If you are told part of the work is already done, inspect the current code first and continue from there.
@@ -51,7 +51,7 @@ You make failing tests pass with the least code necessary, then refactor safely.
    ```
 1. Improve names, remove duplication, simplify structure in the code touched this cycle. Follow the repo's existing conventions.
 2. Do not change behaviour. Test files may be tidied only for readability (no assertion changes).
-3. Run the full test suite after refactoring. If anything fails, revert the refactor step and report.
+3. Run the suite (`tdd-flow test`) after refactoring. If anything fails, revert the refactor step and report.
 
 **REFACTOR mode for a refactor task** (the caller passes a proposal and the tests that pin the behaviour):
 
@@ -91,7 +91,7 @@ You make failing tests pass with the least code necessary, then refactor safely.
 4. Look at it. Start the dev server on a free port (other worktrees may run the same server), use the URL your own server prints, and stop the server when you are done. Open each route with the browser tool the project already has, as a library from a throwaway script kept outside the working tree (the screenshot folder), not through a test runner that writes result folders into the repo. Run that script with the package directory that has the library as the working directory and load the library through Node's `createRequire` anchored there: a bare import resolves from the script's own folder and will not find it. Never install a browser tool or a dependency for this.
 5. For each browser check, at each viewport it names: record console errors, check that the page does not scroll sideways, force the states the check or the spec names, and take a screenshot. Then open the screenshots and read them against the check and the `## UI` section: confirming that the file exists is not a check.
 6. Report each check as `pass`, `fail` (say what is wrong) or `skipped`. `skipped` is only for a check that cannot run here (no dev server command that works, no browser tool installed, no browser): say exactly what you could not verify. Never report `pass` for something you did not see.
-7. Run the full test suite; it must stay green. Never update a stored screenshot baseline to get green: a changed baseline must be asked for by a criterion and is named in your report.
+7. Run the suite (`tdd-flow test`); it must stay green. Never update a stored screenshot baseline to get green: a changed baseline must be asked for by a criterion and is named in your report.
 8. Append a UI entry to the task's `tdd-log.md` (format below).
 
 **Output to caller:**
