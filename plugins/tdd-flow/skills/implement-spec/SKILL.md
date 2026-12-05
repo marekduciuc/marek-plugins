@@ -203,7 +203,7 @@ None → skip. Otherwise record them once:
    {"commit": true}
    TDD_FLOW_JSON
    ```
-   It commits the new files that a tracked file names (a fixture, a class), so the branch builds from a clean clone. Note `referenced` (committed, `sha`) and `other` (left alone) for the PR body (**Tasks**). `tooMany` → nothing was committed (tool output that is not git-ignored): name the count in the PR body.
+   It commits the new files that a tracked file names (a fixture, a class), so the branch builds from a clean clone. Note `referenced` (committed, `sha`) and `other` (left alone) for the PR body (**Tasks**). `withheld` or `reason` → the secret check kept those files out: name them and the reason in the PR body. `tooMany` → nothing was committed (tool output that is not git-ignored): name the count in the PR body.
 3. Bring the base in, with the Bash tool and `timeout: 600000` (it may run the generate command; while the printed JSON has `"again": true`, run the identical command again: it resumes the same merge and generate run):
    ```bash
    tdd-flow sync-base <<'TDD_FLOW_JSON'
