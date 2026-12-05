@@ -1465,6 +1465,18 @@ test('commit with stageChanged also stages unlisted changes and new files in the
   assert.match(r.shape, /extraStaged=4/);
 });
 
+test('commit with stageChanged also takes a new file in a new directory that a file of the commit names', () => {
+  const { dir, g, write } = taskRepo();
+  write('src/a.js', "const h = require('../test/helpers/makeTenant');\n");
+  write('test/helpers/makeTenant.js', 'module.exports = 1;\n');
+  write('test/fixtures/data.json', '{}\n');
+  write('scratch/unrelated.txt', 'x\n');
+  const r = run(dir, 'commit', { message: 'feat(12-csv): T-2 Export header', files: ['src/a.js'], stageChanged: true });
+  assert.strictEqual(r.result.committed, true, r.error);
+  assert.ok(committedFiles(g).includes('test/helpers/makeTenant.js'));
+  assert.deepStrictEqual(r.result.unstaged.sort(), ['scratch/unrelated.txt', 'test/fixtures/data.json']);
+});
+
 test('commit without stageChanged stages only listed files, but a listed new file in a tracked .tdd-flow/ folder too', () => {
   const { dir, g, write } = taskRepo();
   write('src/a.js', 'a2\n');
