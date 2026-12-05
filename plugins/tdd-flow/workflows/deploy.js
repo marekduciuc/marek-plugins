@@ -19,7 +19,7 @@ const strs = { type: 'array', items: { type: 'string' } }
 const M = Object.assign({ worker: 'sonnet', strong: 'opus', light: 'haiku' }, (typeof args === 'object' && args && args.models) || {})
 // Agent limits. Override per run with args {maxAgents, maxParallel} (positive integers).
 const posInt = (v, d) => (Number.isInteger(v) && v > 0 ? v : d)
-// 10: mode "pr" needs preflight, secret scan and PR. Mode "merge" on GitHub, each CLI call with its relay retry:
+// 10: mode "pr" needs preflight 2, secret scan 2, PR 1 and the PR check 2. Mode "merge" on GitHub, each CLI call with its relay retry:
 // preflight 2, pre-merge CI watch 2, merge 1, post-merge watch 2 and its cause 1, close-out 2.
 const MAX_AGENTS = posInt(opt.maxAgents, 10)
 const MAX_PARALLEL = posInt(opt.maxParallel, 2)
@@ -46,7 +46,10 @@ const PRE = {
     reviewDecision: { type: 'string', enum: ['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED', 'NONE'] },
   },
 }
-const PR = { type: 'object', required: ['prUrl'], properties: { prUrl: str, branch: str, notes: str } }
+// pushed: false (with blockReason) when the push or `gh pr create` failed or a hook refused it. A prUrl alone proves
+// nothing: on GitHub the CLI's pr-status confirms that an open PR shows the local HEAD.
+const PR = { type: 'object', required: ['pushed'], properties: { pushed: { type: 'boolean' }, prUrl: str, blockReason: str, branch: str, notes: str } }
+const PR_STATUS = { type: 'object', required: ['open', 'pushed'], properties: { open: { type: 'boolean' }, pushed: { type: 'boolean' }, prUrl: str, state: str, reason: str } }
 const CI = {
   type: 'object', required: ['status'],
   properties: {
@@ -232,19 +235,32 @@ try {
   }[secretScan] || ''
   const pr = await run(
     `Action: prepare-pr. Feature ${pre.slug}, base ${pre.base}, issue ${pre.issueId || 'none'}.${pre.existingPr ? ' A PR already exists (' + pre.existingPr + '): push and update it instead of opening a new one.' : ''}\n` +
-    `PR body: summary from .tdd-flow/features/${pre.slug}/spec.md, linked issue (use "Closes #id" / "AB#id" as the tracker expects), ACs covered, test evidence from tdd-log.md, docs changed, risks.${scanNote}`,
+    `PR body: summary from .tdd-flow/features/${pre.slug}/spec.md, linked issue (use "Closes #id" / "AB#id" as the tracker expects), ACs covered, test evidence from tdd-log.md, docs changed, risks.${scanNote}\n` +
+    'pushed: true only when `git push` exited 0 and the PR exists. If the push or the PR command fails or a hook (the tdd-flow push-gate) refuses it, stop: no retry with a bypass, return pushed: false and the refusal message in blockReason.',
     { agentType: A('release-engineer'), schema: PR, label: 'open PR', phase: 'PR' })
   if (!pr) throw new Error('tdd-flow: opening the PR failed.')
-  log(`PR: ${pr.prUrl}`)
-  if (!pre.hasCi) return { status: 'pr_open_no_ci', prUrl: pr.prUrl, ...(warnings.length ? { warnings } : {}), next: 'This repo has no CI pipeline, so deployment cannot be automated. Merge manually or add a pipeline.' }
+  const blocked = (details) => ({
+    status: 'blocked', step: 'PR', details, ...(warnings.length ? { warnings } : {}),
+    next: 'No open PR shows this branch\'s HEAD, so nothing is ready for review. Show the reason to the user and fix its cause (for a push-gate refusal: the type check, lint, test or secret-scan error it names; never bypass the gate), commit, then run /tdd-flow:deploy again.',
+  })
+  if (pr.pushed !== true || !pr.prUrl) return blocked(pr.blockReason || pr.notes || 'the release-engineer reported no pushed branch with a PR URL')
+  let prUrl = pr.prUrl
+  if (scripted) {
+    const ps = await cli('pr-status', { branch: pre.branch }, PR_STATUS, { label: 'confirm PR', phase: 'PR' })
+    if (!ps.ok) return blocked(`the PR could not be confirmed: ${ps.error}`)
+    if (!ps.result.open || !ps.result.pushed) return blocked(ps.result.reason || 'no open PR shows the local HEAD')
+    prUrl = ps.result.prUrl || prUrl
+  }
+  log(`PR: ${prUrl}`)
+  if (!pre.hasCi) return { status: 'pr_open_no_ci', prUrl, ...(warnings.length ? { warnings } : {}), next: 'This repo has no CI pipeline, so deployment cannot be automated. Merge manually or add a pipeline.' }
 
 
   // No CI watch and no fix loop here: the built-in /steward watches a PR for up to 7 days and handles failing checks,
   // conflicts and review comments. Only the user can start it, so the run ends with the PR open.
-  const prNumber = (pr.prUrl.match(/\/(?:pull|pullrequest|merge_requests)\/(\d+)/) || [])[1] || pr.prUrl
+  const prNumber = (prUrl.match(/\/(?:pull|pullrequest|merge_requests)\/(\d+)/) || [])[1] || prUrl
   return {
     status: 'pr_open',
-    prUrl: pr.prUrl,
+    prUrl,
     ...(warnings.length ? { warnings } : {}),
     reviewDecision: pre.reviewDecision || 'NONE',
     secretScan,

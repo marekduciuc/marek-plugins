@@ -1140,6 +1140,33 @@ function preflight(inp) {
   return res;
 }
 
+/**
+ * After deploy's push: is there an open PR for the branch, and does it show the local HEAD? deploy reports pr_open
+ * only on this, never on the release-engineer's word: a push the push-gate refused left a URL in its answer anyway
+ * (symple-crm, 04.12.2026), and an older PR of the branch stays open on the commit before the refused push.
+ */
+function prStatus(inp) {
+  const tr = tracker();
+  if (tr !== 'github') throw new Fallback(`tracker is ${tr}; the script handles GitHub only`);
+  const branch = inp.branch || gitOut('branch', '--show-current');
+  if (!branch) throw new Error('no branch given and HEAD is detached');
+  const head = gitOut('rev-parse', 'HEAD');
+  const r = gh('pr', 'view', branch, '--json', 'url,state,headRefOid');
+  if (r.code !== 0) {
+    if (/no (open )?pull requests? found/i.test(r.err)) {
+      return { open: false, pushed: false, reason: `no pull request exists for ${branch}: the push or gh pr create did not go through` };
+    }
+    throw new Error(r.err || `gh pr view exited ${r.code}`);
+  }
+  const p = JSON.parse(r.out);
+  const res = { open: p.state === 'OPEN', pushed: !!head && p.headRefOid === head, prUrl: p.url, state: p.state };
+  if (!res.open) res.reason = `the pull request for ${branch} (${p.url}) is ${p.state}, not open`;
+  else if (!res.pushed) {
+    res.reason = `the open pull request ${p.url} shows commit ${String(p.headRefOid).slice(0, 7)}, local HEAD is ${head.slice(0, 7)}: the push did not reach origin (a hook such as the push-gate may have refused it)`;
+  }
+  return res;
+}
+
 function gitDir() { return path.resolve(gitOut('rev-parse', '--git-dir') || '.git'); }
 
 function prChecks(pr) {
@@ -3902,7 +3929,7 @@ function githubPlan(inp) {
 }
 
 const COMMANDS = {
-  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight,
+  plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };

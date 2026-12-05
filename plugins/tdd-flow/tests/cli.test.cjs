@@ -2075,6 +2075,82 @@ test('preflight reads tasks, issue, token scope, the open PR and counts only a c
   assert.strictEqual(scan(), 'present');
 });
 
+test('pr-status: an open PR counts only when it shows the local HEAD', () => {
+  const { dir, g } = githubRepo();
+  g('switch', '-q', '-c', 'feature/12-csv');
+  const head = g('rev-parse', 'HEAD').toString().trim();
+  const view = (p) => scriptedGh({ 'pr view': { out: JSON.stringify(p) } });
+  const ok = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: head })).result;
+  assert.deepStrictEqual([ok.open, ok.pushed, ok.prUrl, ok.reason], [true, true, 'https://github.com/o/r/pull/9', undefined]);
+  // An older PR of the branch is open, but the refused push left it on an earlier commit.
+  const stale = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'OPEN', headRefOid: 'abc1234def' })).result;
+  assert.deepStrictEqual([stale.open, stale.pushed], [true, false]);
+  assert.match(stale.reason, /the push did not reach origin/);
+  const merged = run(dir, 'pr-status', { branch: 'feature/12-csv' }, view({ url: 'https://github.com/o/r/pull/9', state: 'MERGED', headRefOid: head })).result;
+  assert.strictEqual(merged.open, false);
+  assert.match(merged.reason, /is MERGED, not open/);
+  const none = run(dir, 'pr-status', { branch: 'feature/12-csv' }, scriptedGh({ 'pr view': { err: 'no pull requests found for branch "feature/12-csv"', code: 1 } })).result;
+  assert.deepStrictEqual([none.open, none.pushed, none.prUrl], [false, false, undefined]);
+  assert.match(none.reason, /no pull request exists for feature\/12-csv/);
+  assert.match(run(dir, 'pr-status', {}, scriptedGh({ 'pr view': { err: 'HTTP 502', code: 1 } })).error, /HTTP 502/);
+  assert.strictEqual(run(repo().dir, 'pr-status', {}).fallback, true);
+});
+
+/** Runs workflows/deploy.js (mode "pr") with scripted CLI outputs (by command) and agent replies (by label). */
+async function runDeploy({ cliOut, agents }) {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'deploy.js'), 'utf8').replace(/^export const meta/m, 'const meta');
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const calls = [];
+  const agent = async (prompt, o) => {
+    if (o.agentType === 'tdd-flow:script-runner') {
+      const cmd = prompt.match(/tdd-flow (\S+) <</)[1];
+      calls.push(cmd);
+      const r = cliOut[cmd];
+      return r && r.ok ? { ...r, shape: shapeOf(r.result).join(' ') } : r || { ok: false, shape: '', error: `no scripted output for ${cmd}` };
+    }
+    calls.push(o.label);
+    return agents[o.label];
+  };
+  const result = await new AsyncFunction('args', 'agent', 'phase', 'log', src)({ feature: '12-csv' }, agent, () => {}, () => {});
+  return { result, calls };
+}
+const PREFLIGHT_OK = { ok: true, result: { slug: '12-csv', base: 'main', branch: 'feature/12-csv', cliReady: true, hasCi: true, openTasks: [], secretScan: 'present' } };
+
+test('deploy: a refused push never reports pr_open, even when the agent reports a PR URL', async () => {
+  // symple-crm 04.12.2026: the push-gate refused the push (tsc TS2740), deploy still said pr_open.
+  const { result, calls } = await runDeploy({
+    cliOut: { preflight: PREFLIGHT_OK, 'pr-status': { ok: true, result: { open: false, pushed: false, reason: 'no pull request exists for feature/12-csv' } } },
+    agents: { 'open PR': { pushed: true, prUrl: 'https://github.com/o/r/pull/5' } },
+  });
+  assert.deepStrictEqual(calls, ['preflight', 'open PR', 'pr-status']);
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.prUrl, undefined);
+  assert.match(result.details, /no pull request exists for feature\/12-csv/);
+});
+
+test('deploy: the agent reporting a refused push is blocked with its reason', async () => {
+  const { result } = await runDeploy({
+    cliOut: { preflight: PREFLIGHT_OK },
+    agents: { 'open PR': { pushed: false, blockReason: 'push-gate: tsc failed (TS2740 in apps/web/tests/unit/e2e-stack.test.ts)' } },
+  });
+  assert.strictEqual(result.status, 'blocked');
+  assert.match(result.details, /TS2740/);
+  assert.match(result.next, /run \/tdd-flow:deploy again/);
+});
+
+test('deploy: an older open PR whose head is not the local HEAD is blocked; a confirmed PR is pr_open', async () => {
+  const open = (pushed) => runDeploy({
+    cliOut: { preflight: PREFLIGHT_OK, 'pr-status': { ok: true, result: { open: true, pushed, prUrl: 'https://github.com/o/r/pull/9', ...(pushed ? {} : { reason: 'the push did not reach origin' }) } } },
+    agents: { 'open PR': { pushed: true, prUrl: 'https://github.com/o/r/pull/9' } },
+  });
+  const stale = (await open(false)).result;
+  assert.strictEqual(stale.status, 'blocked');
+  assert.match(stale.details, /the push did not reach origin/);
+  const ok = (await open(true)).result;
+  assert.deepStrictEqual([ok.status, ok.prUrl], ['pr_open', 'https://github.com/o/r/pull/9']);
+  assert.match(ok.next, /\/steward 9/);
+});
+
 test('ci-watch: pending returns again and keeps its state, a failure brings the log, review status and what merging runs', () => {
   const { dir, write } = githubRepo();
   const stFile = path.join(dir, '.git', 'tdd-flow-ci-watch.json');
