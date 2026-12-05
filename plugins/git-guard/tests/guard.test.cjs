@@ -33,6 +33,19 @@ const F = repo('feature/x')
 fs.mkdirSync(path.join(F, 'apps'))
 test.after(() => { for (const d of [M, F]) fs.rmSync(d, { recursive: true, force: true }) })
 
+/** A repo on `feature/x` with an origin and, unless `permit` is null, a merge permit with these fields merged in. */
+function permitRepo(permit = {}) {
+  const dir = repo('feature/x')
+  execFileSync('git', ['remote', 'add', 'origin', 'git@example.com:me/app.git'], { cwd: dir })
+  if (permit) {
+    const file = path.join(dir, '.git', 'tdd-flow', 'merge-permit.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const body = { repo: 'git@example.com:me/app.git', branches: ['feature/a'], expires: new Date(Date.now() + 3600e3).toISOString(), ...permit }
+    fs.writeFileSync(file, JSON.stringify(body))
+  }
+  return dir
+}
+
 /** Checks a table of [expected decision, cwd, command]. */
 function table(cases) {
   for (const [expected, cwd, command] of cases) {
@@ -255,4 +268,44 @@ test('as a hook it reads the event from stdin and prints the answer', () => {
   const asked = run('git commit -m x', M)
   assert.strictEqual(asked.status, 0)
   assert.strictEqual(JSON.parse(asked.stdout).hookSpecificOutput.permissionDecision, 'ask')
+})
+
+test('a valid merge permit lets its branches merge, everything else asks', () => {
+  const P = permitRepo()
+  const expired = permitRepo({ expires: new Date(Date.now() - 1000).toISOString() })
+  const other = permitRepo({ repo: 'git@example.com:me/other.git' })
+  const none = permitRepo(null)
+  const broken = permitRepo(null)
+  fs.mkdirSync(path.join(broken, '.git', 'tdd-flow'), { recursive: true })
+  fs.writeFileSync(path.join(broken, '.git', 'tdd-flow', 'merge-permit.json'), '{nope')
+  const sha = 'a'.repeat(40)
+  table([
+    ['none', P, 'gh pr merge feature/a --squash'],
+    ['none', P, `gh pr merge feature/a --squash --delete-branch --match-head-commit ${sha}`],
+    ['none', P, `gh pr merge --match-head-commit ${sha} --squash feature/a`],
+    ['none', P, `git -C ${P} status && gh pr merge feature/a`],
+    ['ask', P, 'gh pr merge 12'],
+    ['ask', P, 'gh pr merge'],
+    ['ask', P, 'gh pr merge --squash'],
+    ['ask', P, 'gh pr merge feature/b --squash'],
+    ['ask', P, 'gh pr merge https://github.com/me/app/pull/3'],
+    ['ask', P, `gh pr merge --match-head-commit feature/a`],
+    ['ask', P, 'gh pr merge feature/a -R me/other'],
+    ['ask', P, 'gh pr merge feature/a -Rme/other'],
+    ['ask', P, 'gh pr merge feature/a --repo=me/other'],
+    ['ask', P, 'GH_REPO=me/other gh pr merge feature/a'],
+    ['ask', P, 'GH_HOST=ghe.example.com gh pr merge feature/a'],
+    ['ask', P, 'export GH_REPO=me/other && gh pr merge feature/a --squash'],
+    ['ask', expired, 'gh pr merge feature/a --squash'],
+    ['ask', other, 'gh pr merge feature/a --squash'],
+    ['ask', none, 'gh pr merge feature/a --squash'],
+    ['ask', broken, 'gh pr merge feature/a --squash'],
+    ['none', P, `tdd-flow merge-pr <<'J'\n{"slug":"a"}\nJ`],
+    ['none', P, `node /x/bin/tdd-flow merge-pr <<'J'\n{"slug":"a"}\nJ`],
+    ['ask', none, `tdd-flow merge-pr <<'J'\n{"slug":"a"}\nJ`],
+    ['ask', expired, `tdd-flow merge-pr <<'J'\n{"slug":"a"}\nJ`],
+    ['none', P, 'tdd-flow board'],
+  ])
+  assert.match(analyse('tdd-flow merge-pr', none).reason, /tdd-flow merge-pr merges a pull request/)
+  for (const d of [P, expired, other, none, broken]) fs.rmSync(d, { recursive: true, force: true })
 })

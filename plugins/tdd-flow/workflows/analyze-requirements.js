@@ -362,7 +362,7 @@ try {
     `Merge these ${drafts.length} independent spec drafts for "${req.title}" into ONE spec.\n` +
     'Do NOT simply take the union. Include an AC only if the requirement asks for it or it is an edge case a careful engineer would consider necessary; move speculative behaviour (unicode, performance, input types, limits not mentioned) to Open questions with an assumption instead of new ACs. ' +
     'Keep scope proportional: a small function needs roughly 3-6 ACs and 1-3 tasks; group closely related ACs into one task. Drop duplicates, keep ACs sharp and testable, number them AC-1.., EC-1.., Q-1.., T-1... Order tasks so each builds on the previous.\n' +
-    `Write ${dir}/spec.md using your spec template (title line: # ${req.title}, Status: draft, Source: ${req.source}, Slug: ${req.slug}).\n` +
+    `Write ${dir}/spec.md using your spec template (title line: # ${req.title}, Status: draft, Source: ${req.source}, Slug: ${req.slug}, Depends on: the slugs of the existing specs this one needs first, \`#<n>\` for an issue without a spec yet, else \`none\`; resolve issue numbers and epic codes by the Source lines of the other specs).\n` +
     `Write ${dir}/tasks.md as a checklist: "- [ ] T-1 <title> (AC-1, AC-2)"; end the line of a setup task with " [setup]" and of a ui task (it changes what the user sees) with " [ui]". A spec with ui tasks has a "## UI" section, and a criterion only a browser can show carries one "- **Check (browser):** ..." line (see "Task kinds" in your instructions). Every criterion of a setup task needs a "- **Verify:** \`<command>\`" line in spec.md (or "- **Verify (manual):**" only when no automatic check exists). In a repo with no test suite, put the setup task that installs the test framework before the first tdd task.\n` +
     stateStep +
     'If .tdd-flow/ is not in .gitignore, do not change .gitignore - just mention it in assumptions.\n' +
@@ -429,6 +429,7 @@ try {
     ...(otherSpecs.length ? [{
       key: 'cross-spec',
       ask: 'Check the spec against the OTHER specs of this repo (digest below: title, status, AC names, out of scope) and their earlier decisions. ' +
+        'Check the spec has a Depends on line and that each name in it is the slug of a spec in the digest (or `#<n>`); a missing line or an unknown slug is a major issue. ' +
         'Open only the specs you suspect: a path with ":" is `<ref>:<file>`, read it with `git show <path>`; any other path is a file. Report: the same behaviour specified differently, an AC that breaks an AC of another spec, a term used with two meanings, ' +
         'something required here and out of scope there, a question resolved "as decided in" another spec where that decision does not fit, and earlier decisions that contradict each other. ' +
         'Give where = this spec\'s id and the other spec\'s slug and id (e.g. "AC-2 vs 12-csv AC-1"), problem = the contradiction, fix = the earlier decision that settles it, or the question for the user when none does.\n' +

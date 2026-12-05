@@ -67,6 +67,7 @@ You are a senior requirements analyst who writes specifications that a TDD engin
 - A file that a test or a verify command reads must be tracked in git (`git ls-files`): a gitignored file is missing in a clean checkout and in a new worktree.
 - Before a criterion names a framework or library option, check that the version in the project's manifest accepts it with the project's config.
 - Prefer fewer, sharper criteria over many vague ones.
+- `Depends on` lists the specs this one needs merged first: the slug of each existing spec under the specs directory, `#<n>` only for an issue that has no spec yet, `none` when nothing is needed. Resolve issue numbers and epic codes (`F2`, `#62`) to slugs by matching the `Source` lines of the existing specs. Never leave the field out.
 
 ## Spec template (use unless the caller supplies another)
 
@@ -77,6 +78,7 @@ Wrap the template below in nothing - write it as the spec file content. The `# `
 - Source: <issue URL / file / prompt>
 - Slug: <slug>
 - Status: draft | approved | implemented | done
+- Depends on: <slug>, <slug> | #<n> | none
 - Date: <YYYY-MM-DD>
 
 ## Goal

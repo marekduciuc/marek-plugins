@@ -1,14 +1,14 @@
 ---
 name: autopilot
-description: This skill should be used when the user runs /tdd-flow:autopilot, or asks to "implement all approved specs", "run the specs in parallel", "work through the open specs" or "implement every spec that is not implemented yet". It starts one background Claude session per approved tdd-flow spec, each in its own git worktree (tasks through tdd-implement, code review, pull request), runs several at once and reports the pull requests.
-argument-hint: "[slug ...] [--parallel N]"
+description: This skill should be used when the user runs /tdd-flow:autopilot, or asks to "implement all approved specs", "run the specs in parallel", "work through the open specs" or "implement every spec that is not implemented yet". It starts one background Claude session per approved tdd-flow spec, each in its own git worktree (tasks through tdd-implement, code review, pull request), runs several at once in dependency order, reports the pull requests and, with --merge, merges them.
+argument-hint: "[slug ...] [--parallel N] [--merge]"
 ---
 
 # Autopilot: implement every approved spec in parallel
 
-Input: $ARGUMENTS - optional feature slugs (default: every spec), optional `--parallel N` (default 3, or 1 when the tests need Docker or a database, or `stack.md` declares `shared paths:`; step 1b decides).
+Input: $ARGUMENTS - optional feature slugs (default: every spec), optional `--parallel N` (default 3, or 1 when the tests need Docker or a database, or `stack.md` declares `shared paths:`; step 1b decides), optional `--merge` (merge each finished PR and start what it unblocks).
 
-Each spec runs in its own background session (`claude --bg`) in `.claude/worktrees/<slug>` on branch `feature/<slug>`. That session runs `/tdd-flow:implement-spec`, which implements the tasks, simplifies the whole PR, reviews, fixes once and opens a PR. This skill selects the specs, starts the sessions, keeps at most N running and reports. It never merges.
+Each spec runs in its own background session (`claude --bg`) in `.claude/worktrees/<slug>` on branch `feature/<slug>`. That session runs `/tdd-flow:implement-spec`, which implements the tasks, simplifies the whole PR, reviews, fixes once and opens a PR. This skill selects the specs, starts them in the order `tdd-flow queue` computes from their `**Depends on:**` field and `serial paths:`, keeps at most N running and reports. It merges only with `--merge`, and only through `tdd-flow merge-pr`.
 
 `tdd-flow` is the plugin CLI (on the Bash `PATH`); it takes JSON on stdin and prints `{"ok": ..., "result": ...}`. Run it from the main checkout's root.
 
@@ -41,6 +41,24 @@ Pass the slugs from the input in `slugs` (naming a spec also restarts it after a
 
 Show `runnable` and `skipped` (one line each: slug - reason), and every entry of `warnings` (for example a git identity made up from the hostname) with its fix command. An error that there is no git identity stops the autopilot: show the fix command. Specs are runnable when their status on `feature/<slug>`, or on the base branch if that branch does not exist yet, is `approved`. They must also be committed on the base branch without local changes. The exception is a spec that exists only on `feature/<slug>`, which `/tdd-flow:simplify-codebase --implement` creates: it runs when it is named in the slugs. If nothing is runnable, stop.
 
+## 1a. Dependencies
+
+```bash
+tdd-flow queue <<'TDD_FLOW_JSON'
+{"slugs": ["<the input slugs, or leave the list empty>"]}
+TDD_FLOW_JSON
+```
+
+For each spec in `skipped` with `no Depends on field`, read its `spec.md` and `tasks.md` for free-text dependencies ("Depends on #62", "Blocked by F2 merged", "as decided in <slug>") and work out the spec slugs they mean (an issue or epic code resolves to the spec whose `Source` or title names it; one without a spec stays `#<issue>`). List these specs numbered, then ask one question per spec as the `resolve-questions` skill describes under "How a question is asked": the slug, the text you found, and your proposal (`<slug>, <slug>` or `none`) as the recommendation. Wait for each answer, then write it:
+
+```bash
+tdd-flow set-depends <<'TDD_FLOW_JSON'
+{"slug": "<slug>", "dependsOn": ["<slug or #issue>"]}
+TDD_FLOW_JSON
+```
+
+An error (no such spec, a cycle) is shown and that question asked again; a spec that exists only on `feature/<slug>` is refused (its field is edited on that branch), so report it and leave it out. A skipped question leaves the spec without the field: it is not started. After the last answer, commit the changed `spec.md` files in one commit on the base branch, before any worktree exists: `git add .tdd-flow/features/<slug>/spec.md ...` (each path written out) and `git commit -m "docs: Depends on for <n> specs"`. git-guard asks you to confirm a commit on the default branch; you are present. Then push it (`git push origin <base>`, git-guard asks again): every worktree branches from the local base, and with the commit only there, every PR carries it and the pre-flight warns. If you refuse the push, the run goes on with that warning; with `--merge`, `merge-pr` will then report `base` after the first merge (the local base cannot fast-forward).
+
 ## 1b. Pre-flight
 
 Once, in the main checkout, before any worktree exists. Run it with the Bash tool and `timeout: 600000`: it may run the test suite. While the printed JSON has `"again": true` (the base suite still runs), run the identical command again; it waits for the same run.
@@ -61,9 +79,29 @@ Print one line per entry of `checks`: `<status> <name> - <details>`, plus its `f
 
 If `ok` is false, stop: a failed check would stop every session. Warnings do not stop the run. Use the returned `parallel` as N from here on.
 
-## 2. Start sessions (at most N at a time)
+Then the plan:
 
-For each spec to start:
+```bash
+tdd-flow queue <<'TDD_FLOW_JSON'
+{"slugs": ["<the input slugs, or leave the list empty>"], "parallel": <N>}
+TDD_FLOW_JSON
+```
+
+Print its `text` as the plan. If `ready` and `running` are both empty, stop: nothing can start (the `text` says why).
+
+With `--merge`, allow this run to merge its PRs:
+
+```bash
+tdd-flow merge-permit <<'TDD_FLOW_JSON'
+{"slugs": ["<every slug in ready, waiting and running>"]}
+TDD_FLOW_JSON
+```
+
+Say in one line which branches it covers and until when (`expires`). Only these PRs can be merged unasked, and only until then. PRs that an earlier run left open (`running` entries whose `why` is `PR #<n> open`) are merged now, before step 2: run **Merge** (step 3) for each of them, then `queue` again, so step 2 starts what those merges unblocked.
+
+## 2. Start sessions
+
+For each spec in `ready` of the latest `queue` (it already keeps at most N running and leaves out what waits):
 
 1. ```bash
    tdd-flow worktree <<'TDD_FLOW_JSON'
@@ -88,7 +126,7 @@ Tell the user, per started spec: slug, worktree and `claude attach <name>` to wa
 
 ```bash
 tdd-flow board <<'TDD_FLOW_JSON'
-{"slugs": ["<every spec of this run, in order>"], "queued": ["<the ones not started yet>"]}
+{"slugs": ["<every spec of this run, in order>"], "queued": ["<the slugs in waiting>"]}
 TDD_FLOW_JSON
 ```
 
@@ -116,7 +154,28 @@ It returns when a run finishes or when a running spec ticks a task (`progressed`
 
 When `runs-wait` returns `limited: true`, a session stopped at the usage limit. Start no queued spec: it would stop at the same limit. Tell the user which specs wait and that they continue when the limit resets (the session may resume by itself; otherwise `/tdd-flow:autopilot <slug>` starts it again). Keep waiting on the running specs, and start queued ones again only after the user says so or after a limited spec is `running` again.
 
-Then start the next queued specs (step 2) until N are running again (a `starting` spec counts as running), and start `runs-wait` again for the running slugs with the latest `progress`. Leave finished slugs out: `runs-wait` returns at once for them. Repeat until nothing runs and nothing is queued. If `runs-wait` reports `timedOut`, list the running sessions with their `attach` commands and ask the user whether to keep waiting.
+### Merge (only with `--merge`)
+
+For each spec that `runs-wait` returned as `done` (and, once at the start, each PR an earlier run left open), run with the Bash tool and `timeout: 600000`, and while the result has `"again": true` (CI or a generate command still runs), run the identical command again:
+
+```bash
+tdd-flow merge-pr <<'TDD_FLOW_JSON'
+{"slug": "<slug>"}
+TDD_FLOW_JSON
+```
+
+- `merged: true` → one line: `<slug>: merged <pr>` (`pr` is the PR URL), plus `unblocked`. A `step` with it (`base`, `cleanup`) means the merge happened but that step did not: note its `reason` for the summary.
+- `step: "checks"` (red CI) or `step: "sync"` with a conflict → one repair, once per PR in this run:
+  1. For a `sync` conflict, start the merge in the worktree yourself, so the fixer resolves it rather than runs it: `git -C .claude/worktrees/<slug> merge origin/<base>` (it stops with the conflicts).
+  2. Dispatch the `tdd-flow:fixer` agent with the Agent tool, `model: "fable"` and `effort: "high"`, and a prompt that gives the slug, the base branch, the step (`merge-pr <step>`) and the full `reason`, and says: the worktree is `<absolute path of .claude/worktrees/<slug>>`; begin every Bash command with `cd <that path> && `; for a sync conflict, the merge is in progress: resolve the conflicted files so the spec's criteria hold and finish it with `git commit --no-edit`. Wait for its report.
+  3. `fixed` → push: `git -C .claude/worktrees/<slug> push origin feature/<slug>`. Otherwise, for a sync conflict, `git -C .claude/worktrees/<slug> merge --abort`, and keep the fixer's `cause` and `user` text.
+  4. Run `merge-pr` again with `{"slug": "<slug>", "rerunFailed": true}` (it reruns the failed CI jobs once), repeating while `again`.
+  5. Still not merged → note `<slug>: merge blocked - <reason>` (with the fixer's `cause`). The PR stays open; `queue` keeps its dependents waiting, the rest goes on.
+- Any other stop → note `<slug>: merge blocked - <step>: <reason>`. On `permit` (expired or missing), say so once and merge nothing more in this run.
+
+### Refill
+
+Then run `queue` again (same input as the plan) and start what is `ready` (step 2). Start `runs-wait` again for the running slugs with the latest `progress`. Leave finished slugs out: `runs-wait` returns at once for them. Repeat until no session is left for `runs-wait` and `queue` has nothing `ready`, then go to the summary. `running` entries that are only open PRs (`PR #<n> open`: `merge blocked`, or without `--merge` waiting for your merge) do not keep the loop going. Without `--merge`, do not poll GitHub for a merge. If `runs-wait` reports `timedOut`, list the running sessions with their `attach` commands and ask the user whether to keep waiting.
 
 ### Decisions
 
@@ -156,7 +215,12 @@ TDD_FLOW_JSON
 ```
  It is a prediction against the base as last fetched: do not rebase, merge or change any branch because of it.
 
-The final `board` table (it has the PR URL, or the reason and `claude attach <name>` for blocked and stalled specs, or `decision Q-<n>: ...`), then the open decisions: slug, question, recommendation. To answer one later:
+The final `board` table (it has the PR URL, or the reason and `claude attach <name>` for blocked and stalled specs, or `decision Q-<n>: ...`). Then, from a last `queue`:
+- **Merged** (with `--merge`): per PR its URL and the items of its **Decisions made by the session** section (`gh pr view <pr> --json body`), or "no decisions"; you can still overrule them in a follow-up.
+- **Open**: per PR the reason it is not merged (`merge blocked - <reason>`, or "merge by hand" without `--merge`).
+- **Waiting**: slug - `why`.
+
+Then the open decisions: slug, question, recommendation. To answer one later:
 - run `/tdd-flow:resolve-questions <slug>` in the worktree;
 - set `Status: approved` again (for an implemented spec, add a task for the answer as in **Decisions** step 3);
 - commit in the worktree;
@@ -164,7 +228,15 @@ The final `board` table (it has the PR URL, or the reason and `claude attach <na
 
 For each spec with an open PR on GitHub, print how to have it watched: `(cd .claude/worktrees/<slug> && claude)`, then type `/steward <PR number>` there. The built-in `/steward` watches the PR for up to 7 days and fixes failing checks, conflicts and review comments; it never merges. It must run in the spec's worktree, where the branch is checked out, and only the user can start it.
 
-Then list the skipped specs (slug - reason) and the worktree of each blocked or stalled spec. Then:
+Then list the skipped specs (slug - reason) and the worktree of each blocked or stalled spec. With `--merge`, revoke the permit last:
+
+```bash
+tdd-flow merge-permit <<'TDD_FLOW_JSON'
+{"revoke": true}
+TDD_FLOW_JSON
+```
+
+Then:
 
 - A blocked spec: fix the cause (in its worktree), then run `/tdd-flow:autopilot <slug>`; it resumes from `tasks.md` on the same branch.
 - A stalled spec: `claude attach <name>` and answer the session.
@@ -174,4 +246,4 @@ Then list the skipped specs (slug - reason) and the worktree of each blocked or 
 
 - Background sessions stop at permission prompts until someone attaches. Step 1b lists the rules they need when they do not run in `auto` mode: `Workflow`, `Bash(tdd-flow *)`, `Bash(git *)`, `Bash(gh pr *)`, `Bash(gh issue view *)`, `Edit`, `Write`, and the frozen install of each tracked lockfile (`Bash(npm ci)`, `Bash(pnpm install *)`, `Bash(yarn install *)`, `Bash(bun install *)`). Allow them in `~/.claude/settings.json` or the main checkout's `.claude/settings.local.json` (worktree sessions use that file too).
 - N sessions use the rolling rate-limit window N times faster. Tests of parallel sessions can collide on shared resources (ports, one local database, docker compose). With `tests need:` or `shared paths:` in `stack.md` the autopilot runs one spec at a time unless you pass `--parallel N`.
-- PRs of parallel specs can conflict with each other; that is resolved at merge.
+- PRs of parallel specs can conflict with each other; `sync-base` and, with `--merge`, `merge-pr` meet that before the merge. Specs that touch the same generated or shared files belong in one `serial paths:` group in `stack.md`.

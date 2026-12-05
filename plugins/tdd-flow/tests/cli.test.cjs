@@ -10,6 +10,7 @@ const { execFileSync, spawnSync } = require('child_process');
 const CLI = path.join(__dirname, '..', 'bin', 'tdd-flow');
 const { parseSpec, parseTasks, parseTaskTable, compact, kebab, onMergeSummary, setSpecStatus, shapeOf, specTitle } = require(CLI);
 const { checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend } = require(CLI);
+const { specPaths, serialGroups, readStack, readPermit } = require(CLI);
 
 const SPEC = `- Source: https://github.com/o/r/issues/12
 - Slug: 12-csv
@@ -440,6 +441,65 @@ test('setSpecStatus replaces only the status word', () => {
   assert.strictEqual(setSpecStatus(f, 'done'), false);
 });
 
+test('the analyst spec template header has a Depends on line, and the workflow asks for it', () => {
+  const agent = fs.readFileSync(path.join(__dirname, '..', 'agents', 'requirements-analyst.md'), 'utf8');
+  const header = agent.slice(agent.indexOf('# <title'), agent.indexOf('## Goal'));
+  assert.notStrictEqual(parseSpec(header).dependsOn, null);
+  const wf = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  assert.match(wf, /Depends on/);
+});
+
+test('parseSpec reads Depends on', () => {
+  assert.deepStrictEqual(parseSpec('**Depends on:** 62-limits, 35-f1\n').dependsOn, ['62-limits', '35-f1']);
+  assert.deepStrictEqual(parseSpec('- Depends on: none\n').dependsOn, []);
+  assert.strictEqual(parseSpec(SPEC).dependsOn, null);
+  assert.deepStrictEqual(parseSpec('**Depends on:** #55\n').dependsOn, ['#55']);
+});
+
+test('set-depends writes the field and refuses unknown slugs and cycles', () => {
+  const { dir, read, write } = trackedRepo();
+  write('.tdd-flow/features/a/spec.md', SPEC.replace('12-csv', 'a'));
+  write('.tdd-flow/features/b/spec.md', SPEC.replace('12-csv', 'b'));
+  const specA = '.tdd-flow/features/a/spec.md';
+  const r = run(dir, 'set-depends', { slug: 'a', dependsOn: ['b'] });
+  assert.deepStrictEqual(r.result, { slug: 'a', dependsOn: ['b'], committed: false });
+  assert.match(read(specA), /- Status: approved\n\*\*Depends on:\*\* b\n/);
+  assert.match(run(dir, 'set-depends', { slug: 'b', dependsOn: ['a'] }).error, /cycle: b → a → b/);
+  assert.match(run(dir, 'set-depends', { slug: 'a', dependsOn: ['zz'] }).error, /no spec folder for: zz/);
+  assert.strictEqual(run(dir, 'set-depends', { slug: 'a', dependsOn: ['#55'] }).result.dependsOn[0], '#55');
+  run(dir, 'set-depends', { slug: 'a', dependsOn: [] });
+  assert.match(read(specA), /\*\*Depends on:\*\* none/);
+  assert.strictEqual(read(specA).match(/Depends on/g).length, 1);
+});
+
+test('Depends on counts only in the spec header; set-depends never touches a body line', () => {
+  const body = '\n## Notes\n\nDepends on: #62 merged\n';
+  assert.strictEqual(parseSpec(`${SPEC}${body}`).dependsOn, null);
+  assert.deepStrictEqual(parseSpec(`- Status: approved\n- Depends on: none\n${body}`).dependsOn, []);
+  const { dir, read, write } = trackedRepo();
+  const spec = '.tdd-flow/features/12-csv/spec.md';
+  write(spec, `${SPEC}${body}`);
+  assert.strictEqual(run(dir, 'set-depends', { slug: '12-csv', dependsOn: [] }).ok, true);
+  assert.match(read(spec), /- Status: approved\n\*\*Depends on:\*\* none\n/);
+  assert.match(read(spec), /^Depends on: #62 merged$/m);
+  run(dir, 'set-depends', { slug: '12-csv', dependsOn: ['#55'] });
+  assert.match(read(spec), /- Status: approved\n\*\*Depends on:\*\* #55\n/);
+  assert.match(read(spec), /^Depends on: #62 merged$/m);
+  assert.strictEqual(read(spec).match(/Depends on/g).length, 2);
+});
+
+test('queue reads Depends on from the base when the spec branch has no field', () => {
+  const { dir, g } = trackedRepo();
+  // A spec whose feature branch exists from an earlier run, from before the field.
+  g('branch', 'feature/12-csv');
+  assert.strictEqual(run(dir, 'set-depends', { slug: '12-csv', dependsOn: [] }).ok, true);
+  g('commit', '-qam', 'depends');
+  const r = queue(dir, {});
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.skipped, []);
+  assert.deepStrictEqual(r.result.ready.map((x) => x.slug), ['12-csv']);
+});
+
 test('commit with specStatus marks the spec implemented in the same commit', () => {
   const { dir, g, read, write } = trackedRepo();
   g('switch', '-q', '-c', 'feature/12-csv');
@@ -504,6 +564,95 @@ test('specs skips a running session and a blocked run unless named', () => {
   run(dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'GREEN AC-1\nmore' });
   assert.match(run(dir, 'specs', {}, fakeClaude([])).result.skipped[0].why, /blocked last time: GREEN AC-1 -/);
   assert.deepStrictEqual(run(dir, 'specs', { slugs: ['12-csv'] }, fakeClaude([])).result.runnable, [{ slug: '12-csv', title: '', resume: false, lastRun: 'blocked' }]);
+});
+
+/** A tracked repo whose specs are only the given ones: {slug: {depends?: 'none' | 'a, b', paths?: ['x/y.js']}}; committed on main. */
+function queueRepo(defs, stack = '') {
+  const r = trackedRepo();
+  r.g('rm', '-rq', '.tdd-flow/features/12-csv');
+  if (stack) r.write('.tdd-flow/stack.md', `${r.read('.tdd-flow/stack.md')}${stack}\n`);
+  for (const [slug, d] of Object.entries(defs)) {
+    const dep = d.depends == null ? '' : `- Depends on: ${d.depends}\n`;
+    r.write(`.tdd-flow/features/${slug}/spec.md`, `# Spec ${slug}\n\n- Slug: ${slug}\n- Status: ${d.status || 'approved'}\n${dep}\n## Goal\nChange ${(d.paths || []).map((p) => `\`${p}\``).join(', ')}.\n`);
+    r.write(`.tdd-flow/features/${slug}/tasks.md`, '- [ ] T-1 Do it (AC-1)\n');
+  }
+  r.g('add', '-A', '.tdd-flow');
+  r.g('commit', '-qm', 'queue specs');
+  return r;
+}
+const pr = (slug, state, number = 7) => ({ number, state, url: `https://example.test/pr/${number}`, headRefName: `feature/${slug}` });
+const queue = (dir, input, prs = [], sessions = []) => run(dir, 'queue', input, { ...fakeGh(prs), ...fakeClaude(sessions) });
+
+test('queue starts a spec whose dependencies are merged and holds the rest', () => {
+  const { dir, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: {} });
+  const r = queue(dir, {});
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.ready, [{ slug: 'a', title: 'Spec a' }]);
+  assert.deepStrictEqual(r.result.waiting, [{ slug: 'b', why: 'depends on a (not started)' }]);
+  assert.deepStrictEqual(r.result.skipped, [{ slug: 'c', why: 'no Depends on field' }]);
+  assert.deepStrictEqual(r.result.merged, []);
+  assert.deepStrictEqual(r.result.text.split('\n').map((l) => l.split(' ')[0]), ['ready', 'waiting', 'skipped']);
+  // queue changes nothing: no file, no run file, no branch.
+  assert.strictEqual(g('status', '--porcelain').toString(), '');
+  assert.strictEqual(fs.existsSync(runFilePath(dir, 'a')), false);
+  assert.strictEqual(g('branch', '--list', 'feature/*').toString(), '');
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-a' });
+  const busy = queue(dir, {}, [], [{ id: 's-a', kind: 'background', name: 'a', state: 'working' }]).result;
+  assert.deepStrictEqual(busy.ready, []);
+  assert.deepStrictEqual(busy.waiting, [{ slug: 'b', why: 'depends on a (running)' }]);
+});
+
+test('queue starts the dependent of a merged spec and holds it while the PR is open or closed', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' } });
+  const merged = queue(dir, {}, [pr('a', 'MERGED')]).result;
+  assert.deepStrictEqual(merged.ready, [{ slug: 'b', title: 'Spec b' }]);
+  assert.deepStrictEqual(merged.merged, ['a']);
+  assert.deepStrictEqual(queue(dir, {}, [pr('a', 'OPEN')]).result.waiting, [{ slug: 'b', why: 'depends on a (PR #7 open)' }]);
+  assert.deepStrictEqual(queue(dir, {}, [pr('a', 'CLOSED')]).result.waiting.find((w) => w.slug === 'b'), { slug: 'b', why: 'depends on a (PR #7 closed)' });
+});
+
+test('queue holds a dependency that is not approved or has no spec yet', () => {
+  const { dir } = queueRepo({ a: { depends: 'none', status: 'draft' }, b: { depends: 'a' }, c: { depends: '#55' } });
+  const r = queue(dir, {}).result;
+  assert.deepStrictEqual(r.waiting, [{ slug: 'b', why: 'depends on a (not approved)' }, { slug: 'c', why: 'depends on #55 (no spec yet)' }]);
+  assert.deepStrictEqual(r.skipped, [{ slug: 'a', why: 'status draft' }]);
+});
+
+test('queue runs one spec per serial group', () => {
+  const { dir } = queueRepo({ a: { depends: 'none', paths: ['backend/x.java'] }, b: { depends: 'none', paths: ['backend/x.java'] },
+    c: { depends: 'none' }, d: { depends: 'none', paths: ['web/y.ts'] } }, 'serial paths: backend/');
+  const r = queue(dir, {}).result;
+  assert.deepStrictEqual(r.ready.map((x) => x.slug), ['a', 'd']);
+  assert.deepStrictEqual(r.waiting, [{ slug: 'b', why: 'serial group backend/ busy with a' }, { slug: 'c', why: 'serial group backend/ busy with a' }]);
+  // a's PR is open: the group stays busy until it is merged or closed.
+  const open = queue(dir, {}, [pr('a', 'OPEN')]).result;
+  assert.deepStrictEqual(open.ready.map((x) => x.slug), ['d']);
+  assert.deepStrictEqual(open.waiting, [{ slug: 'b', why: 'serial group backend/ busy with a' }, { slug: 'c', why: 'serial group backend/ busy with a' }]);
+  assert.deepStrictEqual(queue(dir, {}, [pr('a', 'MERGED')]).result.ready.map((x) => x.slug), ['b', 'd']);
+});
+
+test('queue skips specs in a dependency cycle', () => {
+  const { dir } = queueRepo({ a: { depends: 'b' }, b: { depends: 'a' }, c: { depends: 'none' } });
+  const r = queue(dir, {}).result;
+  assert.deepStrictEqual(r.skipped, [{ slug: 'a', why: 'dependency cycle: a → b → a' }, { slug: 'b', why: 'dependency cycle: b → a → b' }]);
+  assert.deepStrictEqual(r.ready.map((x) => x.slug), ['c']);
+});
+
+test('queue starts at most parallel minus the running specs', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none' } });
+  const r = queue(dir, { parallel: 1 }).result;
+  assert.deepStrictEqual(r.ready.map((x) => x.slug), ['a']);
+  assert.deepStrictEqual(r.waiting, [{ slug: 'b', why: 'parallel limit 1' }, { slug: 'c', why: 'parallel limit 1' }]);
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-a' });
+  const two = queue(dir, { parallel: 2 }, [], [{ id: 's-a', kind: 'background', name: 'a', state: 'working' }]).result;
+  assert.deepStrictEqual(two.ready.map((x) => x.slug), ['b']);
+  assert.deepStrictEqual(two.waiting, [{ slug: 'c', why: 'parallel limit 2' }]);
+  assert.deepStrictEqual(queue(dir, { slugs: ['c'] }).result.ready.map((x) => x.slug), ['c']);
+});
+
+test('queue fails when gh cannot list the pull requests', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' } });
+  assert.match(run(dir, 'queue', {}, { ...fakeGh(null), ...fakeClaude([]) }).error, /gh pr list failed: gh: not logged in/);
 });
 
 test('worktree creates .claude/worktrees/<slug> on feature/<slug>, excludes it, and is reused', () => {
@@ -1304,6 +1453,8 @@ test('simplify-spec writes draft refactor specs that plan reads, 8 tasks each, n
   assert.deepStrictEqual(r.result.specs.map((s) => [s.slug, s.tasks]), [['simplify-src-3', 8], ['simplify-src-4', 1]]);
   assert.match(read('.tdd-flow/features/simplify-src-3/spec.md'), /Status: draft[\s\S]*Source: tdd-flow simplify-codebase|Source: tdd-flow simplify-codebase[\s\S]*Status: draft/);
   assert.match(read('.tdd-flow/features/simplify-src-4/tasks.md'), /^- \[ \] T-1 Merge parser copy 9 AC 9 \(AC-1\) \[refactor\]$/m);
+  assert.match(read('.tdd-flow/features/simplify-src-3/spec.md'), /^- Status: draft\n- Depends on: none\n/m);
+  assert.deepStrictEqual(parseSpec(read('.tdd-flow/features/simplify-src-3/spec.md')).dependsOn, []);
   for (const slug of ['simplify-src-3', 'simplify-src-4']) {
     setSpecStatus(path.join(dir, `.tdd-flow/features/${slug}/spec.md`), 'approved');
     const p = run(dir, 'plan', { feature: slug, baseline: false });
@@ -1355,6 +1506,11 @@ test('spec-branch approves a draft on feature/<slug> without touching main, and 
   assert.strictEqual(s.ok, true, s.error);
   assert.deepStrictEqual(s.result.runnable.map((x) => [x.slug, x.title, x.resume]), [['simplify-lib', 'Simplify lib', true]]);
   assert.ok(!run(dir, 'specs', {}, fakeClaude([])).result.runnable.some((x) => x.slug === 'simplify-lib'));
+  // Depends on: none from simplify-spec: the queue starts it; set-depends cannot edit a spec that is only on its branch.
+  const q = queue(dir, { slugs: ['simplify-lib'] });
+  assert.strictEqual(q.ok, true, q.error);
+  assert.deepStrictEqual(q.result.ready.map((x) => x.slug), ['simplify-lib']);
+  assert.match(run(dir, 'set-depends', { slug: 'simplify-lib', dependsOn: [] }).error, /only on feature\/simplify-lib/);
   // Taken branch, tracked spec, missing spec.
   write('.tdd-flow/features/simplify-lib/spec.md', '- Status: draft\n');
   write('.tdd-flow/features/simplify-lib/tasks.md', '- [ ] T-1 x (AC-1) [refactor]\n');
@@ -3317,7 +3473,10 @@ test('roadmapAppend adds nodes, overview rows and a phase without changing exist
 
 /**
  * Fake `gh` backed by a JSON store: repos with a bare git repo and issues. `init` seeds `{repos: [name], issues: {repo: [{number, title, body}]}}`.
- * `FAIL_CREATE_AT=<n>` makes `issue create` fail once when the next issue number is n. Returns the env and a reader of the store.
+ * `FAIL_CREATE_AT=<n>` makes `issue create` fail once when the next issue number is n. Returns the env, a reader of the store
+ * and `calls()`, every gh call so far (one line each). Pull requests: `init` may also seed `{origin: <bare repo>, prs: [{number,
+ * state, url, headRefName, headRefOid}], checks: [gh pr checks rows], runs: [gh run list rows]}`; `pr merge <branch>` marks the PR
+ * MERGED, moves origin's main to the branch tip and deletes the branch there; `run rerun` only logs. `update(fn)` changes the store.
  */
 function fakeGhStore(init = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghstore-'));
@@ -3333,7 +3492,7 @@ function fakeGhStore(init = {}) {
     hook(bare);
     repos[name] = { bare, issues: ((init.issues || {})[name] || []).map((i) => ({ ...i, url: `https://github.test/${name}/issues/${i.number}` })) };
   }
-  fs.writeFileSync(storeFile, JSON.stringify({ repos }));
+  fs.writeFileSync(storeFile, JSON.stringify({ repos, origin: init.origin, prs: init.prs || [], checks: init.checks || [], runs: init.runs || [] }));
   const f = path.join(d, 'gh');
   fs.writeFileSync(f, `#!/usr/bin/env node
 const fs = require('fs'); const path = require('path'); const { execFileSync } = require('child_process');
@@ -3341,6 +3500,8 @@ const file = ${JSON.stringify(storeFile)}; const a = process.argv.slice(2);
 const db = JSON.parse(fs.readFileSync(file, 'utf8')); const save = () => fs.writeFileSync(file, JSON.stringify(db));
 const arg = (n) => a[a.indexOf(n) + 1]; const fail = (m) => { process.stderr.write(m + '\\n'); process.exit(1); };
 const repoName = () => arg('-R') || a[2];
+fs.appendFileSync(path.join(path.dirname(file), 'calls'), a.join(' ') + '\\n');
+const prOf = (ref) => db.prs.find((p) => p.url === ref || p.headRefName === ref || String(p.number) === ref);
 if (a[0] === 'auth') { if (a.join(' ') !== 'auth status --active --hostname github.com') fail('fake gh: unexpected ' + a.join(' ')); process.exit(0); }
 if (a[0] === 'repo' && a[1] === 'view') { if (!db.repos[a[2]]) fail('GraphQL: Could not resolve to a Repository with the name ' + a[2]); console.log(JSON.stringify({ name: a[2].split('/')[1] })); }
 else if (a[0] === 'repo' && a[1] === 'create') { const bare = path.join(path.dirname(file), a[2] + '.git'); fs.mkdirSync(path.dirname(bare), { recursive: true }); execFileSync('git', ['init', '--bare', '-q', '-b', 'main', bare], { stdio: 'ignore' }); fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), ${JSON.stringify(hookText)}, { mode: 0o755 }); db.repos[a[2]] = { bare, issues: [] }; save(); console.log('https://github.test/' + a[2]); }
@@ -3353,9 +3514,23 @@ else if (a[0] === 'issue' && a[1] === 'create') {
   r.issues.push({ number: next, title: arg('--title'), body: fs.readFileSync(arg('--body-file'), 'utf8'), url }); save(); console.log(url);
 }
 else if (a[0] === 'issue' && a[1] === 'edit') { const i = db.repos[arg('-R')].issues.find((x) => x.number === Number(a[2])); i.body = fs.readFileSync(arg('--body-file'), 'utf8'); save(); console.log(i.url); }
+else if (a[0] === 'pr' && a[1] === 'list') { const head = a.includes('--head') ? arg('--head') : null; console.log(JSON.stringify(db.prs.filter((p) => !head || p.headRefName === head))); }
+else if (a[0] === 'pr' && a[1] === 'view') { const p = prOf(a[2]); if (!p) fail('no pull requests found for branch "' + a[2] + '"'); console.log(JSON.stringify(p)); }
+else if (a[0] === 'pr' && a[1] === 'checks') { if (!db.checks.length) fail('no checks reported on the ' + a[2] + ' branch'); console.log(JSON.stringify(db.checks)); }
+else if (a[0] === 'pr' && a[1] === 'merge') {
+  const p = prOf(a[2]); if (!p || p.state !== 'OPEN') fail('no open pull request for ' + a[2]);
+  execFileSync('git', ['-C', db.origin, 'update-ref', 'refs/heads/main', 'refs/heads/' + p.headRefName]);
+  execFileSync('git', ['-C', db.origin, 'update-ref', '-d', 'refs/heads/' + p.headRefName]);
+  p.state = 'MERGED'; save();
+}
+else if (a[0] === 'run' && a[1] === 'list') { console.log(JSON.stringify(db.runs)); if (db.nextRuns) { db.runs = db.nextRuns; delete db.nextRuns; save(); } }
+else if (a[0] === 'run' && a[1] === 'rerun') { /* logged above */ }
 else fail('fake gh: unsupported ' + a.join(' '));
 `, { mode: 0o755 });
-  return { env: { TDD_FLOW_GH_BIN: f }, store: () => JSON.parse(fs.readFileSync(storeFile, 'utf8')) };
+  const calls = () => { try { return fs.readFileSync(path.join(d, 'calls'), 'utf8'); } catch { return ''; } };
+  const store = () => JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+  const update = (fn) => { const db = store(); fn(db); fs.writeFileSync(storeFile, JSON.stringify(db)); };
+  return { env: { TDD_FLOW_GH_BIN: f }, store, update, calls };
 }
 
 test('github-plan creates the repo, commits the files, then epics, children with real numbers and the roadmap', () => {
@@ -3572,4 +3747,276 @@ test('suite with e2e takes no turn when stack.md says e2e isolated: yes', () => 
   const r = run(dir, 'suite', { e2e: true }, { TDD_FLOW_CALL_MS: '300' }).result;
   assert.deepStrictEqual([r.ran, r.pass, r.waiting], [true, true, undefined]);
   assert.strictEqual(fs.readFileSync(turn, 'utf8'), held);
+});
+
+test('serialGroups keeps the serial entries that prefix a touched path, all of them when no path is known', () => {
+  assert.deepStrictEqual(serialGroups(['backend/src/A.java'], ['backend/', 'web/']), ['backend/']);
+  assert.deepStrictEqual(serialGroups(['openapi.json'], ['openapi.json']), ['openapi.json']);
+  assert.deepStrictEqual(serialGroups([], ['backend/', 'web/']), ['backend/', 'web/']);
+});
+
+test('specPaths takes backtick tokens with a slash or an extension from spec and tasks', () => {
+  assert.deepStrictEqual(specPaths('Edit `backend/src/A.java` and `foo`', 'also `openapi.json`, `web/`'),
+    ['backend/src/A.java', 'openapi.json', 'web/']);
+});
+
+test('readStack reads serial paths, [] when the key is missing', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-serial-'));
+  fs.mkdirSync(path.join(dir, '.tdd-flow'));
+  const cwd = process.cwd();
+  try {
+    process.chdir(dir);
+    fs.writeFileSync('.tdd-flow/stack.md', 'default branch: main\n');
+    assert.deepStrictEqual(readStack().serialPaths, []);
+    fs.writeFileSync('.tdd-flow/stack.md', 'serial paths: `backend/`, web/\n');
+    assert.deepStrictEqual(readStack().serialPaths, ['backend/', 'web/']);
+  } finally { process.chdir(cwd); }
+});
+
+/** A tracked repo with an origin remote; `permit` is the path of its merge permit file. */
+function permitRepo() {
+  const r = trackedRepo();
+  r.g('remote', 'add', 'origin', 'https://example.com/acme/app.git');
+  const permit = path.join(path.resolve(r.dir, execFileSync('git', ['-C', r.dir, 'rev-parse', '--git-common-dir']).toString().trim()), 'tdd-flow', 'merge-permit.json');
+  const inRepo = (fn) => { const cwd = process.cwd(); process.chdir(r.dir); try { return fn(); } finally { process.chdir(cwd); } };
+  return { ...r, permit, inRepo };
+}
+
+test('merge-permit writes the permit and readPermit lists the branches', () => {
+  const { dir, permit, inRepo } = permitRepo();
+  const res = run(dir, 'merge-permit', { slugs: ['a', 'b'] });
+  assert.strictEqual(res.ok, true);
+  const out = res.result;
+  assert.strictEqual(fs.realpathSync(out.file), fs.realpathSync(permit));
+  assert.deepStrictEqual(out.branches, ['feature/a', 'feature/b']);
+  const file = JSON.parse(fs.readFileSync(permit, 'utf8'));
+  assert.deepStrictEqual(Object.keys(file).sort(), ['branches', 'expires', 'repo']);
+  assert.strictEqual(file.repo, 'https://example.com/acme/app.git');
+  const left = Date.parse(file.expires) - Date.now();
+  assert.ok(left > 23.9 * 3600e3 && left <= 24 * 3600e3, `expires in ${left} ms`);
+  assert.deepStrictEqual(inRepo(readPermit).branches, ['feature/a', 'feature/b']);
+  // A new permit replaces the old one.
+  run(dir, 'merge-permit', { slugs: ['c'] });
+  assert.deepStrictEqual(inRepo(readPermit).branches, ['feature/c']);
+});
+
+test('readPermit is null when expired, for another origin, or missing', () => {
+  const { dir, g, permit, inRepo } = permitRepo();
+  assert.strictEqual(inRepo(readPermit), null);
+  run(dir, 'merge-permit', { slugs: ['a'] });
+  const file = JSON.parse(fs.readFileSync(permit, 'utf8'));
+  fs.writeFileSync(permit, JSON.stringify({ ...file, expires: new Date(Date.now() - 3600e3).toISOString() }));
+  assert.strictEqual(inRepo(readPermit), null);
+  fs.writeFileSync(permit, JSON.stringify(file));
+  assert.ok(inRepo(readPermit));
+  g('remote', 'set-url', 'origin', 'https://example.com/other/app.git');
+  assert.strictEqual(inRepo(readPermit), null);
+});
+
+test('merge-permit revoke deletes the file, also when there is none', () => {
+  const { dir, permit } = permitRepo();
+  assert.strictEqual(run(dir, 'merge-permit', { revoke: true }).ok, true);
+  run(dir, 'merge-permit', { slugs: ['a'] });
+  assert.ok(fs.existsSync(permit));
+  assert.strictEqual(run(dir, 'merge-permit', { revoke: true }).ok, true);
+  assert.ok(!fs.existsSync(permit));
+});
+
+test('merge-permit refuses bad slugs and a repo without origin', () => {
+  const { dir } = permitRepo();
+  for (const slugs of [undefined, [], 'a', [1]]) assert.strictEqual(run(dir, 'merge-permit', { slugs }).ok, false);
+  const bare = trackedRepo();
+  const out = run(bare.dir, 'merge-permit', { slugs: ['a'] });
+  assert.strictEqual(out.ok, false);
+  assert.match(out.error, /origin/);
+  const cwd = process.cwd(); process.chdir(bare.dir);
+  try { assert.strictEqual(readPermit(), null); } finally { process.chdir(cwd); }
+});
+
+/**
+ * merge-pr setup: specs 12-csv and 13-chart (depends on 12-csv) on main, a local bare origin, the worktree of 12-csv
+ * with one commit pushed as feature/12-csv, its run `done` with PR #7, and a fake gh holding that open PR. `checks`:
+ * the PR's check rows; `runs`: gh run list rows of the head commit; `permit`: write a merge permit for 12-csv.
+ */
+function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass', link: '', workflow: 'ci' }], runs = [], permit = true } = {}) {
+  const r = queueRepo({ '12-csv': { depends: 'none' }, '13-chart': { depends: '12-csv' } });
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-'));
+  execFileSync('git', ['init', '--bare', '-q', '-b', 'main', origin]);
+  r.g('remote', 'add', 'origin', origin);
+  r.g('push', '-q', 'origin', 'main');
+  const wt = run(r.dir, 'worktree', { slug: '12-csv' }).result.path;
+  fs.writeFileSync(path.join(wt, 'csv.js'), 'module.exports = 1;\n');
+  execFileSync('git', ['add', 'csv.js'], { cwd: wt });
+  execFileSync('git', ['commit', '-qm', 'csv export'], { cwd: wt });
+  execFileSync('git', ['push', '-q', 'origin', 'feature/12-csv'], { cwd: wt });
+  const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt }).toString().trim();
+  const url = 'https://example.test/pr/7';
+  run(r.dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: url });
+  if (permit) run(r.dir, 'merge-permit', { slugs: ['12-csv'] });
+  const gh = fakeGhStore({ origin, prs: [{ number: 7, state: 'OPEN', url, headRefName: 'feature/12-csv', headRefOid: tip }], checks, runs });
+  const mergePr = (input = {}) => run(r.dir, 'merge-pr', { slug: '12-csv', callSeconds: 1, ...input }, { ...gh.env, ...fakeClaude([]) });
+  return { ...r, wt, tip, url, gh, mergePr };
+}
+const mergeCall = (tip) => `pr merge feature/12-csv --squash --delete-branch --match-head-commit ${tip}`;
+
+test('merge-pr refuses without a merge permit and never calls gh pr merge', () => {
+  const { gh, mergePr, url } = mergeRepo({ permit: false });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: false, step: 'permit', reason: out.result.reason, unblocked: [] });
+  assert.match(out.result.reason, /no valid merge permit lists feature\/12-csv/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.strictEqual(run(mergeRepo().dir, 'merge-pr', { slug: '../x' }).ok, false);
+});
+
+test('merge-pr merges a green PR, fast-forwards main, removes the worktree and names the unblocked spec', () => {
+  const { dir, g, wt, tip, url, gh, mergePr } = mergeRepo();
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, undefined);
+  assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: true, unblocked: ['13-chart'] });
+  assert.ok(gh.calls().split('\n').includes(mergeCall(tip)), gh.calls());
+  assert.strictEqual(g('rev-parse', 'main').toString().trim(), tip);
+  assert.ok(!fs.existsSync(wt));
+  assert.strictEqual(g('branch', '--list', 'feature/12-csv').toString(), '');
+  assert.ok(!fs.existsSync(runFilePath(dir, '12-csv')));
+});
+
+test('merge-pr waits while CI is pending and never merges', () => {
+  const { gh, mergePr, wt } = mergeRepo({ checks: [{ name: 'test', state: 'PENDING', bucket: 'pending', link: '', workflow: 'ci' }] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.match(out.result.reason, /ci \/ test/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.ok(fs.existsSync(wt));
+});
+
+test('merge-pr stops on a red check and records mergeBlocked in the run file', () => {
+  const { dir, gh, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }, { name: 'lint', state: 'SUCCESS', bucket: 'pass', link: '', workflow: 'ci' }] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, undefined);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.match(out.result.reason, /ci \/ test/);
+  assert.doesNotMatch(out.result.reason, /lint/);
+  assert.deepStrictEqual(out.result.unblocked, []);
+  assert.match(runFile(dir, '12-csv').mergeBlocked, /ci \/ test/);
+  assert.strictEqual(runFile(dir, '12-csv').status, 'done');
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+});
+
+test('merge-pr reruns the failed jobs once; a second rerunFailed is refused', () => {
+  const runs = [
+    { databaseId: 99, name: 'ci', workflowName: 'ci', status: 'completed', conclusion: 'failure', url: 'https://example.test/actions/runs/99' },
+    { databaseId: 98, name: 'lint', workflowName: 'lint', status: 'completed', conclusion: 'success', url: 'https://example.test/actions/runs/98' },
+  ];
+  // The red check completed after the rerun (a time in the future): the rerun did not help.
+  const later = new Date(Date.now() + 3600e3).toISOString();
+  const { dir, gh, tip, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci', completedAt: later }], runs });
+  const first = mergePr({ rerunFailed: true });
+  assert.strictEqual(first.ok, true, first.error);
+  assert.strictEqual(first.again, true);
+  assert.strictEqual(first.result.merged, false);
+  assert.ok(gh.calls().split('\n').includes(`run list --commit ${tip} --json databaseId,name,workflowName,status,conclusion,url`), gh.calls());
+  assert.strictEqual(runFile(dir, '12-csv').mergeRetried, true);
+  // Still red after the rerun: refused, no second rerun.
+  const second = mergePr({ rerunFailed: true });
+  assert.strictEqual(second.ok, true, second.error);
+  assert.strictEqual(second.again, undefined);
+  assert.strictEqual(second.result.step, 'checks');
+  assert.match(second.result.reason, /already retried/);
+  assert.deepStrictEqual(gh.calls().split('\n').filter((l) => l.startsWith('run rerun')), ['run rerun 99 --failed']);
+  assert.match(runFile(dir, '12-csv').mergeBlocked, /ci \/ test/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+});
+
+test('merge-pr reruns once when CI goes red after a push left the head pending at the start of the call', () => {
+  const run99 = (status, conclusion) => [{ databaseId: 99, name: 'ci', workflowName: 'ci', status, conclusion, url: 'https://example.test/actions/runs/99' }];
+  // The fixer pushed: the new head's runs are still in progress when merge-pr starts, then red while it polls.
+  const later = new Date(Date.now() + 3600e3).toISOString();
+  const { dir, gh, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci', completedAt: later }], runs: run99('in_progress', '') });
+  gh.update((db) => { db.nextRuns = run99('completed', 'failure'); });
+  const reruns = () => gh.calls().split('\n').filter((l) => l.startsWith('run rerun'));
+  const first = mergePr({ rerunFailed: true });
+  assert.strictEqual(first.ok, true, first.error);
+  assert.strictEqual(first.again, true);
+  assert.strictEqual(first.result.step, 'checks');
+  assert.deepStrictEqual(reruns(), ['run rerun 99 --failed']);
+  assert.strictEqual(runFile(dir, '12-csv').mergeRetried, true);
+  assert.strictEqual(runFile(dir, '12-csv').mergeBlocked, undefined);
+  // Red again after the rerun: no second rerun.
+  const second = mergePr({ rerunFailed: true });
+  assert.strictEqual(second.ok, true, second.error);
+  assert.strictEqual(second.again, undefined);
+  assert.match(second.result.reason, /already retried/);
+  assert.deepStrictEqual(reruns(), ['run rerun 99 --failed']);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+});
+
+test('merge-pr waits while no checks are reported yet, and counts none as green after the grace', () => {
+  const { dir, gh, mergePr } = mergeRepo({ checks: [] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  // The grace started with the first call for this head: once it has passed, no checks is green.
+  const rf = runFile(dir, '12-csv');
+  fs.writeFileSync(runFilePath(dir, '12-csv'), JSON.stringify({ ...rf, checksSince: { ...rf.checksSince, at: new Date(Date.now() - 10 * 60000).toISOString() } }));
+  const after = mergePr();
+  assert.strictEqual(after.ok, true, after.error);
+  assert.strictEqual(after.result.merged, true);
+});
+
+test('merge-pr treats red checks that completed before the rerun as pending', () => {
+  const runs = [{ databaseId: 99, name: 'ci', workflowName: 'ci', status: 'completed', conclusion: 'failure', url: 'https://example.test/actions/runs/99' }];
+  const before = new Date(Date.now() - 60000).toISOString();
+  const { dir, gh, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci', completedAt: before }], runs });
+  assert.strictEqual(mergePr({ rerunFailed: true }).again, true);
+  const stale = mergePr({ rerunFailed: true });
+  assert.strictEqual(stale.ok, true, stale.error);
+  assert.strictEqual(stale.again, true);
+  assert.strictEqual(stale.result.step, 'checks');
+  assert.strictEqual(runFile(dir, '12-csv').mergeBlocked, undefined);
+  assert.deepStrictEqual(gh.calls().split('\n').filter((l) => l.startsWith('run rerun')), ['run rerun 99 --failed']);
+});
+
+test('merge-pr called again after the merge finishes it without a second gh pr merge', () => {
+  const { url, gh, tip, mergePr } = mergeRepo();
+  assert.strictEqual(mergePr().result.merged, true);
+  const again = mergePr();
+  assert.strictEqual(again.ok, true, again.error);
+  assert.deepStrictEqual(again.result, { slug: '12-csv', pr: url, merged: true, unblocked: [] });
+  assert.strictEqual(gh.calls().split('\n').filter((l) => l === mergeCall(tip)).length, 1);
+});
+
+test('merge-pr on a PR merged before it ran fast-forwards main and cleans up', () => {
+  const { dir, g, wt, tip, url, gh, mergePr } = mergeRepo();
+  // Merged on GitHub, but the process stopped before base and cleanup.
+  gh.update((db) => { db.prs[0].state = 'MERGED'; });
+  execFileSync('git', ['push', '-q', 'origin', 'feature/12-csv:main'], { cwd: wt });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: true, unblocked: [] });
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.strictEqual(g('rev-parse', 'main').toString().trim(), tip);
+  assert.ok(!fs.existsSync(wt));
+  assert.ok(!fs.existsSync(runFilePath(dir, '12-csv')));
+});
+
+test('merge-pr waits while the PR does not show the worktree HEAD yet', () => {
+  const { gh, wt, mergePr } = mergeRepo();
+  // A push GitHub has not shown yet: the PR still lists the older head, whose checks are green.
+  gh.update((db) => { db.prs[0].headRefOid = '0000000000000000000000000000000000000001'; });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.ok(fs.existsSync(wt));
 });

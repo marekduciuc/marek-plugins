@@ -287,6 +287,20 @@ function forgetSharedLinks(root, wtPath, removed, where = '') {
   return notes;
 }
 
+/** Backtick-quoted tokens of a spec and its tasks that look like paths (contain `/` or end in an extension), in order, unique. */
+function specPaths(specText, tasksText) {
+  const out = [];
+  for (const m of `${specText || ''}\n${tasksText || ''}`.matchAll(/`([^`\s]+)`/g)) {
+    if ((m[1].includes('/') || /\.[A-Za-z0-9]+$/.test(m[1])) && !out.includes(m[1])) out.push(m[1]);
+  }
+  return out;
+}
+
+/** The `serial` entries that prefix any of `paths`; all of `serial` when no path is known. */
+function serialGroups(paths, serial) {
+  return paths.length ? serial.filter((s) => paths.some((p) => p.startsWith(s))) : [...serial];
+}
+
 /** Fields of .tdd-flow/stack.md (see agents/stack-detector.md), or null if the file is missing. */
 function readStack() {
   const txt = read('.tdd-flow/stack.md');
@@ -300,7 +314,9 @@ function readStack() {
   };
   const needs = testsNeed(txt, get('tests need'));
   const shared = sharedPaths(get('shared paths'));
+  const serial = none(get('serial paths')) ? [] : get('serial paths').split(',').map((x) => x.trim().replace(/^`+|`+$/g, '').trim()).filter(Boolean);
   return {
+    serialPaths: serial,
     testsNeed: needs.need, testsNeedInferred: needs.inferred, sharedPaths: shared.paths, sharedPathErrors: shared.errors,
     language: get('language(s)'), testAll: get('test command (all)', true), testSingle: get('test command (single file / filter)', true),
     testE2e: get('test command (e2e)', true), lint: get('lint/format command', true), typeCheck: get('type check command', true), tracker: get('tracker'), defaultBranch: get('default branch'), ci: get('ci system'),
@@ -719,7 +735,14 @@ function setSpecStatus(file, value) {
 const CRIT_ID = String.raw`(?:AC|EC)-\d+[a-z]*(?![A-Za-z0-9])`;
 const CRIT_IDS = new RegExp(String.raw`\b${CRIT_ID}`, 'g');
 
+const DEPENDS_LINE = /^([ \t]*[-*]?[ \t]*)\**Depends on\**[ \t]*:[ \t]*\**[ \t]*(.*)$/mi;
+/** The spec header: the text before the first `## ` heading, where the Depends on field lives. */
+const specHeader = (spec) => spec.split(/^## /m)[0];
+
 function parseSpec(spec) {
+  const dep = specHeader(spec).match(DEPENDS_LINE);
+  // null: no field; []: "none"; else the slugs and `#<n>` issue references as written.
+  const dependsOn = !dep ? null : dep[2].replace(/\*+/g, '').trim().toLowerCase() === 'none' ? [] : dep[2].replace(/\*+/g, '').split(',').map((x) => x.trim()).filter(Boolean);
   const status = ((spec.match(STATUS_LINE) || [])[2] || '').toLowerCase();
   const source = ((spec.match(/^[ \t]*[-*]?[ \t]*\**Source\**[ \t]*:[ \t]*\**[ \t]*(.+)$/mi) || [])[1] || '').trim();
   const crit = {};
@@ -760,7 +783,57 @@ function parseSpec(spec) {
     if (g) cur.parts.push(g[1].replace(/\*\*/g, ''));
   }
   const text = (c) => [c.name, c.parts.join(' ')].filter(Boolean).join(': ');
-  return { status, source, crit, text };
+  return { status, source, dependsOn, crit, text };
+}
+
+/** A cycle in {slug: [slugs it depends on]} as a path that starts and ends at the same slug (from `from` if given), else null. */
+function dependencyCycle(graph, from) {
+  const done = new Set();
+  const walk = (node, trail) => {
+    if (trail.includes(node)) return [...trail.slice(trail.indexOf(node)), node];
+    if (done.has(node)) return null;
+    for (const next of graph.get(node) || []) { const c = walk(next, [...trail, node]); if (c) return c; }
+    done.add(node);
+    return null;
+  };
+  for (const start of from ? [from, ...graph.keys()] : graph.keys()) { const c = walk(start, []); if (c) return c; }
+  return null;
+}
+
+/** set-depends {slug, dependsOn}: writes the spec's `Depends on` field after its Status line (main checkout, not committed). */
+function setDepends(inp) {
+  const { slug } = inp;
+  const list = [...new Set((inp.dependsOn || []).map((x) => String(x).trim()).filter(Boolean))];
+  if (!SLUG.test(slug || '')) throw new Error(`invalid slug: ${slug}`);
+  const root = mainRoot();
+  const specFile = (x) => path.join(root, featureDir(x), 'spec.md');
+  if (read(specFile(slug)) == null) {
+    if (showFile(`refs/heads/feature/${slug}`, `${featureDir(slug)}/spec.md`).code === 0) {
+      throw new Error(`${slug} exists only on feature/${slug}: edit its Depends on in spec.md on that branch`);
+    }
+    throw new Error(`no spec folder for: ${slug}`);
+  }
+  const graph = new Map();
+  for (const d of fs.readdirSync(path.join(root, '.tdd-flow/features'))) {
+    const text = read(specFile(d));
+    if (text != null) graph.set(d, (parseSpec(text).dependsOn || []).filter((x) => !x.startsWith('#')));
+  }
+  for (const d of list) {
+    if (d.startsWith('#')) { if (!/^#\d+$/.test(d)) throw new Error(`invalid issue reference: ${d}`); continue; }
+    if (!SLUG.test(d) || !graph.has(d)) throw new Error(`no spec folder for: ${d}`);
+  }
+  graph.set(slug, list.filter((x) => !x.startsWith('#')));
+  const cycle = dependencyCycle(graph, slug);
+  if (cycle) throw new Error(`cycle: ${cycle.join(' → ')}`);
+  const text = read(specFile(slug));
+  const header = specHeader(text);
+  const line = `**Depends on:** ${list.length ? list.join(', ') : 'none'}`;
+  let next;
+  if (DEPENDS_LINE.test(header)) next = header.replace(DEPENDS_LINE, () => line);
+  else if (STATUS_LINE.test(header)) next = header.replace(/^.*Status\**[ \t]*:.*$/mi, (m) => `${m}\n${line}`);
+  else throw new Error(`no "Status:" line in ${featureDir(slug)}/spec.md`);
+  fs.writeFileSync(specFile(slug), next + text.slice(header.length));
+  return { slug, dependsOn: list, committed: false };
 }
 
 // Task kinds: tdd (red-green-refactor), setup (verify commands), refactor (characterize, then behaviour-preserving change),
@@ -1221,12 +1294,33 @@ async function prStatus(inp) {
 function gitDir() { return path.resolve(gitOut('rev-parse', '--git-dir') || '.git'); }
 
 function prChecks(pr) {
-  const r = gh('pr', 'checks', String(pr), '--json', 'name,state,bucket,link,workflow');
+  const r = gh('pr', 'checks', String(pr), '--json', 'name,state,bucket,link,workflow,completedAt');
   if (!r.out) {
     if (/no checks/i.test(r.err)) return { checks: [] };
     return { error: r.err || `gh pr checks exited ${r.code}` };
   }
-  return { checks: JSON.parse(r.out).map((c) => ({ name: c.workflow ? `${c.workflow} / ${c.name}` : c.name, bucket: c.bucket, link: c.link })) };
+  return { checks: JSON.parse(r.out).map((c) => ({ name: c.workflow ? `${c.workflow} / ${c.name}` : c.name, bucket: c.bucket, link: c.link, completedAt: c.completedAt })) };
+}
+
+/**
+ * Polls `snap()` ({checks} or {error}) until no check is pending, up to `callEnd`. No checks count as pending until
+ * NO_CHECKS_GRACE_MS after `start` (CI may take a while to register checks for a new push), then as `none`.
+ * Returns {error} | {status: passed|failed|none|timeout, checks} | {status: 'pending', again: true, checks}.
+ */
+async function pollChecks(snap, start, callEnd, maxMs = Infinity) {
+  for (;;) {
+    const s = snap();
+    if (s.error) return { error: s.error };
+    const checks = s.checks;
+    const elapsed = Date.now() - start;
+    let status = 'pending';
+    if (!checks.length) status = elapsed > NO_CHECKS_GRACE_MS ? 'none' : 'pending';
+    else if (!checks.some((c) => c.bucket === 'pending')) status = checks.some((c) => c.bucket === 'fail' || c.bucket === 'cancel') ? 'failed' : 'passed';
+    if (status !== 'pending') return { status, checks };
+    if (elapsed > maxMs) return { status: 'timeout', checks };
+    if (Date.now() + POLL_MS > callEnd) return { status, again: true, checks };
+    await sleep(POLL_MS);
+  }
 }
 
 function commitRuns(sha) {
@@ -1234,7 +1328,7 @@ function commitRuns(sha) {
   if (r.code !== 0) return { error: r.err || `gh run list exited ${r.code}` };
   const okC = ['success', 'skipped', 'neutral'];
   return { checks: JSON.parse(r.out || '[]').map((x) => ({
-    name: x.workflowName || x.name, link: x.url,
+    id: x.databaseId, name: x.workflowName || x.name, link: x.url,
     bucket: x.status !== 'completed' ? 'pending' : okC.includes(x.conclusion) ? 'pass' : 'fail',
   })) };
 }
@@ -1273,34 +1367,25 @@ async function ciWatch(inp) {
   if (!st || st.key !== key || Date.now() - st.start > maxMs + 600000) { st = { key, start: Date.now() }; writeJSON(stFile, st); }
   const callEnd = Date.now() + (inp.callSeconds ? inp.callSeconds * 1000 : CALL_MS);
   const finish = (r) => { try { fs.unlinkSync(stFile); } catch { /* gone */ } return r; };
-  for (;;) {
-    const snap = inp.pr ? prChecks(inp.pr) : commitRuns(sha);
-    if (snap.error) return finish({ status: 'unknown', error: snap.error });
-    const checks = snap.checks;
-    const elapsed = Date.now() - st.start;
-    let status = 'pending';
-    if (!checks.length) status = elapsed > NO_CHECKS_GRACE_MS ? 'none' : 'pending';
-    else if (!checks.some((c) => c.bucket === 'pending')) status = checks.some((c) => c.bucket === 'fail' || c.bucket === 'cancel') ? 'failed' : 'passed';
-    if (status !== 'pending') {
-      const res = { status };
-      const failed = checks.find((c) => c.bucket === 'fail' || c.bucket === 'cancel');
-      const runLink = ((failed || checks[0] || {}).link || '').replace(/(\/actions\/runs\/\d+).*$/, '$1');
-      if (runLink) res.runUrl = runLink;
-      if (failed) { res.failingJob = failed.name; res.log = failedLog(failed.link) || `(no log available; see ${failed.link || 'the PR checks'})`; }
-      if (inp.pr) {
-        const pv = gh('pr', 'view', String(inp.pr), '--json', 'reviewDecision');
-        res.reviewDecision = (pv.code === 0 && JSON.parse(pv.out).reviewDecision) || 'NONE';
-        res.onMerge = onMergeSummary(inp.base || baseBranch());
-      } else {
-        res.commit = sha;
-        res.deployments = deployments(sha);
-      }
-      return finish(res);
-    }
-    if (elapsed > maxMs) return finish({ status: 'timeout' });
-    if (Date.now() + POLL_MS > callEnd) return { again: true, status: 'pending', pendingChecks: checks.filter((c) => c.bucket === 'pending').map((c) => c.name) };
-    await sleep(POLL_MS);
+  const w = await pollChecks(() => (inp.pr ? prChecks(inp.pr) : commitRuns(sha)), st.start, callEnd, maxMs);
+  if (w.error) return finish({ status: 'unknown', error: w.error });
+  if (w.again) return { again: true, status: 'pending', pendingChecks: w.checks.filter((c) => c.bucket === 'pending').map((c) => c.name) };
+  const { status, checks } = w;
+  if (status === 'timeout') return finish({ status });
+  const res = { status };
+  const failed = checks.find((c) => c.bucket === 'fail' || c.bucket === 'cancel');
+  const runLink = ((failed || checks[0] || {}).link || '').replace(/(\/actions\/runs\/\d+).*$/, '$1');
+  if (runLink) res.runUrl = runLink;
+  if (failed) { res.failingJob = failed.name; res.log = failedLog(failed.link) || `(no log available; see ${failed.link || 'the PR checks'})`; }
+  if (inp.pr) {
+    const pv = gh('pr', 'view', String(inp.pr), '--json', 'reviewDecision');
+    res.reviewDecision = (pv.code === 0 && JSON.parse(pv.out).reviewDecision) || 'NONE';
+    res.onMerge = onMergeSummary(inp.base || baseBranch());
+  } else {
+    res.commit = sha;
+    res.deployments = deployments(sha);
   }
+  return finish(res);
 }
 
 function kebab(s, max = 40) {
@@ -1473,7 +1558,6 @@ function runSession(sessions, run, wtPath) {
 const attachRef = (sessions, s, gone = []) => (s.name && !/\s/.test(s.name)
   && !sessions.some((x) => x.id !== s.id && !gone.includes(x.id) && String(x.name || '').includes(s.name)) ? s.name : s.id);
 
-/** Specs the autopilot can start, and why the others are skipped. Input: {slugs?: [...]} to limit the selection. */
 /** The autopilot needs specs in git, and no tracked state.json (parallel PRs would conflict on it). */
 function checkSpecsInGit(base) {
   if (git('check-ignore', '-q', '--no-index', '--', '.tdd-flow/features/x/spec.md').code === 0) {
@@ -1591,7 +1675,12 @@ function specDigest(s) {
   return { slug: s.slug, title: specTitle(s.text), status: p.status || 'none', path: s.path, acs, outOfScope };
 }
 
-function specs(inp) {
+/**
+ * The specs the autopilot looks at, for `specs` and `queue`. Input: {slugs?: [...]} to limit the selection.
+ * `selected`: the slugs asked for (all spec folders when none are named); `all`: every spec folder plus the named
+ * branch-only specs; `entry(slug)`: what one spec is and why `specs` skips it (`why`), computed once per slug.
+ */
+function specSelection(inp) {
   const root = mainRoot();
   const base = baseBranch();
   checkSpecsInGit(base);
@@ -1608,45 +1697,154 @@ function specs(inp) {
   const unknown = wanted ? [...wanted].filter((s) => !slugs.includes(s) && !branchOnly.has(s)) : [];
   if (unknown.length) throw new Error(`no spec folder for: ${unknown.map((s) => `.tdd-flow/features/${s}`).join(', ')}`);
   const sessions = claudeSessions();
+  const all = [...slugs, ...branchOnly];
+  const ctx = { root, base, sessions, wanted, branchOnly };
+  const cache = new Map();
+  const entry = (slug) => { if (!cache.has(slug)) cache.set(slug, specEntry(slug, ctx)); return cache.get(slug); };
+  return { root, base, sessions, id, all, selected: all.filter((s) => !wanted || wanted.has(s)), entry };
+}
+
+/**
+ * One spec of specSelection: its text (feature/<slug>, else the base branch, else the working tree), status there and
+ * on the base, Depends on, run file, and `why` the autopilot cannot start it (unset when it can).
+ */
+function specEntry(slug, { root, base, sessions, wanted, branchOnly }) {
+  if (!SLUG.test(slug)) return { slug, specText: '', textOf: () => '', status: 'none', baseStatus: 'none', dependsOn: null, run: null, why: 'folder name is not a valid slug' };
+  const specPath = `${featureDir(slug)}/spec.md`;
+  const branch = `feature/${slug}`;
+  const hasBranch = git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0;
+  const onBranch = hasBranch ? showFile(branch, specPath) : null;
+  const committed = branchOnly.has(slug) ? null : showFile(base, specPath);
+  // A file of the spec folder from the same place as spec.md.
+  const textOf = (name) => {
+    const file = `${featureDir(slug)}/${name}`;
+    const r = onBranch && onBranch.code === 0 ? showFile(branch, file) : committed && committed.code === 0 ? showFile(base, file) : null;
+    return r ? (r.code === 0 ? r.out : '') : read(file) || '';
+  };
+  const specText = onBranch && onBranch.code === 0 ? onBranch.out : committed && committed.code === 0 ? committed.out : read(specPath) || '';
+  const parsed = parseSpec(specText);
+  const status = parsed.status || 'none';
+  const baseStatus = committed && committed.code === 0 ? parseSpec(committed.out).status || 'none' : 'none';
+  const run = readRun(slug);
+  const wtPath = path.join(root, WORKTREES, slug);
+  // A branch copy from before the field: the field written on the base (set-depends) counts.
+  const dependsOn = parsed.dependsOn ?? (onBranch && onBranch.code === 0
+    ? parseSpec(committed && committed.code === 0 ? committed.out : read(specPath) || '').dependsOn : null);
+  const e = { slug, specText, textOf, status, baseStatus, dependsOn, run };
+  const skip = (why) => ({ ...e, why });
+  if (status !== 'approved') return skip(`status ${status}${run && run.prUrl ? ` (${run.prUrl})` : ''}`);
+  if (committed) {
+    if (committed.code !== 0) return skip(`spec is not committed on ${base} - commit it to ${base} first`);
+    if (gitOut('status', '--porcelain', '--', specPath, `${featureDir(slug)}/tasks.md`)) {
+      return skip(`uncommitted changes in spec.md or tasks.md - commit them to ${base} first`);
+    }
+  }
+  if (isLive(findSession(sessions, run, wtPath))) return skip('a session is still running on it');
+  // Being started right now (by another autopilot): a second session on the same worktree is never wanted.
+  if (runState(slug, sessions, root).status === 'starting') return skip('is starting: its session is not working yet');
+  if (run && run.status === 'blocked' && !(wanted && wanted.has(slug))) {
+    return skip(`blocked last time: ${String(run.details || '').split('\n')[0]} - fix it, then start it by name`);
+  }
+  const hasWorktree = fs.existsSync(wtPath);
+  if (hasWorktree && exec('git', ['-C', wtPath, 'status', '--porcelain', '--untracked-files=no'], undefined, true).out.trim()) {
+    return skip(`${WORKTREES}/${slug} has uncommitted changes - commit or discard them first`);
+  }
+  // The title lets the autopilot give the background session a readable name.
+  return { ...e, title: specTitle(specText), resume: hasWorktree || !!onBranch, lastRun: run ? run.status : null };
+}
+
+/** Specs the autopilot can start, and why the others are skipped. Input: {slugs?: [...]} to limit the selection. */
+function specs(inp) {
+  const sel = specSelection(inp);
   const runnable = [];
   const skipped = [];
-  for (const slug of [...slugs, ...branchOnly]) {
-    if (wanted && !wanted.has(slug)) continue;
-    const skip = (why) => skipped.push({ slug, why });
-    if (!SLUG.test(slug)) { skip('folder name is not a valid slug'); continue; }
-    const specPath = `${featureDir(slug)}/spec.md`;
-    const branch = `feature/${slug}`;
-    const onBranch = git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`).code === 0 ? showFile(branch, specPath) : null;
-    const committed = branchOnly.has(slug) ? null : showFile(base, specPath);
-    const specText = onBranch && onBranch.code === 0 ? onBranch.out : committed && committed.code === 0 ? committed.out : read(specPath) || '';
-    const status = parseSpec(specText).status || 'none';
-    const run = readRun(slug);
-    const wtPath = path.join(root, WORKTREES, slug);
-    if (status !== 'approved') { skip(`status ${status}${run && run.prUrl ? ` (${run.prUrl})` : ''}`); continue; }
-    if (committed) {
-      if (committed.code !== 0) { skip(`spec is not committed on ${base} - commit it to ${base} first`); continue; }
-      if (gitOut('status', '--porcelain', '--', specPath, `${featureDir(slug)}/tasks.md`)) {
-        skip(`uncommitted changes in spec.md or tasks.md - commit them to ${base} first`);
-        continue;
-      }
-    }
-    if (isLive(findSession(sessions, run, wtPath))) { skip('a session is still running on it'); continue; }
-    // Being started right now (by another autopilot): a second session on the same worktree is never wanted.
-    if (runState(slug, sessions, root).status === 'starting') { skip('is starting: its session is not working yet'); continue; }
-    if (run && run.status === 'blocked' && !(wanted && wanted.has(slug))) {
-      skip(`blocked last time: ${String(run.details || '').split('\n')[0]} - fix it, then start it by name`);
-      continue;
-    }
-    const hasWorktree = fs.existsSync(wtPath);
-    if (hasWorktree && exec('git', ['-C', wtPath, 'status', '--porcelain', '--untracked-files=no'], undefined, true).out.trim()) {
-      skip(`${WORKTREES}/${slug} has uncommitted changes - commit or discard them first`);
-      continue;
-    }
-    // The title lets the autopilot give the background session a readable name.
-    const title = specTitle(specText);
-    runnable.push({ slug, title, resume: hasWorktree || !!onBranch, lastRun: run ? run.status : null });
+  for (const e of sel.selected.map(sel.entry)) {
+    if (e.why) skipped.push({ slug: e.slug, why: e.why });
+    else runnable.push({ slug: e.slug, title: e.title, resume: e.resume, lastRun: e.lastRun });
   }
-  return { base, runnable, skipped, ...(id.warning ? { warnings: [id.warning] } : {}) };
+  return { base: sel.base, runnable, skipped, ...(sel.id.warning ? { warnings: [sel.id.warning] } : {}) };
+}
+
+/**
+ * The order the autopilot starts specs in. Input: {slugs?: [...], parallel?: n}. A spec is `ready` when `specs`
+ * would start it, it has a `Depends on` field, every spec it depends on is merged, no spec of its serial group (stack.md
+ * `serial paths`) runs or has an open PR, and fewer than `parallel` specs run. `running`: specs whose session runs or
+ * whose PR is open. PR states come from one `gh pr list`; changes nothing.
+ * Output: {ready: [{slug, title}], waiting: [{slug, why}], skipped: [{slug, why}], merged: [slug], running: [{slug, why}], text}.
+ */
+function queue(inp) {
+  const parallel = inp.parallel == null ? Infinity : Number(inp.parallel);
+  if (!(parallel >= 1)) throw new Error(`parallel must be a number of at least 1, not ${JSON.stringify(inp.parallel)}`);
+  const sel = specSelection(inp);
+  const r = gh('pr', 'list', '--state', 'all', '--json', 'number,state,url,headRefName', '--limit', '200');
+  if (r.code !== 0) throw new Error(ghError('gh pr list', r));
+  let prs;
+  try { prs = JSON.parse(r.out || '[]'); } catch { prs = null; }
+  if (!Array.isArray(prs)) throw new Error(`gh pr list did not return a JSON list: ${r.out.split('\n')[0]}`);
+  // gh lists the newest first: an open PR of the branch wins, then a merged one, then the newest.
+  const prOf = (slug) => {
+    const mine = prs.filter((p) => p.headRefName === `feature/${slug}`);
+    return mine.find((p) => p.state === 'OPEN') || mine.find((p) => p.state === 'MERGED') || mine[0] || null;
+  };
+  const known = new Set(sel.all);
+  const states = new Map();
+  const stateOf = (slug) => {
+    if (states.has(slug)) return states.get(slug);
+    const e = sel.entry(slug);
+    const pr = SLUG.test(slug) ? prOf(slug) : null;
+    const byUrl = e.run && e.run.prUrl ? prs.find((p) => p.url === e.run.prUrl) : null;
+    let st;
+    if (!SLUG.test(slug)) st = { kind: 'unapproved', why: 'not approved' };
+    else if ((pr && pr.state === 'MERGED') || (['implemented', 'done'].includes(e.baseStatus) && byUrl && byUrl.state === 'MERGED')) st = { kind: 'merged' };
+    else if (['running', 'starting'].includes(runState(slug, sel.sessions, sel.root).status)
+      || isLive(findSession(sel.sessions, e.run, path.join(sel.root, WORKTREES, slug)))) st = { kind: 'running', why: 'running' };
+    else if (pr && pr.state === 'OPEN') st = { kind: 'open', why: `PR #${pr.number} open` };
+    else if (pr && pr.state === 'CLOSED') st = { kind: 'closed', why: `PR #${pr.number} closed` };
+    else if (e.status !== 'approved') st = { kind: 'unapproved', why: 'not approved' };
+    else st = { kind: 'idle', why: 'not started' };
+    states.set(slug, st);
+    return st;
+  };
+  const serial = (readStack() || { serialPaths: [] }).serialPaths;
+  const groupsOf = (e) => (serial.length ? serialGroups(specPaths(e.specText, e.textOf('tasks.md')), serial) : []);
+  // A serial group is busy while a spec of it runs or its PR is open (it clashes at merge otherwise).
+  const busy = new Map();
+  for (const slug of sel.all) {
+    if (!['running', 'open'].includes(stateOf(slug).kind)) continue;
+    for (const g of groupsOf(sel.entry(slug))) if (!busy.has(g)) busy.set(g, slug);
+  }
+  let slots = parallel - sel.all.filter((s) => stateOf(s).kind === 'running').length;
+  const graph = new Map(sel.all.map((s) => [s, (sel.entry(s).dependsOn || []).filter((d) => !d.startsWith('#'))]));
+  const ready = [], waiting = [], skipped = [], merged = [], running = [];
+  for (const slug of sel.selected) {
+    const e = sel.entry(slug);
+    const st = stateOf(slug);
+    if (st.kind === 'merged') { merged.push(slug); continue; }
+    if (st.kind === 'running' || st.kind === 'open') { running.push({ slug, why: st.why }); continue; }
+    if (e.why) { skipped.push({ slug, why: e.why }); continue; }
+    if (e.dependsOn == null) { skipped.push({ slug, why: 'no Depends on field' }); continue; }
+    const cycle = dependencyCycle(graph, slug);
+    const at = cycle ? cycle.indexOf(slug) : -1;
+    if (at >= 0) { skipped.push({ slug, why: `dependency cycle: ${[...cycle.slice(at, -1), ...cycle.slice(0, at), slug].join(' → ')}` }); continue; }
+    const unmet = e.dependsOn.map((d) => (d.startsWith('#') || !known.has(d) ? `depends on ${d} (no spec yet)`
+      : stateOf(d).kind === 'merged' ? null : `depends on ${d} (${stateOf(d).why})`)).find(Boolean);
+    if (unmet) { waiting.push({ slug, why: unmet }); continue; }
+    const groups = groupsOf(e);
+    const taken = groups.find((g) => busy.has(g));
+    if (taken) { waiting.push({ slug, why: `serial group ${taken} busy with ${busy.get(taken)}` }); continue; }
+    if (slots <= 0) { waiting.push({ slug, why: `parallel limit ${parallel}` }); continue; }
+    slots--;
+    for (const g of groups) busy.set(g, slug);
+    ready.push({ slug, title: specTitle(e.specText) });
+  }
+  const text = [
+    ...ready.map((x) => `ready ${x.slug}${x.title ? `: ${x.title}` : ''}`),
+    ...running.map((x) => `running ${x.slug}: ${x.why}`),
+    ...waiting.map((x) => `waiting ${x.slug}: ${x.why}`),
+    ...skipped.map((x) => `skipped ${x.slug}: ${x.why}`),
+    ...merged.map((s) => `merged ${s}`),
+  ].join('\n');
+  return { ready, waiting, skipped, merged, running, text, ...(sel.id.warning ? { warnings: [sel.id.warning] } : {}) };
 }
 
 // ---------- stack profile ----------
@@ -3082,52 +3280,61 @@ function cleanup() {
   const dirOf = path.join(root, WORKTREES);
   const removed = [], kept = [], notes = [];
   for (const wt of worktreeList().filter((w) => path.dirname(w.path) === realpath(dirOf))) {
-    const slug = path.basename(wt.path);
-    const keep = (why) => kept.push({ slug, why });
-    const branch = `feature/${slug}`;
-    if (!SLUG.test(slug)) { keep('folder name is not a valid slug'); continue; }
-    if (wt.branch !== branch) { keep(wt.branch ? `on branch ${wt.branch}, not ${branch}` : 'detached HEAD'); continue; }
-    const prs = gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state,url,headRefOid', '--limit', '20');
-    if (prs.code !== 0) return { skipped: `gh: ${(prs.err || prs.out).split('\n')[0]}`, removed, kept, notes };
-    let list;
-    try { list = JSON.parse(prs.out || '[]'); } catch { return { skipped: 'gh returned no JSON', removed, kept, notes }; }
-    const open = list.find((p) => p.state === 'OPEN');
-    if (open) { keep(`PR #${open.number} is open`); continue; }
-    const tip = gitOut('rev-parse', `refs/heads/${branch}`);
-    const merged = list.find((p) => p.state === 'MERGED' && p.headRefOid === tip);
-    if (!merged) {
-      const any = list.find((p) => p.state === 'MERGED');
-      keep(any ? `${branch} has commits after the merged PR #${any.number}` : list.length ? `PR #${list[0].number} is ${list[0].state.toLowerCase()}, not merged` : 'no PR');
-      continue;
-    }
-    const run = readRun(slug);
-    const inside = (s) => s.cwd && (realpath(s.cwd) === wt.path || realpath(s.cwd).startsWith(wt.path + path.sep));
-    const own = sessions.filter((s) => inside(s) || (run && run.session && (s.id === run.session || s.sessionId === run.session)));
-    // The PR is merged at this tip, so a background session that only waits (it ended its turn with a question an
-    // earlier or later run answered) has nothing left to do: it goes with the worktree. What keeps it: a session
-    // that works, an interactive one the user has open here, a state this code does not know, and the session of a
-    // run that is not done (a new run on this branch that waits for an answer before its first commit).
-    const current = run && run.status !== 'done' ? findSession(sessions, run, wt.path) : null;
-    const leftover = (s) => s.kind === 'background' && ['blocked', 'idle'].includes(s.state) && !(current && current.id === s.id);
-    const active = own.find((s) => !ENDED.includes(s.state) && !leftover(s));
-    if (active) { keep(`session ${attachRef(sessions, active)} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\``); continue; }
-    const du = exec('du', ['-sk', wt.path]);
-    const freedMb = du.code === 0 ? Math.round(parseInt(du.out, 10) / 1024) : null;
-    const rm = git('worktree', 'remove', wt.path);
-    if (rm.code !== 0) { keep(`git worktree remove refused: ${(rm.err || rm.out).split('\n')[0]}`); continue; }
-    for (const s of own.filter((x) => x.kind === 'background')) {
-      const r = exec(claudeBin(), ['rm', s.id]);
-      if (r.code !== 0) notes.push(`${slug}: claude rm ${s.id} failed: ${(r.err || r.out).split('\n')[0]}`);
-    }
-    try { fs.rmSync(runFile(slug), { force: true }); } catch (e) { notes.push(`${slug}: run file not deleted: ${e.message}`); }
-    // -D: `merged` proved the PR is merged at exactly this tip, so every commit is on GitHub. `-d` would refuse a
-    // squash or rebase merge, whose tip is not in the base branch.
-    const bd = git('branch', '-D', branch);
-    if (bd.code !== 0) notes.push(`${slug}: ${branch} not deleted: ${(bd.err || bd.out).split('\n')[0]}`);
-    removed.push({ slug, pr: merged.url || `#${merged.number}`, freedMb, sessions: own.filter((x) => x.kind === 'background').map((x) => x.id), branchDeleted: bd.code === 0 });
+    const r = cleanupWorktree(wt, sessions, notes);
+    if (r.skipped) return { skipped: r.skipped, removed, kept, notes };
+    if (r.kept) kept.push({ slug: path.basename(wt.path), why: r.kept });
+    else removed.push(r.removed);
   }
   git('worktree', 'prune');
   return { removed, kept, notes };
+}
+
+/**
+ * cleanup for one worktree {path, branch} of .claude/worktrees/: {removed: {slug, pr, freedMb, sessions,
+ * branchDeleted}}, {kept: why}, or {skipped: why} when gh fails. Notes about what could not be tidied go to `notes`.
+ */
+function cleanupWorktree(wt, sessions, notes) {
+  const slug = path.basename(wt.path);
+  const branch = `feature/${slug}`;
+  if (!SLUG.test(slug)) return { kept: 'folder name is not a valid slug' };
+  if (wt.branch !== branch) return { kept: wt.branch ? `on branch ${wt.branch}, not ${branch}` : 'detached HEAD' };
+  const prs = gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state,url,headRefOid', '--limit', '20');
+  if (prs.code !== 0) return { skipped: `gh: ${(prs.err || prs.out).split('\n')[0]}` };
+  let list;
+  try { list = JSON.parse(prs.out || '[]'); } catch { return { skipped: 'gh returned no JSON' }; }
+  const open = list.find((p) => p.state === 'OPEN');
+  if (open) return { kept: `PR #${open.number} is open` };
+  const tip = gitOut('rev-parse', `refs/heads/${branch}`);
+  const merged = list.find((p) => p.state === 'MERGED' && p.headRefOid === tip);
+  if (!merged) {
+    const any = list.find((p) => p.state === 'MERGED');
+    return { kept: any ? `${branch} has commits after the merged PR #${any.number}` : list.length ? `PR #${list[0].number} is ${list[0].state.toLowerCase()}, not merged` : 'no PR' };
+  }
+  const run = readRun(slug);
+  const inside = (s) => s.cwd && (realpath(s.cwd) === wt.path || realpath(s.cwd).startsWith(wt.path + path.sep));
+  const own = sessions.filter((s) => inside(s) || (run && run.session && (s.id === run.session || s.sessionId === run.session)));
+  // The PR is merged at this tip, so a background session that only waits (it ended its turn with a question an
+  // earlier or later run answered) has nothing left to do: it goes with the worktree. What keeps it: a session
+  // that works, an interactive one the user has open here, a state this code does not know, and the session of a
+  // run that is not done (a new run on this branch that waits for an answer before its first commit).
+  const current = run && run.status !== 'done' ? findSession(sessions, run, wt.path) : null;
+  const leftover = (s) => s.kind === 'background' && ['blocked', 'idle'].includes(s.state) && !(current && current.id === s.id);
+  const active = own.find((s) => !ENDED.includes(s.state) && !leftover(s));
+  if (active) return { kept: `session ${attachRef(sessions, active)} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\`` };
+  const du = exec('du', ['-sk', wt.path]);
+  const freedMb = du.code === 0 ? Math.round(parseInt(du.out, 10) / 1024) : null;
+  const rm = git('worktree', 'remove', wt.path);
+  if (rm.code !== 0) return { kept: `git worktree remove refused: ${(rm.err || rm.out).split('\n')[0]}` };
+  for (const s of own.filter((x) => x.kind === 'background')) {
+    const r = exec(claudeBin(), ['rm', s.id]);
+    if (r.code !== 0) notes.push(`${slug}: claude rm ${s.id} failed: ${(r.err || r.out).split('\n')[0]}`);
+  }
+  try { fs.rmSync(runFile(slug), { force: true }); } catch (e) { notes.push(`${slug}: run file not deleted: ${e.message}`); }
+  // -D: `merged` proved the PR is merged at exactly this tip, so every commit is on GitHub. `-d` would refuse a
+  // squash or rebase merge, whose tip is not in the base branch.
+  const bd = git('branch', '-D', branch);
+  if (bd.code !== 0) notes.push(`${slug}: ${branch} not deleted: ${(bd.err || bd.out).split('\n')[0]}`);
+  return { removed: { slug, pr: merged.url || `#${merged.number}`, freedMb, sessions: own.filter((x) => x.kind === 'background').map((x) => x.id), branchDeleted: bd.code === 0 } };
 }
 
 // ---------- dev ports ----------
@@ -3308,7 +3515,7 @@ function simplifySpec(inp) {
     ].join('\n'));
     const spec = [
       `# Simplify ${area}${part}`, '',
-      '- Source: tdd-flow simplify-codebase', `- Slug: ${slug}`, '- Status: draft', `- Date: ${date}`, '',
+      '- Source: tdd-flow simplify-codebase', `- Slug: ${slug}`, '- Status: draft', '- Depends on: none', `- Date: ${date}`, '',
       '## Goal', '',
       `Remove unneeded code in \`${area}\` without changing behaviour: ${chunk.length} refactoring(s) found by the simplifier and confirmed by a second reviewer.`, '',
       '## Context', '',
@@ -3996,10 +4203,169 @@ function githubPlan(inp) {
   };
 }
 
+const PERMIT_FILE = () => path.join(commonDir(), 'tdd-flow', 'merge-permit.json');
+const originUrl = () => gitOut('remote', 'get-url', 'origin').trim();
+
+/**
+ * The merge permit of the current repo: {repo, branches, expires}, or null when there is none, it is expired, or it was
+ * written for another origin URL. `merge-pr` and git-guard merge only with a valid permit.
+ */
+function readPermit() {
+  const repoUrl = originUrl();
+  if (!repoUrl) return null;
+  let permit;
+  try { permit = JSON.parse(fs.readFileSync(PERMIT_FILE(), 'utf8')); } catch { return null; }
+  if (!permit || permit.repo !== repoUrl || !Array.isArray(permit.branches) || !(Date.parse(permit.expires) > Date.now())) return null;
+  return permit;
+}
+
+/**
+ * merge-permit {slugs: [...]} or {revoke: true}: lets one autopilot run merge the `feature/<slug>` PRs of its plan for
+ * 24 hours (<git common dir>/tdd-flow/merge-permit.json, replaces an older one). `revoke` deletes it.
+ * Output: {file, branches, expires}, or {file, revoked: true}.
+ */
+function mergePermit(inp) {
+  const file = PERMIT_FILE();
+  if (inp.revoke) { fs.rmSync(file, { force: true }); return { file, revoked: true }; }
+  if (!Array.isArray(inp.slugs) || !inp.slugs.length || !inp.slugs.every((s) => typeof s === 'string')) throw new Error('slugs must be a non-empty array of slugs');
+  const repoUrl = originUrl();
+  if (!repoUrl) throw new Error('no origin remote: a merge permit is tied to the origin URL, add one with git remote add origin <url>');
+  const branches = inp.slugs.map((s) => `feature/${checkSlug(s)}`);
+  const expires = new Date(Date.now() + 24 * 3600e3).toISOString();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ repo: repoUrl, branches, expires }, null, 2) + '\n');
+  return { file, branches, expires };
+}
+
+/**
+ * merge-pr {slug, rerunFailed?, callSeconds?}: merges the PR of a finished autopilot run when a merge permit lists its
+ * branch. Steps, in order, each stopping with its name: permit, run (done, with a prUrl), pr (open), sync (sync-base in
+ * the spec's worktree; new commits are pushed and CI waited for), checks (polled like ci-watch; no checks count as
+ * green only after NO_CHECKS_GRACE_MS for this head; the PR must show the worktree's HEAD), merge (squash, branch
+ * deleted, only at the head that was checked), base (fast-forward of the local
+ * base branch in the main checkout), cleanup (this spec's worktree). A PR that is already merged (also with its run
+ * file gone) goes on from base, so a repeated call finishes an interrupted one.
+ * rerunFailed: before checks, reruns the failed workflow runs of the head commit, once per run (`mergeRetried` in the
+ * run file); red checks that completed before the rerun count as pending until the grace has passed. Red checks write
+ * `mergeBlocked` into the run file.
+ * Output: {slug, pr, merged, step?, reason?, unblocked: [specs ready now that waited on this one]}; `again: true` while
+ * CI or sync-base's generate command still runs (the identical call resumes).
+ */
+async function mergePr(inp) {
+  const slug = checkSlug(inp.slug);
+  const root = mainRoot();
+  const branch = `feature/${slug}`;
+  let run = readRun(slug);
+  const pr = (run && run.prUrl) || '';
+  const stop = (step, reason, extra = {}) => ({ slug, pr, merged: false, step, reason, unblocked: [], ...extra });
+  const permit = readPermit();
+  if (!permit || !permit.branches.includes(branch)) return stop('permit', `no valid merge permit lists ${branch} (autopilot --merge writes one for its plan, valid 24 h)`);
+  if (!run) {
+    // Cleanup deletes the run file: a merged PR of the branch means an earlier call merged it.
+    const l = gh('pr', 'list', '--head', branch, '--state', 'merged', '--json', 'url,state', '--limit', '1');
+    const done = l.code === 0 && JSON.parse(l.out || '[]').find((x) => x.state === 'MERGED');
+    return done ? afterMerge(slug, done.url, [], root) : stop('run', 'no run recorded');
+  }
+  if (run.status !== 'done' || !pr) return stop('run', run.status !== 'done' ? `the run is ${run.status}, not done` : 'the run recorded no PR');
+  const view = gh('pr', 'view', pr, '--json', 'state,headRefOid');
+  if (view.code !== 0) return stop('pr', ghError('gh pr view', view));
+  const p = JSON.parse(view.out);
+  if (p.state === 'MERGED') return afterMerge(slug, pr, run.waitingOnThis || [], root);
+  if (p.state !== 'OPEN') return stop('pr', `the PR is ${String(p.state).toLowerCase()}, not open`);
+
+  const wt = path.join(root, WORKTREES, slug);
+  let sync;
+  try { process.chdir(wt); sync = await syncBase({}); } catch (e) { sync = { reason: e.message }; } finally { process.chdir(root); }
+  if (sync.again) return stop('sync', `sync-base's generate command still runs (${sync.elapsedS} s)`, { again: true });
+  if (sync.reason) return stop('sync', sync.reason);
+  if (sync.merged || sync.regenerated.length) {
+    const push = exec('git', ['push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`], undefined, false, wt);
+    if (push.code !== 0) return stop('sync', `git push of ${branch} failed: ${(push.err || push.out).split('\n')[0]}`);
+    return stop('sync', `${sync.merged ? `merged ${sync.base}` : `regenerated ${sync.regenerated.join(', ')}`} and pushed: CI runs again`, { again: true });
+  }
+
+  // GitHub may still show the head before a push: its green checks would pass a head CI never ran on.
+  const head = exec('git', ['rev-parse', 'HEAD'], undefined, false, wt).out;
+  if (head && p.headRefOid !== head) return stop('checks', `the PR shows ${String(p.headRefOid).slice(0, 7)}, ${branch} is at ${head.slice(0, 7)}: waiting for GitHub to show the push`, { again: true });
+  const save = (fields) => { run = { ...readRun(slug), ...fields }; writeRun(slug, run); };
+  // The no-checks grace counts from the first call that saw this head (CI registers the checks of a push late).
+  if (!run.checksSince || run.checksSince.sha !== p.headRefOid) save({ checksSince: { sha: p.headRefOid, at: new Date().toISOString() } });
+  const retried = Boolean(run.mergeRetried);
+  // The one rerun of the head's failed workflow runs: a stop result, or null when no run of the head failed.
+  const rerun = () => {
+    const runs = commitRuns(p.headRefOid);
+    if (runs.error) return stop('checks', runs.error);
+    const failed = runs.checks.filter((c) => c.bucket === 'fail');
+    for (const c of failed) {
+      const r = gh('run', 'rerun', String(c.id), '--failed');
+      if (r.code !== 0) return stop('checks', ghError(`gh run rerun ${c.id}`, r));
+    }
+    if (!failed.length) return null;
+    save({ mergeRetried: true, rerunAt: new Date().toISOString() });
+    return stop('checks', `reran the failed jobs of ${failed.map((c) => c.name).join(', ')}`, { again: true });
+  };
+  if (inp.rerunFailed && !retried) { const r = rerun(); if (r) return r; }
+  // Until the rerun shows up, GitHub still lists the old red result: pending, up to the grace.
+  const rerunAt = Date.parse(run.rerunAt);
+  const stale = (c) => ['fail', 'cancel'].includes(c.bucket) && Date.parse(c.completedAt) < rerunAt && Date.now() - rerunAt < NO_CHECKS_GRACE_MS;
+  const snap = () => { const s = prChecks(pr); return s.error ? s : { checks: s.checks.map((c) => (stale(c) ? { ...c, bucket: 'pending' } : c)) }; };
+  const callEnd = Date.now() + (inp.callSeconds ? inp.callSeconds * 1000 : CALL_MS);
+  const w = await pollChecks(snap, Date.parse(run.checksSince.at), callEnd);
+  if (w.error) return stop('checks', w.error);
+  const named = (buckets) => w.checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name);
+  if (w.again) return stop('checks', w.checks.length ? `CI pending: ${named(['pending']).join(', ')}` : 'no checks reported yet', { again: true });
+  if (w.status === 'failed') {
+    // CI went red during this call (e.g. after a fixer push, when the head was still pending at the start).
+    if (inp.rerunFailed && !retried) { const r = rerun(); if (r) return r; }
+    const reason = `failed checks: ${named(['fail', 'cancel']).join(', ')}${inp.rerunFailed && retried ? ' (the failed jobs were already retried once)' : ''}`;
+    save({ mergeBlocked: reason });
+    return stop('checks', reason);
+  }
+
+  // Taken now and kept in the run file, so a call that resumes after the merge still knows who waited.
+  let waitingOnThis = [];
+  try {
+    waitingOnThis = queue({}).waiting.filter((x) => x.why.startsWith(`depends on ${slug} (`) || x.why.endsWith(` busy with ${slug}`)).map((x) => x.slug);
+  } catch { /* unblocked stays empty; the autopilot's next queue call starts them anyway */ }
+  save({ waitingOnThis });
+  // --match-head-commit: GitHub refuses the merge when a push came after the checks were read.
+  const m = gh('pr', 'merge', branch, '--squash', '--delete-branch', '--match-head-commit', p.headRefOid);
+  if (m.code !== 0) {
+    // gh exits non-zero also when only the local branch could not be deleted (it is checked out in the worktree).
+    const after = gh('pr', 'view', pr, '--json', 'state');
+    if (!(after.code === 0 && JSON.parse(after.out).state === 'MERGED')) return stop('merge', ghError('gh pr merge', m));
+  }
+  return afterMerge(slug, pr, waitingOnThis, root);
+}
+
+/** merge-pr's steps after the merge: base (fast-forward only), cleanup of this spec's worktree, the specs it unblocked. */
+function afterMerge(slug, pr, waitingOnThis, root) {
+  const done = (step, reason) => ({ slug, pr, merged: true, step, reason, unblocked: [] });
+  const base = baseBranch();
+  const onBase = gitOut('branch', '--show-current') === base;
+  // Fast-forward only: `fetch origin base:base` refuses a non-fast-forward, `merge --ff-only` too.
+  let ff = git('fetch', '--quiet', 'origin', onBase ? base : `${base}:${base}`);
+  if (ff.code === 0 && onBase) ff = git('merge', '--ff-only', '--quiet', `origin/${base}`);
+  if (ff.code !== 0) return done('base', `fast-forward of ${base} failed: ${(ff.err || ff.out).split('\n')[0]}`);
+  const sessions = claudeSessions(true);
+  if (!sessions) return done('cleanup', 'claude agents is not available, so running sessions cannot be checked');
+  const entry = worktreeList().find((w) => w.path === realpath(path.join(root, WORKTREES, slug)));
+  const notes = [];
+  if (entry) {
+    const c = cleanupWorktree(entry, sessions, notes);
+    git('worktree', 'prune');
+    if (!c.removed) return done('cleanup', c.kept || c.skipped);
+  }
+  const extra = notes.length ? { notes } : {};
+  let ready;
+  try { ready = queue({}).ready.map((x) => x.slug); } catch (e) { return { slug, pr, merged: true, reason: `merged, but queue failed: ${e.message}`, unblocked: [], ...extra }; }
+  return { slug, pr, merged: true, unblocked: waitingOnThis.filter((s) => ready.includes(s)), ...extra };
+}
+
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
-  'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
+  'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
 async function main(argv) {
@@ -4064,4 +4430,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, compact, kebab, onMergeSummary, taskLine, setSpecStatus, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
+module.exports = { main, shapeOf, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, readPermit, mergePermit, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
