@@ -216,7 +216,13 @@ None → skip. Otherwise record them once:
    - `merged`, `regenerated` or `unioned` → note it for the PR body (**Test plan**).
 
    Then check the numbers of the files this branch adds to a sequence the tool applies in order (database migrations): `git diff --name-only --diff-filter=A origin/<base>...HEAD -- <the migrations folder>`. Each must be numbered above every file of that sequence on `origin/<base>`, and the branch leaves no gap below its own files for another spec. If not, renumber this branch's own files in their order (`git mv`; never a file that is already on `<base>`): with timestamp versions to the current time (`date -u +%Y%m%d%H%M%S`, one second apart), so a fresh database and an existing one apply them in the same order; with counting versions to the next free numbers. Then update what names them in this branch (tests, docs, this spec's text), run `tdd-flow suite` (pass `{}`) and commit `fix(<slug>): renumber migrations after <base>`. Another spec that names one of these numbers is corrected as **An engineering fact in another spec** says. Note the renumbering for the PR body (**Test plan**).
-4. If step 3 found an e2e suite, run `tdd-flow suite` with `{"e2e": true}` again, the same way (after the fix round and the merge; an unchanged tree is a cache hit). `pass: false` → report blocked: "e2e tests fail after the fix round: <failing tests from `summary`>". No second fix round, and no push of a red branch.
+4. Run the full suite once before the push, from the worktree root, with the Bash tool and `timeout: 600000`:
+   ```bash
+   tdd-flow test -- '<test command (all)>'
+   ```
+   Put in the exact text of `test command (all)` from `.tdd-flow/stack.md`, as one argument: the push-gate looks up this command's cached pass by that text, so with a pass here it skips the suite instead of running it within its 540 s budget (the task commits ran only the changed `test area`s). Write a `'` inside the command as `'\''`. It prints `RUNNING` (exit 3) while the run goes on: run the identical command again until it prints PASS or FAIL. FAIL → report blocked: "the full suite fails after the merge of `<base>`: <the failing tests from the output>". No new fix round, and no push of a red branch.
+
+   If step 3 found an e2e suite, run `tdd-flow suite` with `{"e2e": true}` again, the same way (after the fix round and the merge; an unchanged tree is a cache hit). `pass: false` → report blocked: "e2e tests fail after the fix round: <failing tests from `summary`>". No second fix round, and no push of a red branch.
 5. `git push -u origin feature/<slug>`. The push-gate hook runs the type check, lint, tests and a secret scan first, after a merge on the merged code. If it blocks the push, report blocked with the gate's message. Never bypass it (`--no-verify`, `TDD_FLOW_PUSH_GATE=off`).
 6. With no open PR: `gh pr create --base <base> --head feature/<slug> --title "<type>(<slug>): <spec title>" --body-file <file>`. The spec title is its first `# ` heading. A spec without one takes the issue title (`gh issue view <n> --json title`) when `Source:` names an issue, else the first sentence of `## Goal`. `<type>` is `refactor` for a spec with `Source: tdd-flow simplify-codebase`, otherwise `feat`. (write the body to a file in the scratchpad or a temp directory). Body:
    - **Summary**: the spec's goal, with a link to the source issue if `spec.md` has `Source:` with an issue
@@ -232,7 +238,7 @@ None → skip. Otherwise record them once:
    - **Changes to other specs**: each engineering fact you corrected in another spec (its slug and Q id, the fact, the commit) and each note you left for a spec that is being built, if any
    - **Notes received**: every note read in step 1, word for word, and what you did about each, if any
    - **Session use**: the line printed by `node "${CLAUDE_PLUGIN_ROOT}/skills/review-run/scripts/transcript.cjs" cost <this session's transcript file>` (find the file with `transcript.cjs locate <slug>`; take the newest transcript). It gives shares of tokens, not money. Leave the section out if the command fails
-   - **Test plan**: the test command from `.tdd-flow/stack.md`, that the push-gate ran it before the push, the e2e command and its result (step 3 and step 5) if there is one, and whether `sync-base` merged `<base>` or regenerated files
+   - **Test plan**: the test command from `.tdd-flow/stack.md`, that it passed after the merge of `<base>` (step 4) and the push-gate checked the pushed commit, the e2e command and its result (step 3 and step 5) if there is one, and whether `sync-base` merged `<base>` or regenerated files
    - the attribution line your instructions give for PR descriptions
 7. Read the URL that `gh pr create` printed (or `gh pr view --json url`).
 

@@ -321,14 +321,17 @@ function testAreas() {
   return out;
 }
 
-// Files a branch changes that no suite tests: tdd-flow's own notes and Markdown documents (CHANGELOG, README, docs).
-const SUITE_NEUTRAL = (p) => p.startsWith('.tdd-flow/') || /\.md$/i.test(p);
+// Files a branch changes that no suite tests: tdd-flow's own notes, and Markdown documents (CHANGELOG, README, docs)
+// outside every test area. Markdown inside an area counts for it: prompts, plugin and docs-site repos test it.
+const SUITE_NEUTRAL = (p, areas) => p.startsWith('.tdd-flow/') || (/\.md$/i.test(p) && !areas.some((a) => p.startsWith(a.prefix)));
 
 /**
  * The suite for what this branch changes: `test command (all)`, or, when stack.md lists `test area` lines and every
- * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands joined with &&. Changed = the
- * diff from the merge base with the base branch (commits and working tree) plus untracked files. A file outside every
- * area, a failing git call or no area touched falls back to the full suite. Output: {command, areas, reason}.
+ * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands, each in a subshell and joined
+ * with && (one area keeps its command text, so its cached pass stays valid). Changed = the diff from the merge base
+ * with the base branch (commits and working tree; a rename counts as delete + add, so a moved file runs both areas)
+ * plus untracked files. A file outside every area, a failing git call or no area touched falls back to the full
+ * suite. Output: {command, areas, reason}.
  */
 function suiteCommand(stack) {
   const all = stack && !none(stack.testAll) ? stack.testAll : '';
@@ -338,16 +341,17 @@ function suiteCommand(stack) {
   const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
   const mb = ref ? gitOut('merge-base', 'HEAD', ref) : '';
   if (!mb) return { command: all, areas: [], reason: `no merge base with ${base}` };
-  const diff = git('diff', '--name-only', '-z', mb);
+  const diff = git('diff', '--name-only', '--no-renames', '-z', mb);
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
   if (diff.code !== 0 || untracked.code !== 0) return { command: all, areas: [], reason: 'git diff failed' };
-  const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f));
+  const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f, areas));
   const outside = files.find((f) => !areas.some((a) => f.startsWith(a.prefix)));
   if (outside) return { command: all, areas: [], reason: `${outside} is outside every test area` };
   const hit = areas.filter((a) => files.some((f) => f.startsWith(a.prefix)));
   if (!hit.length) return { command: all, areas: [], reason: 'no test area changed' };
   if (hit.length === areas.length) return { command: all, areas: hit.map((a) => a.prefix), reason: 'every test area changed' };
-  return { command: hit.map((a) => a.command).join(' && '), areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
+  const command = hit.length === 1 ? hit[0].command : hit.map((a) => `(${a.command})`).join(' && ');
+  return { command, areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
 }
 
 function baseBranch() {
@@ -983,9 +987,10 @@ async function commit(inp) {
     const scoped = suiteCommand(stack);
     if (scoped.command) {
       const t = await runTestsTwice(scoped.command);
+      const which = scoped.command === stack.testAll ? 'the full test suite' : `the test suite of ${scoped.areas.join(', ')}`;
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
-      if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `the full test suite (\`${t.command}\`) is still running` };
-      if (!t.pass) return { committed: false, ticked, reason: `full test suite failed (\`${t.command}\`):\n${t.summary}` };
+      if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `${which} (\`${t.command}\`) is still running` };
+      if (!t.pass) return { committed: false, ticked, reason: `${which} failed (\`${t.command}\`):\n${t.summary}` };
     }
   }
   // Tracked files are staged (changes and deletions). Untracked ones only if they exist and are not ignored. A new
@@ -3378,7 +3383,8 @@ function releaseE2eTurn(me) {
 }
 
 /**
- * The full suite from stack.md, run here so a workflow need not trust an agent's report. ran = false: no test command.
+ * The suite from stack.md (the test areas the branch changes, else `test command (all)`; see suiteCommand), run here
+ * so a workflow need not trust an agent's report. ran = false: no test command. `areas`: the areas a scoped run covered.
  * Input: {phase?, e2e?} - tdd-implement passes "REVIEW" (it runs this before each review round), written before the run.
  * e2e: true runs `test command (e2e)` instead (implement-spec, before the push: too slow for the push-gate).
  * One e2e run per repo at a time (`waiting` with `again` while another worktree's runs), unless stack.md says

@@ -267,6 +267,50 @@ test('suite and test run only the test areas the branch changes, and the full su
   assert.strictEqual(suite().command, 'node -e 0 && node -e 1');
 });
 
+/** A repo with three test areas a/, b/, c/ (commands given) on a feature branch, a/ and b/ holding one committed file. */
+function areaRepo(cmdA, cmdB) {
+  const r = repo();
+  r.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\n' +
+    `- test area (a/): \`${cmdA}\`\n- test area (b/): \`${cmdB}\`\n- test area (c/): \`node -e 2\`\ndefault branch: main\n`);
+  r.write('a/x.ts', 'x\n');
+  r.write('b/y.ts', 'y\n');
+  r.g('add', 'a', 'b');
+  r.g('commit', '-qm', 'areas');
+  r.g('switch', '-q', '-c', 'feature/x');
+  r.suite = () => run(r.dir, 'suite', {}).result;
+  return r;
+}
+
+test('suite runs each changed area in its own subshell: one failing area fails the suite, cd in one does not move the next', () => {
+  const red = areaRepo('false', 'echo x || true');
+  red.write('a/x.ts', 'x2\n');
+  red.write('b/y.ts', 'y2\n');
+  const r = red.suite();
+  assert.deepStrictEqual([r.command, r.pass], ['(false) && (echo x || true)', false]);
+  const cd = areaRepo('cd a && ls x.ts', 'cd b && ls y.ts');
+  cd.write('a/x.ts', 'x2\n');
+  cd.write('b/y.ts', 'y2\n');
+  assert.strictEqual(cd.suite().pass, true);
+  // One area keeps its command text unchanged (cached passes stay valid).
+  cd.write('b/y.ts', 'y\n');
+  assert.strictEqual(cd.suite().command, 'cd a && ls x.ts');
+});
+
+test('suite runs both areas of a file moved from one area to another', () => {
+  const { g, suite } = areaRepo('node -e 0', 'node -e 1');
+  g('mv', 'a/x.ts', 'b/x.ts');
+  assert.deepStrictEqual(suite().areas, ['a/', 'b/']);
+});
+
+test('suite counts a Markdown file inside an area; outside every area Markdown and .tdd-flow/ stay neutral', () => {
+  const { write, suite } = areaRepo('node -e 0', 'node -e 1');
+  write('a/README.md', 'doc\n');
+  write('b/y.ts', 'y2\n');
+  write('NOTES.md', 'n\n');
+  write('.tdd-flow/notes.txt', 'n\n');
+  assert.deepStrictEqual(suite().areas, ['a/', 'b/']);
+});
+
 test('suite runs a red suite once more: a pass is kept as flaky, a second failure counts, and it is not run a third time', () => {
   const { dir, write } = repo();
   const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-flaky-')), 'runs');
