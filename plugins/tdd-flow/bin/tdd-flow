@@ -1012,17 +1012,38 @@ async function commit(inp) {
     const untracked = z('ls-files', '--others', '--exclude-standard', '-z').filter((p) => p !== STATE && !listed.includes(p));
     // A secret-looking new file (.env.local) is never pulled in: the secret check would block a task that never touched it.
     const near0 = untracked.filter((p) => dirs.has(path.posix.dirname(p)) && bookkeepingOk(p) && !SECRET_FILE.test(p));
-    // A new file in a new directory (a test helper, a fixture) is taken when a file of this commit names it: its file
-    // name, or its name without the extension as a word of 4+ characters, as leftOut does before the push.
-    const texts = [...new Set([...listed, ...changed, ...near0])].filter((f) => fs.existsSync(f) && !f.startsWith('.tdd-flow/'))
-      .map((f) => { try { const b = fs.readFileSync(f); return b.length < 2000000 && !b.includes(0) ? b.toString('utf8') : ''; } catch { return ''; } });
-    const namedHere = (f) => {
-      const name = path.posix.basename(f);
-      const stem = name.replace(/\.[^.]+$/, '');
-      const word = stem.length >= 4 && stem !== name ? new RegExp(`(^|[^\\w])${esc(stem)}([^\\w]|$)`) : null;
-      return texts.some((t) => t.includes(name) || (word && word.test(t)));
+    // A new file in a new directory (a test helper, a fixture, a unit test) is taken only when a path points to it.
+    // The commit files are `listed` + `changed` (every changed tracked file) + the new files taken above. Taken when
+    // (a) a quoted string with a `/` in a commit file resolves to the new file, relative to that file's directory or the
+    // repo root, extension ignored; (b) its last two segments equal the new file's `dir/name` (an alias such as
+    // `@/test/helpers/makeTenant`), but not when that name is `index`; (c) the new file itself points by such a path
+    // to a commit file (a new unit test that imports the changed module). A word or a file name alone is no evidence.
+    const commitFiles = [...new Set([...listed, ...changed, ...near0])].filter((f) => !f.startsWith('.tdd-flow/'));
+    const noExt = (p) => p.replace(/\/+$/, '').replace(/\.[^./]+$/, '');
+    const refs = new Map();
+    const pathRefs = (f) => {
+      if (!refs.has(f)) {
+        let text = '';
+        try { const b = fs.readFileSync(f); if (b.length < 2000000 && !b.includes(0)) text = b.toString('utf8'); } catch { /* deleted */ }
+        refs.set(f, [...text.matchAll(/(['"`])([\w@~#.+\-/]*\/[\w@~#.+\-/]*)\1/g)].map((m) => m[2]));
+      }
+      return refs.get(f);
     };
-    const near = [...near0, ...untracked.filter((p) => !near0.includes(p) && bookkeepingOk(p) && !SECRET_FILE.test(p) && !p.startsWith('.tdd-flow/') && namedHere(p))];
+    const pointsTo = (from, to) => {
+      const target = noExt(to);
+      const [dir2, name2] = target.split('/').slice(-2);
+      // The path is tried as written and without its extension: `./users/users.service` names `users.service.ts`,
+      // `./helpers/foo.js` names `foo.ts`.
+      const forms = (ref) => { const raw = ref.replace(/^\/+|\/+$/g, ''); return [...new Set([raw, noExt(raw)])]; };
+      return pathRefs(from).some((ref) => forms(ref).some((r) => {
+        const hits = [path.posix.dirname(from), '.'].map((base) => path.posix.normalize(path.posix.join(base, r)));
+        if (hits.some((h) => h === target || `${h}/index` === target)) return true;
+        const [d, n] = r.split('/').slice(-2);
+        return name2 !== 'index' && target.includes('/') && d === dir2 && n === name2;
+      }));
+    };
+    const near = [...near0, ...untracked.filter((p) => !near0.includes(p) && bookkeepingOk(p) && !SECRET_FILE.test(p) && !p.startsWith('.tdd-flow/')
+      && commitFiles.some((f) => pointsTo(f, p) || pointsTo(p, f)))];
     changes.extraStaged = [...changed.filter((p) => !listed.includes(p)), ...near];
     changes.unstaged = untracked.filter((p) => !near.includes(p));
   }
@@ -3441,8 +3462,10 @@ const LEFT_OUT_MAX = 50;
  * New files no task commit took (a task commit stages new files only in the directories the task touched). Run before
  * the push: a file a tracked file names (its file name, or its name without the extension as a word of 4+ characters:
  * a fixture, a class) is needed by the code, so with {commit: true} these go into one commit; the others are only
- * listed. Secret-looking files and .tdd-flow/ are never taken. More than LEFT_OUT_MAX new files are tool output, not
- * forgotten sources: nothing is committed. Output: {referenced, other, sha?, tooMany?}.
+ * listed. Secret-looking files and .tdd-flow/ are never taken. Before that commit the files get the same secret check
+ * as a task commit: a flagged file is left out and listed in `other` and `withheld` ({path, why}); a gitleaks hit that
+ * no file can be tied to leaves everything out (`reason`). More than LEFT_OUT_MAX new files are tool output, not
+ * forgotten sources: nothing is committed. Output: {referenced (committed), other, sha?, withheld?, reason?, tooMany?}.
  */
 function leftOut(inp) {
   const z = (...a) => exec('git', a, undefined, true).out.split('\0').filter(Boolean);
@@ -3454,15 +3477,25 @@ function leftOut(inp) {
     const stem = name.replace(/\.[^.]+$/, '');
     return named(name) || (stem.length >= 4 && stem !== name && named(stem));
   };
-  const referenced = files.filter(isReferenced);
-  const res = { referenced, other: files.filter((p) => !referenced.includes(p)) };
-  if (!inp.commit || !referenced.length) return res;
+  const found = files.filter(isReferenced);
+  const res = { referenced: found, other: files.filter((p) => !found.includes(p)) };
+  if (!inp.commit || !found.length) return res;
   const slug = gitOut('branch', '--show-current').replace(/^feature\//, '');
-  const add = git('add', '--', ...referenced);
+  const add = git('add', '--', ...found);
   if (add.code !== 0) throw new Error(`git add failed: ${add.err || add.out}`);
-  const c = git('commit', '-q', '-m', `chore(${slug}): add files the task commits left out\n\n${referenced.join('\n')}`);
+  // The same secret check as a task commit: a flagged file is unstaged and stays in `other`; a hit no file can be
+  // tied to (gitleaks on all staged changes) leaves everything out.
+  const withheld = riskyStaged(found);
+  const loose = withheld.filter((b) => !found.includes(b.path));
+  const held = loose.length ? found : withheld.map((b) => b.path);
+  if (held.length) git('restore', '--staged', '--', ...held);
+  const referenced = found.filter((p) => !held.includes(p));
+  const out = { referenced, other: files.filter((p) => !referenced.includes(p)), ...(withheld.length ? { withheld } : {}) };
+  if (loose.length) return { ...out, reason: `nothing committed - ${withheld.map((b) => `${b.path}: ${b.why}`).join('; ')}` };
+  if (!referenced.length) return out;
+  const c = git('commit', '-q', '-m', `chore(${slug}): add files the task commits left out\n\n${referenced.join('\n')}`, '--', ...referenced);
   if (c.code !== 0) { git('reset', '-q', '--', ...referenced); throw new Error(`commit of the left-out files failed: ${c.err || c.out}`); }
-  return { ...res, sha: gitOut('rev-parse', '--short', 'HEAD') };
+  return { ...out, sha: gitOut('rev-parse', '--short', 'HEAD') };
 }
 
 // The fixer (agents/fixer.md) gets a block before the user does, but not without end: one attempt per block (the same

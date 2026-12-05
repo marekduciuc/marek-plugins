@@ -26,7 +26,7 @@ To check a commit or a push the guard has to know the repo and the branch. It ca
 
 Such a command is usually harmless, so the guard does not ask the user. It denies the command and tells Claude how to write it in a readable form. The rewritten command is then checked as usual: a feature branch passes, the default branch asks. An unattended session therefore does not wait for the user because of a command the guard could not read.
 
-`env`, `time`, `nice`, `nohup` and `command` only change the environment or the priority, so the guard looks through them and checks the command behind: `env -u CI npm run test:e2e` passes, `env -u CI git commit` on the default branch asks. An option the guard does not know (`env -S`, `env -C`, `command -p`) keeps the wrapper rule, and `command -v git` is a lookup.
+`env`, `time`, `nice`, `nohup`, `command`, `timeout` (and Homebrew's `gtimeout`) and `stdbuf` (`gstdbuf`) only change the environment, the priority, a time limit or the buffering, so the guard looks through them and checks the command behind: `env -u CI npm run test:e2e` passes, `env -u CI git commit` on the default branch asks. An option the guard does not know (`env -S`, `env -C`, `command -p`) keeps the wrapper rule, and `command -v git` is a lookup.
 
 One form is resolved instead of sent back: a variable set to a literal absolute path at the very start of the command.
 

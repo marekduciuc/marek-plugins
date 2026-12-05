@@ -157,6 +157,35 @@ test('env, time, nice, nohup and command are looked through: the command behind 
   ])
 })
 
+test('timeout, gtimeout and stdbuf are looked through: the command behind them is checked', () => {
+  table([
+    ['deny', F, 'timeout 60 git push --force'],
+    ['deny', F, 'timeout -k 5 1m git reset --hard'],
+    ['deny', F, 'timeout -s KILL --preserve-status -f -v 2.5s git push -f'],
+    ['deny', F, 'timeout --signal=TERM --kill-after=5 -k5 10 git push -f'],
+    ['deny', F, 'timeout --signal KILL --kill-after 5 .5 git push -f'],
+    ['deny', F, 'stdbuf --output L git push --force'],
+    ['deny', F, 'gtimeout 10 git push -f'],
+    ['deny', F, 'stdbuf -o0 git push -f'],
+    ['deny', F, 'stdbuf --output=L git push --force'],
+    ['deny', F, 'stdbuf -i 0 -eL git push -f'],
+    ['deny', F, 'gstdbuf -oL git push -f'],
+    ['none', F, 'timeout 60 npm test'],
+    ['none', F, 'stdbuf -oL npm test'],
+    ['none', F, 'timeout --signal INT 30 npm test'],
+    ['none', F, 'timeout --kill-after 5 .5 npm test'],
+    ['none', F, 'stdbuf --output L npm test'],
+    ['ask', M, 'timeout 60 git commit -m x'],
+    // An option or a duration the guard does not know keeps the wrapper rule.
+    ['ask', F, 'timeout --foo 5 git push -f'],
+    ['ask', F, 'timeout 1e3 git push -f'],
+    ['ask', F, 'stdbuf --foo git push -f'],
+    // `timeout 5 cd x` runs cd in a child and does not move the shell.
+    ['ask', M, `timeout 5 cd ${F} && git commit -m x`],
+    ['ask', M, `stdbuf -oL cd ${F} && git commit -m x`],
+  ])
+})
+
 test('a literal absolute path makes the repo known again', () => {
   table([
     ['none', M, `cd "$X" && git -C ${F} commit -m x`],
