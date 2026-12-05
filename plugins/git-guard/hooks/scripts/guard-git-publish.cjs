@@ -33,16 +33,16 @@ function unwrap(tokens) {
     for (;;) {
       const w = tokens[i] || ''
       if (/^(-[fpv]|--foreground|--preserve-status|--verbose|-[sk].+|--signal=.*|--kill-after=.*)$/.test(w)) i++
-      else if (w === '-s' || w === '-k') i += 2
+      else if (/^(-[sk]|--signal|--kill-after)$/.test(w)) i += 2 // the value is the next word
       else break
     }
-    if (!/^\d+(\.\d+)?[smhd]?$/.test(tokens[i] || '')) return null // the DURATION
+    if (!/^(\d+(\.\d*)?|\.\d+)[smhd]?$/.test(tokens[i] || '')) return null // the DURATION
     i++
   } else if (name === 'stdbuf' || name === 'gstdbuf') {
     for (;;) {
       const w = tokens[i] || ''
       if (/^(-[ioe].+|--(input|output|error)=.*)$/.test(w)) i++
-      else if (/^-[ioe]$/.test(w)) i += 2
+      else if (/^(-[ioe]|--(input|output|error))$/.test(w)) i += 2 // the MODE is the next word
       else break
     }
   } else return null
