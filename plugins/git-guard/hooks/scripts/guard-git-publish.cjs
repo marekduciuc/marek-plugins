@@ -7,6 +7,7 @@
 'use strict'
 
 const { execFileSync } = require('child_process')
+const fs = require('fs')
 const path = require('path')
 const os = require('os')
 
@@ -52,7 +53,7 @@ function unwrap(tokens) {
   return tokens.slice(i)
 }
 
-const KEYWORD = /\b(git|gh|mvnw?|gradlew?|npm|pnpm|yarn|npx)\b/
+const KEYWORD = /\b(git|gh|mvnw?|gradlew?|npm|pnpm|yarn|npx|tdd-flow)\b/
 const WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'eval', 'xargs', 'exec', 'env', 'command', 'nohup', 'sudo', 'time', 'nice', 'watch', 'parallel', 'timeout', 'gtimeout', 'stdbuf', 'gstdbuf'])
 const BRANCH_CHANGERS = new Set(['checkout', 'switch', 'worktree', 'stash', 'reset', 'pull', 'update-ref', 'rebase', 'merge', 'symbolic-ref', 'cherry-pick', 'revert', 'am'])
 // Marker segments for the parentheses of a subshell: a `cd` inside `( ... )` ends with it.
@@ -175,6 +176,25 @@ function tokenize(src) {
 function git(dir, args) {
   try {
     return execFileSync('git', ['-C', dir, ...args], { timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).trim()
+  } catch (e) {
+    return null
+  }
+}
+
+/**
+ * Branches a valid merge permit of the repo at `dir` lists, or null. The permit is written by `tdd-flow merge-permit`
+ * to <git common dir>/tdd-flow/merge-permit.json as {repo, branches, expires}; it counts when `repo` is the origin URL
+ * of `dir`, `branches` is an array and `expires` is in the future. Anything unreadable gives null.
+ */
+function permittedBranches(dir) {
+  if (!dir) return null
+  const url = git(dir, ['remote', 'get-url', 'origin'])
+  const common = git(dir, ['rev-parse', '--git-common-dir'])
+  if (!url || !common) return null
+  try {
+    const permit = JSON.parse(fs.readFileSync(path.join(path.resolve(dir, common), 'tdd-flow', 'merge-permit.json'), 'utf8'))
+    if (!permit || permit.repo !== url || !Array.isArray(permit.branches) || !(Date.parse(permit.expires) > Date.now())) return null
+    return permit.branches
   } catch (e) {
     return null
   }
@@ -307,6 +327,9 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
 
     if (cmd === 'git') analyseGit(tokens.slice(1))
     else if (cmd === 'gh') analyseGh(tokens.slice(1))
+    else if (base === 'tdd-flow' || (base === 'node' && path.basename(tokens[1] || '') === 'tdd-flow')) {
+      if (tokens[base === 'node' ? 2 : 1] === 'merge-pr' && !(dirKnown && permittedBranches(dir))) raise('ask', 'tdd-flow merge-pr merges a pull request')
+    }
     else if (/^(\.\/)?mvnw?$/.test(cmd) && tokens.some(t => t === 'deploy' || /^release:[a-z-]+$/.test(t))) raise('ask', 'Maven deploy/release publishes artifacts')
     else if (/^(\.\/)?gradlew?$/.test(cmd) && tokens.some(t => /^publish[A-Za-z]*$|^uploadArchives$/.test(t))) raise('ask', 'Gradle publish publishes artifacts')
     else if (/^(npm|pnpm|yarn)$/.test(cmd) && (tokens[1] === 'publish' || (cmd === 'npm' && tokens[1] === 'version'))) raise('ask', `${cmd} ${tokens[1]} publishes or versions a package`)
@@ -448,7 +471,21 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
 
   function analyseGh(args) {
     const [group, action] = args
-    if (group === 'pr' && action === 'merge') raise('ask', 'gh pr merge merges a pull request')
+    if (group === 'pr' && action === 'merge') {
+      // Allowed only for the branch named as the first positional argument, when a valid permit lists it.
+      // Flags that take a value are skipped with it, so a sha is never taken for the branch.
+      const withValue = /^(-b|--body|-F|--body-file|-t|--subject|-A|--author-email|-R|--repo|--match-head-commit)$/
+      let branch
+      for (let j = 2; j < args.length; j++) {
+        if (withValue.test(args[j])) { j++; continue }
+        if (args[j].startsWith('-')) continue
+        branch = args[j]
+        break
+      }
+      const otherRepo = args.some(t => /^(-R|--repo)(=|$)/.test(t))
+      const listed = branch && !otherRepo && dirKnown && !unreadable(branch) ? permittedBranches(dir) : null
+      if (!listed || !listed.includes(branch)) raise('ask', 'gh pr merge merges a pull request')
+    }
     else if (group === 'release' && /^(create|upload|edit|delete|delete-asset)$/.test(action || '')) raise('ask', `gh release ${action} changes a release`)
     else if (group === 'api') {
       const i = args.findIndex(t => t === '-X' || t === '--method')
