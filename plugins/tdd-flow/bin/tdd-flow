@@ -1550,13 +1550,10 @@ function runSession(sessions, run, wtPath) {
   return Date.now() - recorded < START_GRACE_MS ? undefined : s;
 }
 /**
- * What to pass to `claude attach`: the session name when it is one word and no other session's name contains it,
- * else the id. `claude attach` takes a part of a name too, so `csv-export` with a `csv-export-31` beside it (the
- * session of an earlier run) makes it ask which one is meant. `gone`: ids of sessions the list still holds but that
- * were just removed.
+ * The command that opens a session: always by its id. `claude attach` also matches a part of another session's name
+ * or its task text, so a name can make it ask which session is meant.
  */
-const attachRef = (sessions, s, gone = []) => (s.name && !/\s/.test(s.name)
-  && !sessions.some((x) => x.id !== s.id && !gone.includes(x.id) && String(x.name || '').includes(s.name)) ? s.name : s.id);
+const attachCommand = (id) => `claude attach ${id}`;
 
 /** The autopilot needs specs in git, and no tracked state.json (parallel PRs would conflict on it). */
 function checkSpecsInGit(base) {
@@ -2612,7 +2609,7 @@ function answerDecision(inp) {
 
   const sessions = claudeSessions(true);
   const { session, name } = restartSpec({ slug, oldSession: run.session, sessions, name: inp.name, notes, step });
-  return { slug, id, answer, session, name, attach: `claude attach ${attachRef(sessions || [], { id: session, name }, [run.session])}`, notes };
+  return { slug, id, answer, session, name, attach: attachCommand(session), notes };
 }
 
 /**
@@ -2684,7 +2681,7 @@ function restart(inp) {
   const { session, name } = restartSpec({ slug, oldSession, sessions, name: inp.name, notes, step });
   // A restart by a person starts the count of automatic ones afresh.
   if (!inp.auto) { try { fs.rmSync(autoRestartsFile(slug), { force: true }); } catch { /* the cap is only a guard */ } }
-  return { slug, session, name, attach: `claude attach ${attachRef(sessions || [], { id: session, name }, [oldSession])}`, notes };
+  return { slug, session, name, attach: attachCommand(session), notes };
 }
 
 // ---------- open-session: the status pane's open button (macOS, iTerm2 and Terminal) ----------
@@ -2795,7 +2792,7 @@ function appleScript(app, script, arg) {
  * Brings a background session to the front: the status pane's open button. Input: {attach} ("claude attach <ref>").
  * A tab of iTerm2 or Terminal where that command runs (found by its tty) is selected and its app activated; otherwise
  * the command runs in a new tab of the terminal Claude Code runs in (TERM_PROGRAM), else iTerm2 when installed, else
- * Terminal. A tab attached under the session's other ref (its name instead of its id, or the other way) is found too.
+ * Terminal. A tab attached under the session's other ref (its name, as versions before 0.44.1 printed, or its id) is found too.
  * Returns {attach, app, action: "focused" | "opened"}.
  */
 function openSession(inp) {
@@ -2819,7 +2816,7 @@ function openSession(inp) {
 function runState(slug, sessions, root) {
   const run = readRun(slug) || { slug, status: 'unknown' };
   const s = runSession(sessions, run, path.join(root, WORKTREES, slug));
-  const attach = s && s.id ? { attach: `claude attach ${attachRef(sessions, s)}` } : {};
+  const attach = s && s.id ? { attach: attachCommand(s.id) } : {};
   const young = Date.now() - Date.parse(run.at) < START_GRACE_MS;
   // A blocked run whose session works again (resumed or restarted by hand, not through restart/answer-decision, which
   // rewrite the run file) is running. A session that has just reported is still finishing its turn: grace applies.
@@ -3320,7 +3317,7 @@ function cleanupWorktree(wt, sessions, notes) {
   const current = run && run.status !== 'done' ? findSession(sessions, run, wt.path) : null;
   const leftover = (s) => s.kind === 'background' && ['blocked', 'idle'].includes(s.state) && !(current && current.id === s.id);
   const active = own.find((s) => !ENDED.includes(s.state) && !leftover(s));
-  if (active) return { kept: `session ${attachRef(sessions, active)} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\`` };
+  if (active) return { kept: `session ${active.name ? `${active.name} (${active.id})` : active.id} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\`` };
   const du = exec('du', ['-sk', wt.path]);
   const freedMb = du.code === 0 ? Math.round(parseInt(du.out, 10) / 1024) : null;
   const rm = git('worktree', 'remove', wt.path);

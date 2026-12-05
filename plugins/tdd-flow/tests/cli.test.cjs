@@ -685,10 +685,10 @@ test('runs-wait returns finished runs and stalled sessions, waits for starting o
   assert.deepStrictEqual(r.finished.map((f) => [f.slug, f.status, f.prUrl || f.details]), [
     ['a', 'done', 'https://github.com/o/r/pull/1'], ['c', 'stalled', 'session is done without a report'],
   ]);
-  assert.strictEqual(r.finished[1].attach, 'claude attach s-c'); // name used by two sessions: the id is unambiguous
-  assert.deepStrictEqual(r.running, [{ slug: 'b', attach: 'claude attach invite-reset-flow' }, { slug: 'd' }]);
+  assert.strictEqual(r.finished[1].attach, 'claude attach s-c'); // always the id: claude attach matches names and task text too
+  assert.deepStrictEqual(r.running, [{ slug: 'b', attach: 'claude attach s-b' }, { slug: 'd' }]);
   const t = run(dir, 'runs-wait', { slugs: ['b'], maxMinutes: 0.005 }, sessions).result;
-  assert.deepStrictEqual(t, { finished: [], running: [{ slug: 'b', attach: 'claude attach invite-reset-flow' }], timedOut: true, progress: {} });
+  assert.deepStrictEqual(t, { finished: [], running: [{ slug: 'b', attach: 'claude attach s-b' }], timedOut: true, progress: {} });
   assert.match(run(dir, 'run-report', { slug: 'a', status: 'merged' }).error, /running, done or blocked/);
 });
 
@@ -715,7 +715,7 @@ test('board shows status and task progress per spec, read from the worktree once
   assert.strictEqual(board(working).rows[0].current, 'simplify / review / PR');
   b = board(idle);
   assert.strictEqual(b.rows[0].status, 'stalled');
-  assert.match(b.table, /\| 12-csv \| stalled \| 3\/3 \| session is done without a report · `claude attach csv-export-flow` \|/);
+  assert.match(b.table, /\| 12-csv \| stalled \| 3\/3 \| session is done without a report · `claude attach s-1` \|/);
   run(dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: 'https://github.com/o/r/pull/7' });
   assert.match(board(idle).table, /\| 12-csv \| done \| 3\/3 \| https:\/\/github.com\/o\/r\/pull\/7 \|/);
   assert.deepStrictEqual(run(dir, 'board', {}, idle).result.rows.map((r) => r.slug), ['12-csv']); // worktree + run file, once
@@ -743,7 +743,7 @@ test('runs-wait returns when a running spec ticks a task, with a baseline from t
   run(dir, 'run-report', { slug: '12-csv', status: 'running', session: 's-1' });
   const wt = run(dir, 'worktree', { slug: '12-csv' }).result.path;
   fs.writeFileSync(path.join(wt, '.tdd-flow/features/12-csv/tasks.md'), TASKS.replace('[ ] T-1', '[x] T-1'));
-  const running = [{ slug: '12-csv', attach: 'claude attach csv-export-flow' }];
+  const running = [{ slug: '12-csv', attach: 'claude attach s-1' }];
   assert.deepStrictEqual(run(dir, 'runs-wait', { slugs: ['12-csv'], progress: { '12-csv': 0 } }, env).result,
     { finished: [], running, progressed: ['12-csv'], progress: { '12-csv': 1 } });
   assert.deepStrictEqual(run(dir, 'runs-wait', { slugs: ['12-csv'], progress: { '12-csv': 1 }, maxMinutes: 0.005 }, env).result,
@@ -790,7 +790,7 @@ test('status rows carry phase, task, issue URL, title, session and decision, fro
   const row = (from = dir, e = env) => run(from, 'status', {}, e).result.rows[0];
   assert.deepStrictEqual(row(), {
     slug: '12-csv', status: 'running', done: 0, total: 3, current: 'T-1 Docker compose', prUrl: '', details: '',
-    attach: 'claude attach csv-export-flow', conflicts: [], task: 'T-2', phase: 'GREEN', issueUrl: 'https://github.com/o/r/issues/12',
+    attach: 'claude attach s-1', conflicts: [], task: 'T-2', phase: 'GREEN', issueUrl: 'https://github.com/o/r/issues/12',
     title: 'CSV export', session: 'csv-export-flow', sessionState: 'working', at, position: 1, issueNumber: 12, prNumber: null,
   });
   assert.deepStrictEqual(row(wt), row()); // called from the worktree: the same rows
@@ -832,11 +832,11 @@ test('a starting run shows only a session started after it: never the previous r
   // During the grace: the previous run's session is not offered; the new one is, once it works, though the old one is listed first.
   assert.deepStrictEqual(shown(row(old)), ['starting', '', '', '']);
   assert.deepStrictEqual(run(dir, 'runs-wait', { slugs: ['12-csv'], maxMinutes: 0.005 }, fakeClaude([old])).result.running, [{ slug: '12-csv' }]);
-  assert.deepStrictEqual(shown(row(old, session('s-1', 'new-run', 'working', 1))), ['running', 'claude attach new-run', 'new-run', 'working']);
+  assert.deepStrictEqual(shown(row(old, session('s-1', 'new-run', 'working', 1))), ['running', 'claude attach s-1', 'new-run', 'working']);
   // After the grace: the new session that went idle before its first report (it asked something) can be attached to.
   age(dir, '12-csv', 5);
   const asked = row(old, session('s-1', 'new-run', 'blocked', -4));
-  assert.deepStrictEqual(shown(asked), ['stalled', 'claude attach new-run', 'new-run', 'blocked']);
+  assert.deepStrictEqual(shown(asked), ['stalled', 'claude attach s-1', 'new-run', 'blocked']);
   assert.strictEqual(asked.details, 'session is blocked without a report');
   // Only the previous run's session: the new one never started, nothing to attach to.
   const never = row(old);
@@ -1192,7 +1192,7 @@ test('runs-wait with ticks: false returns only when a run finishes, not on a tic
   run(dir, 'run-report', { slug: '12-csv', status: 'running', session: 's-1' });
   const wt = run(dir, 'worktree', { slug: '12-csv' }).result.path;
   fs.writeFileSync(path.join(wt, '.tdd-flow/features/12-csv/tasks.md'), TASKS.replace('[ ] T-1', '[x] T-1'));
-  const running = [{ slug: '12-csv', attach: 'claude attach csv-export-flow' }];
+  const running = [{ slug: '12-csv', attach: 'claude attach s-1' }];
   assert.deepStrictEqual(run(dir, 'runs-wait', { slugs: ['12-csv'], progress: { '12-csv': 0 }, ticks: false, maxMinutes: 0.005 }, env).result,
     { finished: [], running, timedOut: true, progress: { '12-csv': 1 } });
   run(dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: 'https://github.com/o/r/pull/7' });
@@ -1405,14 +1405,14 @@ test('cleanup keeps worktrees with open PRs, later commits, changes or open sess
   assert.match(why({ ...none, ...fakeGh([{ number: 8, state: 'OPEN', headRefOid: tip() }, ...merged(tip())]) }), /PR #8 is open/);
   assert.match(why({ ...none, ...fakeGh([]) }), /no PR/);
   assert.match(why({ ...loggingClaude([{ id: 'cd34', kind: 'interactive', cwd: path.join(wt, '.tdd-flow'), state: 'idle' }]).env, ...fakeGh(merged(tip())) }), /session cd34 is still open \(idle\) - if its work is done, close it with `claude stop cd34`/);
-  // `claude stop` takes only the id; the unique name is offered for `claude attach` alone.
-  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'working' }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(working\) - if its work is done, close it with `claude stop ef56`/);
+  // The name for reading, the id for `claude stop`.
+  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'working' }]).env, ...fakeGh(merged(tip())) }), /session csv-export \(ef56\) is still open \(working\) - if its work is done, close it with `claude stop ef56`/);
   // A background session that waits keeps the worktree while it is the session of a run that is not done, and
   // while its state is one this code does not know.
   run(dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'needs a decision', session: 'ef56' });
-  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'blocked' }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(blocked\)/);
+  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt, state: 'blocked' }]).env, ...fakeGh(merged(tip())) }), /session csv-export \(ef56\) is still open \(blocked\)/);
   run(dir, 'run-report', { slug: '12-csv', status: 'done', session: 'ef56' });
-  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt }]).env, ...fakeGh(merged(tip())) }), /session csv-export is still open \(unknown state\)/);
+  assert.match(why({ ...loggingClaude([{ id: 'ef56', name: 'csv-export', kind: 'background', cwd: wt }]).env, ...fakeGh(merged(tip())) }), /session csv-export \(ef56\) is still open \(unknown state\)/);
   fs.appendFileSync(path.join(wt, '.gitignore'), '# changed\n');
   assert.match(why({ ...none, ...fakeGh(merged(tip())) }), /git worktree remove refused/);
   const mergedOid = tip();
@@ -2820,7 +2820,7 @@ test('answer-decision moves the entry to a new Resolved questions section, commi
   // The old session (done) is removed and its free name reused; the new one starts in the worktree.
   assert.match(b.claude.log(), /^rm old-1$/m);
   assert.match(b.claude.log(), new RegExp(`^--bg -n csv-export-flow /tdd-flow:implement-spec 12-csv main in ${esc(b.wt)}$`, 'm'));
-  assert.deepStrictEqual(r.result, { slug: '12-csv', id: 'Q-2', answer: 'header only', session: 'new-7', name: 'csv-export-flow', attach: 'claude attach csv-export-flow', notes: [] });
+  assert.deepStrictEqual(r.result, { slug: '12-csv', id: 'Q-2', answer: 'header only', session: 'new-7', name: 'csv-export-flow', attach: 'claude attach new-7', notes: [] });
   const runNow = b.runFileJson();
   assert.deepStrictEqual([runNow.status, runNow.session, runNow.decision], ['running', 'new-7', undefined]);
   // Answered: a second call errors and changes nothing.
@@ -2971,7 +2971,7 @@ test('restart starts a blocked run without decision again: old session removed, 
   const r = restartable({ status: 'blocked', session: 'old-1', details: 'tests fail' });
   const out = r.restart();
   assert.strictEqual(out.ok, true, out.error);
-  assert.deepStrictEqual(out.result, { slug: '12-csv', session: 'new-7', name: 'csv-export-flow', attach: 'claude attach csv-export-flow', notes: [] });
+  assert.deepStrictEqual(out.result, { slug: '12-csv', session: 'new-7', name: 'csv-export-flow', attach: 'claude attach new-7', notes: [] });
   assert.match(r.claude.log(), /^rm old-1$/m);
   assert.match(r.claude.log(), new RegExp(`^--bg -n csv-export-flow /tdd-flow:implement-spec 12-csv main in ${esc(r.wt)}$`, 'm'));
   assert.deepStrictEqual([r.runFileJson().status, r.runFileJson().session], ['running', 'new-7']);
@@ -3168,7 +3168,7 @@ test('board shows the reason a stalled session waits, from its own session and n
   assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting], ['stalled', 'session is blocked without a report', undefined]);
   hook({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
   assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting], ['stalled', 'needs permission: Bash(npm ci)', 'permission']);
-  assert.match(run(w.dir, 'board', { slugs: ['12-csv'] }, fakeClaude(idle)).result.table, /\| 12-csv \| stalled \| 0\/3 · T-1 Docker compose \| needs permission: Bash\(npm ci\) · `claude attach csv-export-flow` \|/);
+  assert.match(run(w.dir, 'board', { slugs: ['12-csv'] }, fakeClaude(idle)).result.table, /\| 12-csv \| stalled \| 0\/3 · T-1 Docker compose \| needs permission: Bash\(npm ci\) · `claude attach s-1abc` \|/);
   // A working session is running whatever the note says; a gone session is not explained by a permission note.
   assert.deepStrictEqual([row([{ ...idle[0], state: 'working' }]).status, row([{ ...idle[0], state: 'working' }]).waiting], ['running', undefined]);
   assert.deepStrictEqual([row([]).details, row([]).waiting], ['no session found', undefined]);
@@ -3260,7 +3260,7 @@ function openSession(input, { psLines = [], focused = '', apps = ['iTerm.app'], 
   return { out, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
 }
 
-test('the attach command uses the id when another session name contains the name, and open-session finds a tab under either ref', () => {
+test('the attach command always uses the id, never a name that other sessions or task texts may also match, and open-session finds a tab under either ref', () => {
   const { dir } = trackedRepo();
   run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-new' });
   run(dir, 'run-report', { slug: 'b', status: 'running', session: 's-b' });
@@ -3270,7 +3270,7 @@ test('the attach command uses the id when another session name contains the name
     { id: 's-b', kind: 'background', name: 'csv-export-flow', state: 'working' },
   ]);
   const r = run(dir, 'runs-wait', { slugs: ['a', 'b'], maxMinutes: 0.005 }, sessions).result;
-  assert.deepStrictEqual(r.running, [{ slug: 'a', attach: 'claude attach s-new' }, { slug: 'b', attach: 'claude attach csv-export-flow' }]);
+  assert.deepStrictEqual(r.running, [{ slug: 'a', attach: 'claude attach s-new' }, { slug: 'b', attach: 'claude attach s-b' }]);
   const { out } = openSession({ attach: 'claude attach s-new' },
     { psLines: ['ttys004  claude attach web-on-api'], focused: 'iTerm /dev/ttys004', sessions: [{ id: 's-new', name: 'web-on-api' }] });
   assert.deepStrictEqual(out.result, { attach: 'claude attach s-new', app: 'iTerm', action: 'focused' });
