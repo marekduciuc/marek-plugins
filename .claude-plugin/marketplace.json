@@ -10,7 +10,7 @@
       "name": "tdd-flow",
       "source": "./plugins/tdd-flow",
       "description": "End-to-end dev pipeline on dynamic workflows: requirements analysis, test-driven implementation, documentation and CI/CD deployment.",
-      "version": "0.42.9",
+      "version": "0.43.0",
       "author": { "name": "Marek Duciuc" },
       "license": "MIT",
       "keywords": ["tdd", "workflows", "agents", "ci-cd"]
@@ -28,7 +28,7 @@
       "name": "git-guard",
       "source": "./plugins/git-guard",
       "description": "Asks before Claude commits, merges or pushes on the default branch, tags, releases or publishes; never lets it force-push or reset --hard.",
-      "version": "0.1.3",
+      "version": "0.2.0",
       "author": { "name": "Marek Duciuc" },
       "license": "MIT",
       "keywords": ["git", "hooks", "safety"]
