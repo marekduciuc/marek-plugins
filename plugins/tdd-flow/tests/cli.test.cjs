@@ -1520,6 +1520,17 @@ test('commit with stageChanged takes a new file a path of the commit points to, 
   assert.deepStrictEqual(r.result.unstaged.sort(), ['lib/helpers/index.ts', 'other/utils/index.ts', 'tests/unit/other.test.js']);
 });
 
+test('commit with stageChanged takes a new file whose dotted name the path writes without the extension', () => {
+  const { dir, g, write } = taskRepo();
+  write('src/a.js', "import { UsersService } from './users/users.service';\nimport t from '../test/factories/tenant.factory';\n");
+  write('src/users/users.service.ts', 'export class UsersService {}\n');
+  write('test/factories/tenant.factory.ts', 'export default 1;\n');
+  write('test/unit/a.spec.ts', "import a from '../../src/a';\n");
+  const r = run(dir, 'commit', { message: 'feat(12-csv): T-2 Export header', files: ['src/a.js'], stageChanged: true });
+  assert.strictEqual(r.result.committed, true, r.result.reason || r.error);
+  assert.deepStrictEqual(committedFiles(g), ['src/a.js', 'src/users/users.service.ts', 'test/factories/tenant.factory.ts', 'test/unit/a.spec.ts']);
+});
+
 test('left-out with commit runs the secret check and leaves a file with a secret out', () => {
   const { dir, g, write } = trackedRepo();
   write('src/App.java', 'class App { String c = "config.json"; String f = "raynet-sample.json"; }\n');

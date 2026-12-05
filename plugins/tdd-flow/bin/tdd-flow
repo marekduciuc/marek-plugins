@@ -1027,13 +1027,15 @@ async function commit(inp) {
     const pointsTo = (from, to) => {
       const target = noExt(to);
       const [dir2, name2] = target.split('/').slice(-2);
-      return pathRefs(from).some((ref) => {
-        const r = noExt(ref.replace(/^\/+/, ''));
+      // The path is tried as written and without its extension: `./users/users.service` names `users.service.ts`,
+      // `./helpers/foo.js` names `foo.ts`.
+      const forms = (ref) => { const raw = ref.replace(/^\/+|\/+$/g, ''); return [...new Set([raw, noExt(raw)])]; };
+      return pathRefs(from).some((ref) => forms(ref).some((r) => {
         const hits = [path.posix.dirname(from), '.'].map((base) => path.posix.normalize(path.posix.join(base, r)));
         if (hits.some((h) => h === target || `${h}/index` === target)) return true;
         const [d, n] = r.split('/').slice(-2);
         return name2 !== 'index' && target.includes('/') && d === dir2 && n === name2;
-      });
+      }));
     };
     const near = [...near0, ...untracked.filter((p) => !near0.includes(p) && bookkeepingOk(p) && !SECRET_FILE.test(p) && !p.startsWith('.tdd-flow/')
       && commitFiles.some((f) => pointsTo(f, p) || pointsTo(p, f)))];
