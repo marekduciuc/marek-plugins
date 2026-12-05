@@ -159,7 +159,7 @@ Its findings are tagged **Important**, **Nit** or **Pre-existing**. Check each I
 
 If the skill is not available, or it returns no result, dispatch the `tdd-flow:code-reviewer` agent on `git diff <base>...HEAD` against the spec instead. Its blocker and major findings count as Important, its minor findings as Nit.
 
-**End-to-end tests.** The push-gate runs only `test command (all)`, so a slower e2e suite (`test command (e2e)` in `stack.md`) would first run in CI. Run it here, with the Bash tool and `timeout: 600000`; while the printed JSON has `"again": true`, run the identical command again (it continues the same run):
+**End-to-end tests.** The push-gate never runs it, so a slower e2e suite (`test command (e2e)` in `stack.md`) would first run in CI. Run it here, with the Bash tool and `timeout: 600000`; while the printed JSON has `"again": true`, run the identical command again (it continues the same run):
 
 ```bash
 tdd-flow suite <<'TDD_FLOW_JSON'

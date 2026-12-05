@@ -28,7 +28,6 @@ delete env.GIT_DIR;
 delete env.GIT_WORK_TREE;
 const push = (dir, e = env) => gate.main(JSON.stringify({ tool_input: { command: 'git push -u origin feature/x' }, cwd: dir }), e);
 const cacheOf = (dir) => { try { return fs.readFileSync(path.join(dir, '.git', 'tdd-flow-push-gate'), 'utf8').trim(); } catch { return null; } };
-const headOf = (dir) => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
 
 test('stackField reads a command line, strips backticks, treats none/unknown as absent', () => {
   const dir = repo('test command (all): `(cd app && npm test)`\ntype check command: none\nlint/format command: unknown (none configured)\n');
@@ -67,9 +66,10 @@ test('push-gate blocks on a failing stack type check, passes and caches on succe
   const ok = await push(dir, e);
   assert.strictEqual(ok.code, 0, ok.stderr);
   assert.strictEqual(runs(), 1);
-  assert.ok(cacheOf(dir).startsWith(`${headOf(dir)} `), cacheOf(dir));
+  const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir, encoding: 'utf8' }).trim();
+  assert.ok(cacheOf(dir).split('\n').every((l) => l.startsWith(`${tree} `)), cacheOf(dir));
 
-  // The cache is keyed on HEAD and the check commands: an unchanged commit with the same commands is not run again,
+  // The cache is keyed on the tree and each check command: unchanged content with the same commands is not run again,
   // also when other lines of stack.md change.
   stack('notes: a note\n');
   assert.strictEqual((await push(dir, e)).code, 0);
@@ -173,4 +173,165 @@ test('push-gate does not run the stack test command again when the tdd-flow CLI 
   execFileSync('git', ['commit', '-qam', 'change'], { cwd: dir, stdio: 'pipe' });
   assert.strictEqual((await push(dir, e)).code, 0);
   assert.strictEqual(runs(), 2);
+});
+
+// ---------- scope and reuse: subshell cd, gh pr create --head, test areas, cache by tree ----------
+
+const g = (dir, ...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+/** repo() on a feature branch, with origin/main at the first commit (the default branch the diff is taken from). */
+function featureRepo(stack) {
+  const dir = repo(stack);
+  if (stack != null) { g(dir, 'add', '.tdd-flow/stack.md'); g(dir, 'commit', '-qm', 'stack'); }
+  g(dir, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  g(dir, 'switch', '-qc', 'feature/x');
+  return dir;
+}
+const commitFile = (dir, file, text = 'x\n') => {
+  fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+  fs.writeFileSync(path.join(dir, file), text);
+  g(dir, 'add', file);
+  g(dir, 'commit', '-qm', `change ${file}`);
+};
+/** A check command that appends its name to the MARK file, so a test sees which checks ran. */
+const markCmd = (name) => `node -e "require('fs').appendFileSync(process.env.MARK, '${name};')"`;
+function marker() {
+  const mark = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gate-mark-')), 'runs');
+  return { e: { ...env, MARK: mark }, ran: () => (fs.existsSync(mark) ? fs.readFileSync(mark, 'utf8') : ''), reset: () => fs.rmSync(mark, { force: true }) };
+}
+const AREAS = `test command (all): \`${markCmd('all')}\`\n- test area (apps/web/): \`${markCmd('web')}\`\n- test area (apps/api): \`${markCmd('api')}\`\n`;
+
+test('pushTargets follows a cd inside a subshell or a group, and the subshell ends its cd', () => {
+  const dirs = (c) => gate.pushTargets(c, '/repo').map((t) => t.dir);
+  assert.deepStrictEqual(dirs('(cd /x/wt && gh pr create --base main)'), ['/x/wt']);
+  assert.deepStrictEqual(dirs('( cd /x/wt; git push -u origin x )'), ['/x/wt']);
+  assert.deepStrictEqual(dirs('{ cd /x/wt; git push; }'), ['/x/wt']);
+  assert.deepStrictEqual(dirs('cd /x/wt && git push'), ['/x/wt']);
+  assert.deepStrictEqual(dirs('(cd /x/wt && npm test) && git push'), ['/repo']);
+  assert.deepStrictEqual(dirs('(cd /x/a) && git push'), ['/repo']);
+  assert.deepStrictEqual(dirs('{ cd /x/wt; npm test; } && git push'), ['/x/wt']);
+});
+
+test('pushTargets reads the branch of gh pr create --head / -H', () => {
+  const heads = (c) => gate.pushTargets(c, '/repo').map((t) => t.head || '');
+  assert.deepStrictEqual(heads('gh pr create --base main --head feature/y --fill'), ['feature/y']);
+  assert.deepStrictEqual(heads('gh pr create --head=feature/y --fill'), ['feature/y']);
+  assert.deepStrictEqual(heads('gh pr create -H owner:feature/y'), ['feature/y']);
+  assert.deepStrictEqual(heads('(gh pr create --fill --head feature/y)'), ['feature/y']);
+  assert.deepStrictEqual(heads('gh pr create --fill && git push --head-x'), ['', '']);
+});
+
+test('stackTestChecks runs only the test areas the diff touches, else test command (all)', () => {
+  const dir = repo(AREAS);
+  const cmds = (changed) => gate.stackTestChecks(dir, changed).map((c) => c.cmd);
+  assert.deepStrictEqual(cmds(['apps/web/src/a.ts']), [markCmd('web')]);
+  assert.deepStrictEqual(cmds(['apps/api/A.java', 'README.md', '.github/workflows/ci.yml']), [markCmd('api')]);
+  assert.deepStrictEqual(cmds(['apps/web/a.ts', 'apps/api/A.java']), [markCmd('all')]); // every area: the full suite
+  assert.deepStrictEqual(cmds(['apps/web/a.ts', 'package.json']), [markCmd('all')]); // a file outside every area
+  assert.deepStrictEqual(cmds(null), [markCmd('all')]); // diff unknown
+  assert.deepStrictEqual(cmds(['apps/apix/a.ts']), [markCmd('all')]); // a prefix is a directory, not a name start
+  assert.deepStrictEqual(gate.stackTestChecks(repo(`test command (all): \`${markCmd('all')}\`\n`), ['apps/web/a.ts']).map((c) => c.cmd), [markCmd('all')]);
+  assert.deepStrictEqual(gate.stackTestChecks(repo(null), ['a.ts']), []);
+});
+
+test('noSuite: docs, .gitignore, .github/ and .tdd-flow/ need no suite; build files do', () => {
+  for (const p of ['README.md', 'docs/a.png', '.gitignore', 'apps/web/.gitignore', '.github/workflows/ci.yml', '.github/CODEOWNERS', '.tdd-flow/stack.md', 'LICENSE'])
+    assert.strictEqual(gate.noSuite(p), true, p);
+  for (const p of ['package.json', 'apps/web/src/a.ts', 'requirements.txt', '.eslintignore', '.prettierignore', '.editorconfig', 'pom.xml', 'apps/github/x.ts'])
+    assert.strictEqual(gate.noSuite(p), false, p);
+});
+
+test('push-gate runs no suite for a push of only .gitignore and .github/ changes', async () => {
+  const m = marker();
+  const dir = featureRepo(AREAS);
+  commitFile(dir, '.gitignore', 'dist/\n');
+  commitFile(dir, '.github/workflows/ci.yml', 'name: ci\n');
+  const r = await push(dir, m.e);
+  assert.strictEqual(r.code, 0, r.stderr);
+  assert.strictEqual(m.ran(), '');
+});
+
+test('push-gate runs only the changed area\'s command, and the full suite for a change outside the areas', async () => {
+  const m = marker();
+  const dir = featureRepo(AREAS);
+  commitFile(dir, 'apps/api/A.java', 'class A {}\n');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'api;');
+  m.reset();
+  commitFile(dir, 'build.gradle', '// x\n');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'all;');
+});
+
+test('push-gate keys its cached pass by tree: same content skips, other content runs again', async () => {
+  const m = marker();
+  const dir = featureRepo(`test command (all): \`${markCmd('all')}\`\n`);
+  commitFile(dir, 'src.txt', 'y\n');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'all;');
+  // A new commit with the same tree (amended message, a merge that changed nothing) does not run the suite again.
+  g(dir, 'commit', '--amend', '-qm', 'other message');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'all;');
+  // Other content: a stale pass never counts.
+  commitFile(dir, 'src.txt', 'z\n');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'all;all;');
+  // Back to content that passed before: that pass counts again.
+  commitFile(dir, 'src.txt', 'y\n');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'all;all;');
+});
+
+test('push-gate does not run an area command the tdd-flow CLI passed on the same files', async () => {
+  const m = marker();
+  const dir = featureRepo(AREAS);
+  commitFile(dir, 'apps/web/a.ts', 'export {}\n');
+  const cli = path.join(__dirname, '..', 'bin', 'tdd-flow');
+  execFileSync(process.execPath, [cli, 'test', '--', markCmd('web')], { cwd: dir, env: m.e, stdio: 'pipe' });
+  assert.strictEqual(m.ran(), 'web;');
+  assert.strictEqual((await push(dir, m.e)).code, 0);
+  assert.strictEqual(m.ran(), 'web;');
+});
+
+test('push-gate checks the worktree of `(cd <wt> && gh pr create)` and of gh pr create --head <branch>', async () => {
+  const m = marker();
+  const main = featureRepo(`test command (all): \`node -e "require('fs').appendFileSync(process.env.MARK, require('path').basename(process.cwd()) + ';')"\`\n`);
+  g(main, 'switch', '-q', 'main');
+  const wt = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gate-wt-')), 'wt');
+  g(main, 'worktree', 'add', '-q', wt, 'feature/x');
+  commitFile(wt, 'src.txt', 'wt\n');
+  const run = (command) => gate.main(JSON.stringify({ tool_input: { command }, cwd: main }), m.e);
+  const r = await run(`(cd ${wt} && gh pr create --base main --fill)`);
+  assert.strictEqual(r.code, 0, r.stderr);
+  assert.strictEqual(m.ran(), 'wt;');
+  m.reset();
+  commitFile(wt, 'src.txt', 'wt2\n');
+  const h = await run('gh pr create --base main --head feature/x --fill');
+  assert.strictEqual(h.code, 0, h.stderr);
+  assert.strictEqual(m.ran(), 'wt;');
+});
+
+test('gh pr create --head <branch> that no worktree has checked out: passes only on a cached pass of its pushed head', async () => {
+  const m = marker();
+  const dir = featureRepo(`test command (all): \`${markCmd('all')}\`\n`);
+  commitFile(dir, 'src.txt', 'y\n');
+  g(dir, 'update-ref', 'refs/remotes/origin/feature/x', 'HEAD');
+  assert.strictEqual((await push(dir, m.e)).code, 0); // the push of feature/x ran and cached the suite
+  g(dir, 'switch', '-qc', 'feature/other', 'main');
+  const run = (command) => gate.main(JSON.stringify({ tool_input: { command }, cwd: dir }), m.e);
+  const ok = await run('gh pr create --head feature/x --fill');
+  assert.strictEqual(ok.code, 0, ok.stderr);
+  assert.strictEqual(m.ran(), 'all;');
+  // Not pushed, or pushed without a pass: blocked, never checked on the wrong checkout.
+  g(dir, 'branch', '-q', 'feature/new', 'main');
+  const b = await run('gh pr create --head feature/new --fill');
+  assert.strictEqual(b.code, 2);
+  assert.match(b.stderr, /feature\/new is not checked out/);
+  commitFile(dir, 'other.txt', 'o\n');
+  g(dir, 'update-ref', 'refs/remotes/origin/feature/x', 'HEAD');
+  g(dir, 'switch', '-q', 'main');
+  const s = await run('gh pr create --head feature/x --fill');
+  assert.strictEqual(s.code, 2);
+  assert.match(s.stderr, /no passing check run/);
+  assert.strictEqual(m.ran(), 'all;');
 });
