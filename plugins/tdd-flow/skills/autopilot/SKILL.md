@@ -109,7 +109,7 @@ For each spec in `ready` of the latest `queue` (it already keeps at most N runni
    TDD_FLOW_JSON
    ```
    → `path`, `branch`. On error, record the spec as blocked with the message and go on with the next one.
-2. Pick the session name, which is also what the user types in `claude attach <name>`: a 3-word kebab-case summary of what the spec builds, from its `title` (and the goal in `spec.md` if the title is missing or vague), e.g. `invitation-password-reset` or `customer-address-management`. Lowercase letters, digits and hyphens only. If a session in `claude agents --json --all` already has that name, add the spec number (e.g. `customer-address-management-23`).
+2. Pick the session name (shown in `claude agents`; `claude attach` takes the id, because a name can also match another session's name or task text): a 3-word kebab-case summary of what the spec builds, from its `title` (and the goal in `spec.md` if the title is missing or vague), e.g. `invitation-password-reset` or `customer-address-management`. Lowercase letters, digits and hyphens only. If a session in `claude agents --json --all` already has that name, add the spec number (e.g. `customer-address-management-23`).
 3. Start the session in a subshell, so this session's directory does not change:
    ```bash
    (cd "<path>" && claude --bg -n <name> "/tdd-flow:implement-spec <slug> <base>")
@@ -122,7 +122,7 @@ For each spec in `ready` of the latest `queue` (it already keeps at most N runni
    ```
    This also replaces the result of an earlier run.
 
-Tell the user, per started spec: slug, worktree and `claude attach <name>` to watch it. Then show the board:
+Tell the user, per started spec: slug, worktree and `claude attach <id>` (the id `claude --bg` printed) to watch it. Then show the board:
 
 ```bash
 tdd-flow board <<'TDD_FLOW_JSON'
@@ -148,7 +148,7 @@ It returns when a run finishes or when a running spec ticks a task (`progressed`
 
 - `done` → note the `prUrl`. For the summary, keep the PR number and the worktree: the user can have the PR watched with the built-in `/steward`, which only they can start.
 - `blocked` → note `details`. With a `decision`, the spec waits for the user's answer: see **Decisions** below.
-- `stalled` → the session went idle or disappeared without a report. Its `details` say why when a hook saw it: `needs permission: <tool>`, `asks a question`, `usage limit reached`, `API error: <kind>`, `session ended`. Note its `attach` command (`runs-wait` gives the name, or the id when the name is ambiguous); do not restart it yourself. For `needs permission` and `asks a question`, tell the user at once: the session waits for them (`claude attach <name>`).
+- `stalled` → the session went idle or disappeared without a report. Its `details` say why when a hook saw it: `needs permission: <tool>`, `asks a question`, `usage limit reached`, `API error: <kind>`, `session ended`. Note its `attach` command (`runs-wait` gives it with the session id); do not restart it yourself. For `needs permission` and `asks a question`, tell the user at once: the session waits for them (its `attach` command, `claude attach <id>`).
 
 `runs-wait` restarts a session that is gone (not one that is idle or waiting) by itself, at most twice per run, and lists it under `restarted` (slug, new session, attempt). Say so in one line and treat the spec as running. A spec that is gone a third time comes back as `stalled`.
 
@@ -215,7 +215,7 @@ TDD_FLOW_JSON
 ```
  It is a prediction against the base as last fetched: do not rebase, merge or change any branch because of it.
 
-The final `board` table (it has the PR URL, or the reason and `claude attach <name>` for blocked and stalled specs, or `decision Q-<n>: ...`). Then, from a last `queue`:
+The final `board` table (it has the PR URL, or the reason and `claude attach <id>` for blocked and stalled specs, or `decision Q-<n>: ...`). Then, from a last `queue`:
 - **Merged** (with `--merge`): per PR its URL and the items of its **Decisions made by the session** section (`gh pr view <pr> --json body`), or "no decisions"; you can still overrule them in a follow-up.
 - **Open**: per PR the reason it is not merged (`merge blocked - <reason>`, or "merge by hand" without `--merge`).
 - **Waiting**: slug - `why`.
@@ -239,7 +239,7 @@ TDD_FLOW_JSON
 Then:
 
 - A blocked spec: fix the cause (in its worktree), then run `/tdd-flow:autopilot <slug>`; it resumes from `tasks.md` on the same branch.
-- A stalled spec: `claude attach <name>` and answer the session.
+- A stalled spec: `claude attach <id>` (its `attach` command) and answer the session.
 - Worktrees stay until the PR is merged (fixes after PR review go there). The next autopilot start then removes them (step 0). A worktree with uncommitted changes stays: deal with them first. Ignored files (`.env`, a local database) do not keep it; they are deleted with it. `/tdd-flow:deploy {feature, mode: "merge", approved: true}` sets the spec to `done` if you want that.
 
 ## Notes
