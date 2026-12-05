@@ -441,6 +441,14 @@ test('setSpecStatus replaces only the status word', () => {
   assert.strictEqual(setSpecStatus(f, 'done'), false);
 });
 
+test('the analyst spec template header has a Depends on line, and the workflow asks for it', () => {
+  const agent = fs.readFileSync(path.join(__dirname, '..', 'agents', 'requirements-analyst.md'), 'utf8');
+  const header = agent.slice(agent.indexOf('# <title'), agent.indexOf('## Goal'));
+  assert.notStrictEqual(parseSpec(header).dependsOn, null);
+  const wf = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  assert.match(wf, /Depends on/);
+});
+
 test('parseSpec reads Depends on', () => {
   assert.deepStrictEqual(parseSpec('**Depends on:** 62-limits, 35-f1\n').dependsOn, ['62-limits', '35-f1']);
   assert.deepStrictEqual(parseSpec('- Depends on: none\n').dependsOn, []);
