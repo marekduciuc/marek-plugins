@@ -2023,6 +2023,40 @@ test('sync-base without a merge commits stale generated files, and refuses a gen
   assert.strictEqual(s.g('status', '--porcelain', '--untracked-files=no').toString(), '');
 });
 
+test('sync-base: an untracked file that was there before the generate command is not counted as its change', () => {
+  const s = syncRepo();
+  s.write('notes/todo.txt', 'later\n');
+  s.commitHere({ 'src/b.txt': 'b\n', 'gen.json': '["a.txt","b.txt"]\n' });
+  s.onBase({ 'src/c.txt': 'c\n', 'gen.json': '["a.txt","c.txt"]\n' });
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual(r, { base: 'main', merged: true, upToDate: false, regenerated: ['gen.json'] });
+  assert.strictEqual(s.g('status', '--porcelain').toString(), '?? notes/\n');
+  // Resumed after `again`: the list is the one taken before the generator started, so a file it wrote still counts.
+  s.commitHere({ 'gen.js': "require('fs').writeFileSync('stray.txt', 'x\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);\n" }, 'slow generator');
+  s.onBaseAfterPull({ 'src/d.txt': 'd\n' });
+  const first = run(s.dir, 'sync-base', { base: 'main' }, { TDD_FLOW_CALL_MS: '300' }).result;
+  assert.strictEqual(first.running, true);
+  let next = first;
+  for (let i = 0; i < 20 && next.running; i++) next = run(s.dir, 'sync-base', { base: 'main' }, { TDD_FLOW_CALL_MS: '300' }).result;
+  assert.strictEqual(next.generateFailed, true);
+  assert.match(next.reason, /outside generated files: stray\.txt$/);
+});
+
+test('sync-base: a CHANGELOG union followed by a failing generate command leaves the branch as it was', () => {
+  const s = syncRepo();
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- old\n' }, 'seed');
+  s.g('push', '-q', 'origin', 'HEAD:main');
+  s.commitHere({ 'CHANGELOG.md': '# Changelog\n\n- mine\n- old\n', 'gen.js': 'process.exit(3);\n' });
+  s.onBaseAfterPull({ 'CHANGELOG.md': '# Changelog\n\n- theirs\n- old\n' });
+  const head = s.head();
+  const r = run(s.dir, 'sync-base', { base: 'main' }).result;
+  assert.deepStrictEqual([r.generateFailed, r.merged], [true, false]);
+  assert.strictEqual(s.head(), head);
+  assert.strictEqual(spawnSync('git', ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { cwd: s.dir }).status, 1);
+  assert.strictEqual(s.g('status', '--porcelain').toString(), '');
+  assert.strictEqual(s.read('CHANGELOG.md'), '# Changelog\n\n- mine\n- old\n');
+});
+
 test('sync-base refuses the base branch and uncommitted changes', () => {
   const s = syncRepo(false);
   s.write('src/a.txt', 'dirty\n');

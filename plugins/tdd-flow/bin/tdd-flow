@@ -1701,14 +1701,15 @@ function unionConflict(file) {
 /**
  * Runs the generate command as a watched job and lists what it changed against the index: {ok, files (generated
  * files to stage), other (files outside `generated files` it changed), summary}, or {running, elapsedS, idleS} while
- * it still runs after one call. Tracked files it changed outside them are restored.
+ * it still runs after one call. Tracked files it changed outside them are restored. `untrackedBefore`: the untracked
+ * files from before the command started; they are not its changes (but a generated file among them is still staged).
  */
-async function regenerate(cmd, isGenerated) {
+async function regenerate(cmd, isGenerated, untrackedBefore) {
   // Keyed by HEAD and MERGE_HEAD, not by the working tree: the command changes the tree by design.
   const r = await watchJob(cmd, `${gitOut('rev-parse', 'HEAD')}:${gitOut('rev-parse', '-q', '--verify', 'MERGE_HEAD')}`);
   if (r.running) return { running: true, elapsedS: r.elapsedS, idleS: r.idleS };
   const changed = [...new Set([...pathList(gitOut('diff', '--name-only')), ...pathList(gitOut('ls-files', '--others', '--exclude-standard'))])];
-  const other = changed.filter((f) => !isGenerated(f));
+  const other = changed.filter((f) => !isGenerated(f) && !untrackedBefore.includes(f));
   const tracked = other.filter((f) => git('ls-files', '--error-unmatch', '--', f).code === 0);
   if (tracked.length) git('checkout', '--', ...tracked);
   const failed = r.code !== 0;
@@ -1751,15 +1752,17 @@ async function syncBase(inp) {
   const ref = `origin/${base}`;
   const isAppendOnly = appendOnlyMatcher(stack.appendOnlyFiles);
   let unioned = resume ? resume.unioned || [] : [];
+  // Taken once, before the generator first starts: a resumed call must not count what the generator wrote meanwhile.
+  const untrackedBefore = resume ? resume.untrackedBefore || [] : pathList(gitOut('ls-files', '--others', '--exclude-standard'));
   const later = (g, conflicts) => {
-    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts, unioned });
+    writeJSON(stateFile, { branch, base, head, mergeHead: mergeHead(), conflicts, unioned, untrackedBefore });
     return { ...res, again: true, running: true, elapsedS: g.elapsedS, idleS: g.idleS };
   };
 
   if (resume ? !resume.mergeHead : git('merge-base', '--is-ancestor', ref, 'HEAD').code === 0) {
     res.upToDate = true;
     if (!generate) return res;
-    const g = await regenerate(generate, isGenerated);
+    const g = await regenerate(generate, isGenerated, untrackedBefore);
     if (g.running) return later(g, []);
     if (!g.ok) return { ...res, generateFailed: true, reason: g.summary || `the generate command changed files outside generated files: ${g.other.join(', ')}` };
     if (!g.files.length) return res;
@@ -1791,7 +1794,7 @@ async function syncBase(inp) {
   }
   let regenerated = [];
   if (generate) {
-    const g = await regenerate(generate, isGenerated);
+    const g = await regenerate(generate, isGenerated, untrackedBefore);
     if (g.running) return later(g, conflicts);
     if (!g.ok) return abort({ generateFailed: true, reason: g.summary || `the generate command changed files outside generated files: ${g.other.join(', ')}` });
     regenerated = g.files;
