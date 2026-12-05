@@ -472,6 +472,34 @@ test('set-depends writes the field and refuses unknown slugs and cycles', () => 
   assert.strictEqual(read(specA).match(/Depends on/g).length, 1);
 });
 
+test('Depends on counts only in the spec header; set-depends never touches a body line', () => {
+  const body = '\n## Notes\n\nDepends on: #62 merged\n';
+  assert.strictEqual(parseSpec(`${SPEC}${body}`).dependsOn, null);
+  assert.deepStrictEqual(parseSpec(`- Status: approved\n- Depends on: none\n${body}`).dependsOn, []);
+  const { dir, read, write } = trackedRepo();
+  const spec = '.tdd-flow/features/12-csv/spec.md';
+  write(spec, `${SPEC}${body}`);
+  assert.strictEqual(run(dir, 'set-depends', { slug: '12-csv', dependsOn: [] }).ok, true);
+  assert.match(read(spec), /- Status: approved\n\*\*Depends on:\*\* none\n/);
+  assert.match(read(spec), /^Depends on: #62 merged$/m);
+  run(dir, 'set-depends', { slug: '12-csv', dependsOn: ['#55'] });
+  assert.match(read(spec), /- Status: approved\n\*\*Depends on:\*\* #55\n/);
+  assert.match(read(spec), /^Depends on: #62 merged$/m);
+  assert.strictEqual(read(spec).match(/Depends on/g).length, 2);
+});
+
+test('queue reads Depends on from the base when the spec branch has no field', () => {
+  const { dir, g } = trackedRepo();
+  // A spec whose feature branch exists from an earlier run, from before the field.
+  g('branch', 'feature/12-csv');
+  assert.strictEqual(run(dir, 'set-depends', { slug: '12-csv', dependsOn: [] }).ok, true);
+  g('commit', '-qam', 'depends');
+  const r = queue(dir, {});
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.skipped, []);
+  assert.deepStrictEqual(r.result.ready.map((x) => x.slug), ['12-csv']);
+});
+
 test('commit with specStatus marks the spec implemented in the same commit', () => {
   const { dir, g, read, write } = trackedRepo();
   g('switch', '-q', '-c', 'feature/12-csv');
@@ -1425,6 +1453,8 @@ test('simplify-spec writes draft refactor specs that plan reads, 8 tasks each, n
   assert.deepStrictEqual(r.result.specs.map((s) => [s.slug, s.tasks]), [['simplify-src-3', 8], ['simplify-src-4', 1]]);
   assert.match(read('.tdd-flow/features/simplify-src-3/spec.md'), /Status: draft[\s\S]*Source: tdd-flow simplify-codebase|Source: tdd-flow simplify-codebase[\s\S]*Status: draft/);
   assert.match(read('.tdd-flow/features/simplify-src-4/tasks.md'), /^- \[ \] T-1 Merge parser copy 9 AC 9 \(AC-1\) \[refactor\]$/m);
+  assert.match(read('.tdd-flow/features/simplify-src-3/spec.md'), /^- Status: draft\n- Depends on: none\n/m);
+  assert.deepStrictEqual(parseSpec(read('.tdd-flow/features/simplify-src-3/spec.md')).dependsOn, []);
   for (const slug of ['simplify-src-3', 'simplify-src-4']) {
     setSpecStatus(path.join(dir, `.tdd-flow/features/${slug}/spec.md`), 'approved');
     const p = run(dir, 'plan', { feature: slug, baseline: false });
@@ -1476,6 +1506,11 @@ test('spec-branch approves a draft on feature/<slug> without touching main, and 
   assert.strictEqual(s.ok, true, s.error);
   assert.deepStrictEqual(s.result.runnable.map((x) => [x.slug, x.title, x.resume]), [['simplify-lib', 'Simplify lib', true]]);
   assert.ok(!run(dir, 'specs', {}, fakeClaude([])).result.runnable.some((x) => x.slug === 'simplify-lib'));
+  // Depends on: none from simplify-spec: the queue starts it; set-depends cannot edit a spec that is only on its branch.
+  const q = queue(dir, { slugs: ['simplify-lib'] });
+  assert.strictEqual(q.ok, true, q.error);
+  assert.deepStrictEqual(q.result.ready.map((x) => x.slug), ['simplify-lib']);
+  assert.match(run(dir, 'set-depends', { slug: 'simplify-lib', dependsOn: [] }).error, /only on feature\/simplify-lib/);
   // Taken branch, tracked spec, missing spec.
   write('.tdd-flow/features/simplify-lib/spec.md', '- Status: draft\n');
   write('.tdd-flow/features/simplify-lib/tasks.md', '- [ ] T-1 x (AC-1) [refactor]\n');
@@ -3488,7 +3523,7 @@ else if (a[0] === 'pr' && a[1] === 'merge') {
   execFileSync('git', ['-C', db.origin, 'update-ref', '-d', 'refs/heads/' + p.headRefName]);
   p.state = 'MERGED'; save();
 }
-else if (a[0] === 'run' && a[1] === 'list') console.log(JSON.stringify(db.runs));
+else if (a[0] === 'run' && a[1] === 'list') { console.log(JSON.stringify(db.runs)); if (db.nextRuns) { db.runs = db.nextRuns; delete db.nextRuns; save(); } }
 else if (a[0] === 'run' && a[1] === 'rerun') { /* logged above */ }
 else fail('fake gh: unsupported ' + a.join(' '));
 `, { mode: 0o755 });
@@ -3896,6 +3931,29 @@ test('merge-pr reruns the failed jobs once; a second rerunFailed is refused', ()
   assert.match(second.result.reason, /already retried/);
   assert.deepStrictEqual(gh.calls().split('\n').filter((l) => l.startsWith('run rerun')), ['run rerun 99 --failed']);
   assert.match(runFile(dir, '12-csv').mergeBlocked, /ci \/ test/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+});
+
+test('merge-pr reruns once when CI goes red after a push left the head pending at the start of the call', () => {
+  const run99 = (status, conclusion) => [{ databaseId: 99, name: 'ci', workflowName: 'ci', status, conclusion, url: 'https://example.test/actions/runs/99' }];
+  // The fixer pushed: the new head's runs are still in progress when merge-pr starts, then red while it polls.
+  const later = new Date(Date.now() + 3600e3).toISOString();
+  const { dir, gh, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci', completedAt: later }], runs: run99('in_progress', '') });
+  gh.update((db) => { db.nextRuns = run99('completed', 'failure'); });
+  const reruns = () => gh.calls().split('\n').filter((l) => l.startsWith('run rerun'));
+  const first = mergePr({ rerunFailed: true });
+  assert.strictEqual(first.ok, true, first.error);
+  assert.strictEqual(first.again, true);
+  assert.strictEqual(first.result.step, 'checks');
+  assert.deepStrictEqual(reruns(), ['run rerun 99 --failed']);
+  assert.strictEqual(runFile(dir, '12-csv').mergeRetried, true);
+  assert.strictEqual(runFile(dir, '12-csv').mergeBlocked, undefined);
+  // Red again after the rerun: no second rerun.
+  const second = mergePr({ rerunFailed: true });
+  assert.strictEqual(second.ok, true, second.error);
+  assert.strictEqual(second.again, undefined);
+  assert.match(second.result.reason, /already retried/);
+  assert.deepStrictEqual(reruns(), ['run rerun 99 --failed']);
   assert.ok(!gh.calls().includes('pr merge'), gh.calls());
 });
 

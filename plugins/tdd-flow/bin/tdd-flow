@@ -736,9 +736,11 @@ const CRIT_ID = String.raw`(?:AC|EC)-\d+[a-z]*(?![A-Za-z0-9])`;
 const CRIT_IDS = new RegExp(String.raw`\b${CRIT_ID}`, 'g');
 
 const DEPENDS_LINE = /^([ \t]*[-*]?[ \t]*)\**Depends on\**[ \t]*:[ \t]*\**[ \t]*(.*)$/mi;
+/** The spec header: the text before the first `## ` heading, where the Depends on field lives. */
+const specHeader = (spec) => spec.split(/^## /m)[0];
 
 function parseSpec(spec) {
-  const dep = spec.match(DEPENDS_LINE);
+  const dep = specHeader(spec).match(DEPENDS_LINE);
   // null: no field; []: "none"; else the slugs and `#<n>` issue references as written.
   const dependsOn = !dep ? null : dep[2].replace(/\*+/g, '').trim().toLowerCase() === 'none' ? [] : dep[2].replace(/\*+/g, '').split(',').map((x) => x.trim()).filter(Boolean);
   const status = ((spec.match(STATUS_LINE) || [])[2] || '').toLowerCase();
@@ -805,7 +807,12 @@ function setDepends(inp) {
   if (!SLUG.test(slug || '')) throw new Error(`invalid slug: ${slug}`);
   const root = mainRoot();
   const specFile = (x) => path.join(root, featureDir(x), 'spec.md');
-  if (read(specFile(slug)) == null) throw new Error(`no spec folder for: ${slug}`);
+  if (read(specFile(slug)) == null) {
+    if (showFile(`refs/heads/feature/${slug}`, `${featureDir(slug)}/spec.md`).code === 0) {
+      throw new Error(`${slug} exists only on feature/${slug}: edit its Depends on in spec.md on that branch`);
+    }
+    throw new Error(`no spec folder for: ${slug}`);
+  }
   const graph = new Map();
   for (const d of fs.readdirSync(path.join(root, '.tdd-flow/features'))) {
     const text = read(specFile(d));
@@ -819,12 +826,13 @@ function setDepends(inp) {
   const cycle = dependencyCycle(graph, slug);
   if (cycle) throw new Error(`cycle: ${cycle.join(' → ')}`);
   const text = read(specFile(slug));
+  const header = specHeader(text);
   const line = `**Depends on:** ${list.length ? list.join(', ') : 'none'}`;
   let next;
-  if (DEPENDS_LINE.test(text)) next = text.replace(DEPENDS_LINE, () => line);
-  else if (STATUS_LINE.test(text)) next = text.replace(/^.*Status\**[ \t]*:.*$/mi, (m) => `${m}\n${line}`);
+  if (DEPENDS_LINE.test(header)) next = header.replace(DEPENDS_LINE, () => line);
+  else if (STATUS_LINE.test(header)) next = header.replace(/^.*Status\**[ \t]*:.*$/mi, (m) => `${m}\n${line}`);
   else throw new Error(`no "Status:" line in ${featureDir(slug)}/spec.md`);
-  fs.writeFileSync(specFile(slug), next);
+  fs.writeFileSync(specFile(slug), next + text.slice(header.length));
   return { slug, dependsOn: list, committed: false };
 }
 
@@ -1719,7 +1727,10 @@ function specEntry(slug, { root, base, sessions, wanted, branchOnly }) {
   const baseStatus = committed && committed.code === 0 ? parseSpec(committed.out).status || 'none' : 'none';
   const run = readRun(slug);
   const wtPath = path.join(root, WORKTREES, slug);
-  const e = { slug, specText, textOf, status, baseStatus, dependsOn: parsed.dependsOn, run };
+  // A branch copy from before the field: the field written on the base (set-depends) counts.
+  const dependsOn = parsed.dependsOn ?? (onBranch && onBranch.code === 0
+    ? parseSpec(committed && committed.code === 0 ? committed.out : read(specPath) || '').dependsOn : null);
+  const e = { slug, specText, textOf, status, baseStatus, dependsOn, run };
   const skip = (why) => ({ ...e, why });
   if (status !== 'approved') return skip(`status ${status}${run && run.prUrl ? ` (${run.prUrl})` : ''}`);
   if (committed) {
@@ -3504,7 +3515,7 @@ function simplifySpec(inp) {
     ].join('\n'));
     const spec = [
       `# Simplify ${area}${part}`, '',
-      '- Source: tdd-flow simplify-codebase', `- Slug: ${slug}`, '- Status: draft', `- Date: ${date}`, '',
+      '- Source: tdd-flow simplify-codebase', `- Slug: ${slug}`, '- Status: draft', '- Depends on: none', `- Date: ${date}`, '',
       '## Goal', '',
       `Remove unneeded code in \`${area}\` without changing behaviour: ${chunk.length} refactoring(s) found by the simplifier and confirmed by a second reviewer.`, '',
       '## Context', '',
@@ -4280,7 +4291,8 @@ async function mergePr(inp) {
   // The no-checks grace counts from the first call that saw this head (CI registers the checks of a push late).
   if (!run.checksSince || run.checksSince.sha !== p.headRefOid) save({ checksSince: { sha: p.headRefOid, at: new Date().toISOString() } });
   const retried = Boolean(run.mergeRetried);
-  if (inp.rerunFailed && !retried) {
+  // The one rerun of the head's failed workflow runs: a stop result, or null when no run of the head failed.
+  const rerun = () => {
     const runs = commitRuns(p.headRefOid);
     if (runs.error) return stop('checks', runs.error);
     const failed = runs.checks.filter((c) => c.bucket === 'fail');
@@ -4288,11 +4300,11 @@ async function mergePr(inp) {
       const r = gh('run', 'rerun', String(c.id), '--failed');
       if (r.code !== 0) return stop('checks', ghError(`gh run rerun ${c.id}`, r));
     }
-    if (failed.length) {
-      save({ mergeRetried: true, rerunAt: new Date().toISOString() });
-      return stop('checks', `reran the failed jobs of ${failed.map((c) => c.name).join(', ')}`, { again: true });
-    }
-  }
+    if (!failed.length) return null;
+    save({ mergeRetried: true, rerunAt: new Date().toISOString() });
+    return stop('checks', `reran the failed jobs of ${failed.map((c) => c.name).join(', ')}`, { again: true });
+  };
+  if (inp.rerunFailed && !retried) { const r = rerun(); if (r) return r; }
   // Until the rerun shows up, GitHub still lists the old red result: pending, up to the grace.
   const rerunAt = Date.parse(run.rerunAt);
   const stale = (c) => ['fail', 'cancel'].includes(c.bucket) && Date.parse(c.completedAt) < rerunAt && Date.now() - rerunAt < NO_CHECKS_GRACE_MS;
@@ -4303,6 +4315,8 @@ async function mergePr(inp) {
   const named = (buckets) => w.checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name);
   if (w.again) return stop('checks', w.checks.length ? `CI pending: ${named(['pending']).join(', ')}` : 'no checks reported yet', { again: true });
   if (w.status === 'failed') {
+    // CI went red during this call (e.g. after a fixer push, when the head was still pending at the start).
+    if (inp.rerunFailed && !retried) { const r = rerun(); if (r) return r; }
     const reason = `failed checks: ${named(['fail', 'cancel']).join(', ')}${inp.rerunFailed && retried ? ' (the failed jobs were already retried once)' : ''}`;
     save({ mergeBlocked: reason });
     return stop('checks', reason);
