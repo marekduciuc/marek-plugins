@@ -34,9 +34,15 @@ If the status is `approved` or later (`implemented`, `done`), say that an answer
 
 ## 2. One question at a time
 
+**How a question is asked.** The autopilot, ship-feature and the analyze-requirements workflow ask their questions the same way:
+- Head it `Question <k> of <n> · <id>`, in the user's language (Czech: `Otázka 2 z 5 · Q-7`). `n` is the length of the numbered list printed before the first question. A skipped question still counts. A question that an answer raises adds one to `n`, and its header says so (`Question 6 of 6 (new)`).
+- Write the whole question in chat as plain text first. Then, when the AskUserQuestion tool is available, ask the same question with it as well: header `Q <k>/<n>`, the question text with its id, and options: the assumption or recommendation first (its label ends with `(Recommended)`), then at most two other answers that decide something different, then `Skip`. The user's own wording goes through the dialog's free-text answer. When you cannot name two real answers, ask in text only.
+- The dialog never replaces the text: some screens show only the chat, others only the dialog. A background session has no dialog and asks in text only.
+- One question per message and per dialog. Wait for the answer before the next one.
+
 For each question, in order:
 
-1. Ask it in chat as plain text: the id, the question, why it matters (which AC, edge case or task depends on it) and the assumption. Next to the assumption, show the precedent: the closest earlier answer on the same subject from `tdd-flow decisions` (run it once, before the first question, with `{"slug": "<slug>"}`), as `<other-slug> Q-<m>: <answer> (<date>)`, or "no earlier decision". When the user takes it, write the answer as `<answer>, as decided in <other-slug> Q-<m>`. The user can answer it, accept the assumption, or skip it. Do not ask the next question in the same message. Wait for the answer.
+1. Ask it as above: the id, the question, why it matters (which AC, edge case or task depends on it) and the assumption. Next to the assumption, show the precedent: the closest earlier answer on the same subject from `tdd-flow decisions` (run it once, before the first question, with `{"slug": "<slug>"}`), as `<other-slug> Q-<m>: <answer> (<date>)`, or "no earlier decision". When the user takes it, write the answer as `<answer>, as decided in <other-slug> Q-<m>`. The user can answer it, accept the assumption, or skip it. Do not ask the next question in the same message. Wait for the answer.
 2. Apply the answer to `spec.md` right away:
    - **Move the question.** Take it out of `## Open questions` and put it under `## Resolved questions` (create the section after Open questions if it is missing): `- Q-<n> <question> - **Answer:** <answer> (<dd.MM.yyyy>) → <where it went: AC-3, EC-2, Out of scope, or "no change">`. An accepted assumption is written as `**Answer:** assumption accepted: <assumption>`.
    - **Change what the answer decides.** Edit the acceptance criteria (Given/When/Then), edge cases, out of scope and the task table, and every **Verify** command that lists files, paths or allowed changes the answer touches (for example an allow-list of existing tests that may change). Keep the existing ids. A new criterion takes the next free number (`AC-7`, `EC-4`), and a removed one is deleted, not renumbered, so references stay valid.

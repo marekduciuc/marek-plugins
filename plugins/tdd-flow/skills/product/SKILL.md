@@ -12,7 +12,7 @@ Language: talk in the owner's language (Czech when they write Czech). Everything
 
 `tdd-flow` is the plugin CLI (on the Bash `PATH`); it takes JSON on stdin and prints `{"ok": ..., "result": ...}` or `{"ok": false, "error": ...}`.
 
-**Questions:** every question goes in chat as plain text, one per message, and you wait for the answer. Never leave a question only in a dialog or a file.
+**Questions:** every question goes in chat as plain text, one per message, headed `Question <k>` in the owner's language (Czech: `Otázka 3`; there is no total, because each question builds on the last answer), and you wait for the answer. When the AskUserQuestion tool is available and the question has two to four real answers, ask it there as well, after the text. Never leave a question only in a dialog or a file.
 
 ## 1. Where it runs
 
