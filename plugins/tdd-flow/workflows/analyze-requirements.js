@@ -304,7 +304,7 @@ try {
         source: req.source,
         input,
         questions: triage.questions.slice(0, 5),
-        next: 'No spec was written. Print the questions in chat as a numbered list, then ask them one at a time and wait for each answer. Then run this workflow again with {input: <the same input>, answers: "<every question with its answer>"}; it will not ask again.',
+        next: 'No spec was written. Print the questions in chat as a numbered list, then ask them one at a time and wait for each answer. Head each with "Question <k> of <n>" in the user\'s language; after the text, also ask it with the AskUserQuestion tool when it is available (never only there). Then run this workflow again with {input: <the same input>, answers: "<every question with its answer>"}; it will not ask again.',
       }
     }
     // The estimate is backed by checks the agent cannot argue with: any of them sends the change to the full lane.
