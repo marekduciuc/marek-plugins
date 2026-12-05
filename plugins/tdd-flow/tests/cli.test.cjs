@@ -3430,7 +3430,10 @@ test('roadmapAppend adds nodes, overview rows and a phase without changing exist
 
 /**
  * Fake `gh` backed by a JSON store: repos with a bare git repo and issues. `init` seeds `{repos: [name], issues: {repo: [{number, title, body}]}}`.
- * `FAIL_CREATE_AT=<n>` makes `issue create` fail once when the next issue number is n. Returns the env and a reader of the store.
+ * `FAIL_CREATE_AT=<n>` makes `issue create` fail once when the next issue number is n. Returns the env, a reader of the store
+ * and `calls()`, every gh call so far (one line each). Pull requests: `init` may also seed `{origin: <bare repo>, prs: [{number,
+ * state, url, headRefName, headRefOid}], checks: [gh pr checks rows], runs: [gh run list rows]}`; `pr merge <branch>` marks the PR
+ * MERGED, moves origin's main to the branch tip and deletes the branch there; `run rerun` only logs.
  */
 function fakeGhStore(init = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghstore-'));
@@ -3446,7 +3449,7 @@ function fakeGhStore(init = {}) {
     hook(bare);
     repos[name] = { bare, issues: ((init.issues || {})[name] || []).map((i) => ({ ...i, url: `https://github.test/${name}/issues/${i.number}` })) };
   }
-  fs.writeFileSync(storeFile, JSON.stringify({ repos }));
+  fs.writeFileSync(storeFile, JSON.stringify({ repos, origin: init.origin, prs: init.prs || [], checks: init.checks || [], runs: init.runs || [] }));
   const f = path.join(d, 'gh');
   fs.writeFileSync(f, `#!/usr/bin/env node
 const fs = require('fs'); const path = require('path'); const { execFileSync } = require('child_process');
@@ -3454,6 +3457,8 @@ const file = ${JSON.stringify(storeFile)}; const a = process.argv.slice(2);
 const db = JSON.parse(fs.readFileSync(file, 'utf8')); const save = () => fs.writeFileSync(file, JSON.stringify(db));
 const arg = (n) => a[a.indexOf(n) + 1]; const fail = (m) => { process.stderr.write(m + '\\n'); process.exit(1); };
 const repoName = () => arg('-R') || a[2];
+fs.appendFileSync(path.join(path.dirname(file), 'calls'), a.join(' ') + '\\n');
+const prOf = (ref) => db.prs.find((p) => p.url === ref || p.headRefName === ref || String(p.number) === ref);
 if (a[0] === 'auth') { if (a.join(' ') !== 'auth status --active --hostname github.com') fail('fake gh: unexpected ' + a.join(' ')); process.exit(0); }
 if (a[0] === 'repo' && a[1] === 'view') { if (!db.repos[a[2]]) fail('GraphQL: Could not resolve to a Repository with the name ' + a[2]); console.log(JSON.stringify({ name: a[2].split('/')[1] })); }
 else if (a[0] === 'repo' && a[1] === 'create') { const bare = path.join(path.dirname(file), a[2] + '.git'); fs.mkdirSync(path.dirname(bare), { recursive: true }); execFileSync('git', ['init', '--bare', '-q', '-b', 'main', bare], { stdio: 'ignore' }); fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), ${JSON.stringify(hookText)}, { mode: 0o755 }); db.repos[a[2]] = { bare, issues: [] }; save(); console.log('https://github.test/' + a[2]); }
@@ -3466,9 +3471,21 @@ else if (a[0] === 'issue' && a[1] === 'create') {
   r.issues.push({ number: next, title: arg('--title'), body: fs.readFileSync(arg('--body-file'), 'utf8'), url }); save(); console.log(url);
 }
 else if (a[0] === 'issue' && a[1] === 'edit') { const i = db.repos[arg('-R')].issues.find((x) => x.number === Number(a[2])); i.body = fs.readFileSync(arg('--body-file'), 'utf8'); save(); console.log(i.url); }
+else if (a[0] === 'pr' && a[1] === 'list') { const head = a.includes('--head') ? arg('--head') : null; console.log(JSON.stringify(db.prs.filter((p) => !head || p.headRefName === head))); }
+else if (a[0] === 'pr' && a[1] === 'view') { const p = prOf(a[2]); if (!p) fail('no pull requests found for branch "' + a[2] + '"'); console.log(JSON.stringify(p)); }
+else if (a[0] === 'pr' && a[1] === 'checks') { if (!db.checks.length) fail('no checks reported on the ' + a[2] + ' branch'); console.log(JSON.stringify(db.checks)); }
+else if (a[0] === 'pr' && a[1] === 'merge') {
+  const p = prOf(a[2]); if (!p || p.state !== 'OPEN') fail('no open pull request for ' + a[2]);
+  execFileSync('git', ['-C', db.origin, 'update-ref', 'refs/heads/main', 'refs/heads/' + p.headRefName]);
+  execFileSync('git', ['-C', db.origin, 'update-ref', '-d', 'refs/heads/' + p.headRefName]);
+  p.state = 'MERGED'; save();
+}
+else if (a[0] === 'run' && a[1] === 'list') console.log(JSON.stringify(db.runs));
+else if (a[0] === 'run' && a[1] === 'rerun') { /* logged above */ }
 else fail('fake gh: unsupported ' + a.join(' '));
 `, { mode: 0o755 });
-  return { env: { TDD_FLOW_GH_BIN: f }, store: () => JSON.parse(fs.readFileSync(storeFile, 'utf8')) };
+  const calls = () => { try { return fs.readFileSync(path.join(d, 'calls'), 'utf8'); } catch { return ''; } };
+  return { env: { TDD_FLOW_GH_BIN: f }, store: () => JSON.parse(fs.readFileSync(storeFile, 'utf8')), calls };
 }
 
 test('github-plan creates the repo, commits the files, then epics, children with real numbers and the roadmap', () => {
@@ -3769,4 +3786,103 @@ test('merge-permit refuses bad slugs and a repo without origin', () => {
   assert.match(out.error, /origin/);
   const cwd = process.cwd(); process.chdir(bare.dir);
   try { assert.strictEqual(readPermit(), null); } finally { process.chdir(cwd); }
+});
+
+/**
+ * merge-pr setup: specs 12-csv and 13-chart (depends on 12-csv) on main, a local bare origin, the worktree of 12-csv
+ * with one commit pushed as feature/12-csv, its run `done` with PR #7, and a fake gh holding that open PR. `checks`:
+ * the PR's check rows; `runs`: gh run list rows of the head commit; `permit`: write a merge permit for 12-csv.
+ */
+function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass', link: '', workflow: 'ci' }], runs = [], permit = true } = {}) {
+  const r = queueRepo({ '12-csv': { depends: 'none' }, '13-chart': { depends: '12-csv' } });
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-'));
+  execFileSync('git', ['init', '--bare', '-q', '-b', 'main', origin]);
+  r.g('remote', 'add', 'origin', origin);
+  r.g('push', '-q', 'origin', 'main');
+  const wt = run(r.dir, 'worktree', { slug: '12-csv' }).result.path;
+  fs.writeFileSync(path.join(wt, 'csv.js'), 'module.exports = 1;\n');
+  execFileSync('git', ['add', 'csv.js'], { cwd: wt });
+  execFileSync('git', ['commit', '-qm', 'csv export'], { cwd: wt });
+  execFileSync('git', ['push', '-q', 'origin', 'feature/12-csv'], { cwd: wt });
+  const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt }).toString().trim();
+  const url = 'https://example.test/pr/7';
+  run(r.dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: url });
+  if (permit) run(r.dir, 'merge-permit', { slugs: ['12-csv'] });
+  const gh = fakeGhStore({ origin, prs: [{ number: 7, state: 'OPEN', url, headRefName: 'feature/12-csv', headRefOid: tip }], checks, runs });
+  const mergePr = (input = {}) => run(r.dir, 'merge-pr', { slug: '12-csv', ...input }, { ...gh.env, ...fakeClaude([]) });
+  return { ...r, wt, tip, url, gh, mergePr };
+}
+const MERGE_CALL = 'pr merge feature/12-csv --squash --delete-branch';
+
+test('merge-pr refuses without a merge permit and never calls gh pr merge', () => {
+  const { gh, mergePr, url } = mergeRepo({ permit: false });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: false, step: 'permit', reason: out.result.reason, unblocked: [] });
+  assert.match(out.result.reason, /no valid merge permit lists feature\/12-csv/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.strictEqual(run(mergeRepo().dir, 'merge-pr', { slug: '../x' }).ok, false);
+});
+
+test('merge-pr merges a green PR, fast-forwards main, removes the worktree and names the unblocked spec', () => {
+  const { dir, g, wt, tip, url, gh, mergePr } = mergeRepo();
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, undefined);
+  assert.deepStrictEqual(out.result, { slug: '12-csv', pr: url, merged: true, unblocked: ['13-chart'] });
+  assert.ok(gh.calls().split('\n').includes(MERGE_CALL), gh.calls());
+  assert.strictEqual(g('rev-parse', 'main').toString().trim(), tip);
+  assert.ok(!fs.existsSync(wt));
+  assert.strictEqual(g('branch', '--list', 'feature/12-csv').toString(), '');
+  assert.ok(!fs.existsSync(runFilePath(dir, '12-csv')));
+});
+
+test('merge-pr waits while CI is pending and never merges', () => {
+  const { gh, mergePr, wt } = mergeRepo({ checks: [{ name: 'test', state: 'PENDING', bucket: 'pending', link: '', workflow: 'ci' }] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.match(out.result.reason, /ci \/ test/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.ok(fs.existsSync(wt));
+});
+
+test('merge-pr stops on a red check and records mergeBlocked in the run file', () => {
+  const { dir, gh, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }, { name: 'lint', state: 'SUCCESS', bucket: 'pass', link: '', workflow: 'ci' }] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, undefined);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.match(out.result.reason, /ci \/ test/);
+  assert.doesNotMatch(out.result.reason, /lint/);
+  assert.deepStrictEqual(out.result.unblocked, []);
+  assert.match(runFile(dir, '12-csv').mergeBlocked, /ci \/ test/);
+  assert.strictEqual(runFile(dir, '12-csv').status, 'done');
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+});
+
+test('merge-pr reruns the failed jobs once; a second rerunFailed is refused', () => {
+  const runs = [
+    { databaseId: 99, name: 'ci', workflowName: 'ci', status: 'completed', conclusion: 'failure', url: 'https://example.test/actions/runs/99' },
+    { databaseId: 98, name: 'lint', workflowName: 'lint', status: 'completed', conclusion: 'success', url: 'https://example.test/actions/runs/98' },
+  ];
+  const { dir, gh, tip, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }], runs });
+  const first = mergePr({ rerunFailed: true });
+  assert.strictEqual(first.ok, true, first.error);
+  assert.strictEqual(first.again, true);
+  assert.strictEqual(first.result.merged, false);
+  assert.ok(gh.calls().split('\n').includes(`run list --commit ${tip} --json databaseId,name,workflowName,status,conclusion,url`), gh.calls());
+  assert.strictEqual(runFile(dir, '12-csv').mergeRetried, true);
+  // Still red after the rerun: refused, no second rerun.
+  const second = mergePr({ rerunFailed: true });
+  assert.strictEqual(second.ok, true, second.error);
+  assert.strictEqual(second.again, undefined);
+  assert.strictEqual(second.result.step, 'checks');
+  assert.match(second.result.reason, /already retried/);
+  assert.deepStrictEqual(gh.calls().split('\n').filter((l) => l.startsWith('run rerun')), ['run rerun 99 --failed']);
+  assert.match(runFile(dir, '12-csv').mergeBlocked, /ci \/ test/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
 });

@@ -1299,7 +1299,7 @@ function commitRuns(sha) {
   if (r.code !== 0) return { error: r.err || `gh run list exited ${r.code}` };
   const okC = ['success', 'skipped', 'neutral'];
   return { checks: JSON.parse(r.out || '[]').map((x) => ({
-    name: x.workflowName || x.name, link: x.url,
+    id: x.databaseId, name: x.workflowName || x.name, link: x.url,
     bucket: x.status !== 'completed' ? 'pending' : okC.includes(x.conclusion) ? 'pass' : 'fail',
   })) };
 }
@@ -3257,52 +3257,61 @@ function cleanup() {
   const dirOf = path.join(root, WORKTREES);
   const removed = [], kept = [], notes = [];
   for (const wt of worktreeList().filter((w) => path.dirname(w.path) === realpath(dirOf))) {
-    const slug = path.basename(wt.path);
-    const keep = (why) => kept.push({ slug, why });
-    const branch = `feature/${slug}`;
-    if (!SLUG.test(slug)) { keep('folder name is not a valid slug'); continue; }
-    if (wt.branch !== branch) { keep(wt.branch ? `on branch ${wt.branch}, not ${branch}` : 'detached HEAD'); continue; }
-    const prs = gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state,url,headRefOid', '--limit', '20');
-    if (prs.code !== 0) return { skipped: `gh: ${(prs.err || prs.out).split('\n')[0]}`, removed, kept, notes };
-    let list;
-    try { list = JSON.parse(prs.out || '[]'); } catch { return { skipped: 'gh returned no JSON', removed, kept, notes }; }
-    const open = list.find((p) => p.state === 'OPEN');
-    if (open) { keep(`PR #${open.number} is open`); continue; }
-    const tip = gitOut('rev-parse', `refs/heads/${branch}`);
-    const merged = list.find((p) => p.state === 'MERGED' && p.headRefOid === tip);
-    if (!merged) {
-      const any = list.find((p) => p.state === 'MERGED');
-      keep(any ? `${branch} has commits after the merged PR #${any.number}` : list.length ? `PR #${list[0].number} is ${list[0].state.toLowerCase()}, not merged` : 'no PR');
-      continue;
-    }
-    const run = readRun(slug);
-    const inside = (s) => s.cwd && (realpath(s.cwd) === wt.path || realpath(s.cwd).startsWith(wt.path + path.sep));
-    const own = sessions.filter((s) => inside(s) || (run && run.session && (s.id === run.session || s.sessionId === run.session)));
-    // The PR is merged at this tip, so a background session that only waits (it ended its turn with a question an
-    // earlier or later run answered) has nothing left to do: it goes with the worktree. What keeps it: a session
-    // that works, an interactive one the user has open here, a state this code does not know, and the session of a
-    // run that is not done (a new run on this branch that waits for an answer before its first commit).
-    const current = run && run.status !== 'done' ? findSession(sessions, run, wt.path) : null;
-    const leftover = (s) => s.kind === 'background' && ['blocked', 'idle'].includes(s.state) && !(current && current.id === s.id);
-    const active = own.find((s) => !ENDED.includes(s.state) && !leftover(s));
-    if (active) { keep(`session ${attachRef(sessions, active)} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\``); continue; }
-    const du = exec('du', ['-sk', wt.path]);
-    const freedMb = du.code === 0 ? Math.round(parseInt(du.out, 10) / 1024) : null;
-    const rm = git('worktree', 'remove', wt.path);
-    if (rm.code !== 0) { keep(`git worktree remove refused: ${(rm.err || rm.out).split('\n')[0]}`); continue; }
-    for (const s of own.filter((x) => x.kind === 'background')) {
-      const r = exec(claudeBin(), ['rm', s.id]);
-      if (r.code !== 0) notes.push(`${slug}: claude rm ${s.id} failed: ${(r.err || r.out).split('\n')[0]}`);
-    }
-    try { fs.rmSync(runFile(slug), { force: true }); } catch (e) { notes.push(`${slug}: run file not deleted: ${e.message}`); }
-    // -D: `merged` proved the PR is merged at exactly this tip, so every commit is on GitHub. `-d` would refuse a
-    // squash or rebase merge, whose tip is not in the base branch.
-    const bd = git('branch', '-D', branch);
-    if (bd.code !== 0) notes.push(`${slug}: ${branch} not deleted: ${(bd.err || bd.out).split('\n')[0]}`);
-    removed.push({ slug, pr: merged.url || `#${merged.number}`, freedMb, sessions: own.filter((x) => x.kind === 'background').map((x) => x.id), branchDeleted: bd.code === 0 });
+    const r = cleanupWorktree(wt, sessions, notes);
+    if (r.skipped) return { skipped: r.skipped, removed, kept, notes };
+    if (r.kept) kept.push({ slug: path.basename(wt.path), why: r.kept });
+    else removed.push(r.removed);
   }
   git('worktree', 'prune');
   return { removed, kept, notes };
+}
+
+/**
+ * cleanup for one worktree {path, branch} of .claude/worktrees/: {removed: {slug, pr, freedMb, sessions,
+ * branchDeleted}}, {kept: why}, or {skipped: why} when gh fails. Notes about what could not be tidied go to `notes`.
+ */
+function cleanupWorktree(wt, sessions, notes) {
+  const slug = path.basename(wt.path);
+  const branch = `feature/${slug}`;
+  if (!SLUG.test(slug)) return { kept: 'folder name is not a valid slug' };
+  if (wt.branch !== branch) return { kept: wt.branch ? `on branch ${wt.branch}, not ${branch}` : 'detached HEAD' };
+  const prs = gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state,url,headRefOid', '--limit', '20');
+  if (prs.code !== 0) return { skipped: `gh: ${(prs.err || prs.out).split('\n')[0]}` };
+  let list;
+  try { list = JSON.parse(prs.out || '[]'); } catch { return { skipped: 'gh returned no JSON' }; }
+  const open = list.find((p) => p.state === 'OPEN');
+  if (open) return { kept: `PR #${open.number} is open` };
+  const tip = gitOut('rev-parse', `refs/heads/${branch}`);
+  const merged = list.find((p) => p.state === 'MERGED' && p.headRefOid === tip);
+  if (!merged) {
+    const any = list.find((p) => p.state === 'MERGED');
+    return { kept: any ? `${branch} has commits after the merged PR #${any.number}` : list.length ? `PR #${list[0].number} is ${list[0].state.toLowerCase()}, not merged` : 'no PR' };
+  }
+  const run = readRun(slug);
+  const inside = (s) => s.cwd && (realpath(s.cwd) === wt.path || realpath(s.cwd).startsWith(wt.path + path.sep));
+  const own = sessions.filter((s) => inside(s) || (run && run.session && (s.id === run.session || s.sessionId === run.session)));
+  // The PR is merged at this tip, so a background session that only waits (it ended its turn with a question an
+  // earlier or later run answered) has nothing left to do: it goes with the worktree. What keeps it: a session
+  // that works, an interactive one the user has open here, a state this code does not know, and the session of a
+  // run that is not done (a new run on this branch that waits for an answer before its first commit).
+  const current = run && run.status !== 'done' ? findSession(sessions, run, wt.path) : null;
+  const leftover = (s) => s.kind === 'background' && ['blocked', 'idle'].includes(s.state) && !(current && current.id === s.id);
+  const active = own.find((s) => !ENDED.includes(s.state) && !leftover(s));
+  if (active) return { kept: `session ${attachRef(sessions, active)} is still open (${active.state || 'unknown state'}) - if its work is done, close it with \`claude stop ${active.id}\`` };
+  const du = exec('du', ['-sk', wt.path]);
+  const freedMb = du.code === 0 ? Math.round(parseInt(du.out, 10) / 1024) : null;
+  const rm = git('worktree', 'remove', wt.path);
+  if (rm.code !== 0) return { kept: `git worktree remove refused: ${(rm.err || rm.out).split('\n')[0]}` };
+  for (const s of own.filter((x) => x.kind === 'background')) {
+    const r = exec(claudeBin(), ['rm', s.id]);
+    if (r.code !== 0) notes.push(`${slug}: claude rm ${s.id} failed: ${(r.err || r.out).split('\n')[0]}`);
+  }
+  try { fs.rmSync(runFile(slug), { force: true }); } catch (e) { notes.push(`${slug}: run file not deleted: ${e.message}`); }
+  // -D: `merged` proved the PR is merged at exactly this tip, so every commit is on GitHub. `-d` would refuse a
+  // squash or rebase merge, whose tip is not in the base branch.
+  const bd = git('branch', '-D', branch);
+  if (bd.code !== 0) notes.push(`${slug}: ${branch} not deleted: ${(bd.err || bd.out).split('\n')[0]}`);
+  return { removed: { slug, pr: merged.url || `#${merged.number}`, freedMb, sessions: own.filter((x) => x.kind === 'background').map((x) => x.id), branchDeleted: bd.code === 0 } };
 }
 
 // ---------- dev ports ----------
@@ -4205,10 +4214,99 @@ function mergePermit(inp) {
   return { file, branches, expires };
 }
 
+/**
+ * merge-pr {slug, rerunFailed?}: merges the PR of a finished autopilot run when a merge permit lists its branch. Steps,
+ * in order, each stopping with its name: permit, run (done, with a prUrl), pr (open), sync (sync-base in the spec's
+ * worktree; new commits are pushed and CI waited for), checks (all green; no checks counts as green), merge (squash,
+ * branch deleted), base (fast-forward of the local base branch in the main checkout), cleanup (this spec's worktree).
+ * rerunFailed: before checks, reruns the failed workflow runs of the head commit, once per run (`mergeRetried` in the
+ * run file); red checks write `mergeBlocked` there.
+ * Output: {slug, pr, merged, step?, reason?, unblocked: [specs ready now that waited on this one]}; `again: true` while
+ * CI or sync-base's generate command still runs (the identical call resumes).
+ */
+async function mergePr(inp) {
+  const slug = checkSlug(inp.slug);
+  const root = mainRoot();
+  const branch = `feature/${slug}`;
+  const run = readRun(slug);
+  const pr = (run && run.prUrl) || '';
+  const stop = (step, reason, extra = {}) => ({ slug, pr, merged: false, step, reason, unblocked: [], ...extra });
+  const permit = readPermit();
+  if (!permit || !permit.branches.includes(branch)) return stop('permit', `no valid merge permit lists ${branch} (autopilot --merge writes one for its plan, valid 24 h)`);
+  if (!run || run.status !== 'done' || !pr) return stop('run', !run ? 'no run recorded' : run.status !== 'done' ? `the run is ${run.status}, not done` : 'the run recorded no PR');
+  const view = gh('pr', 'view', pr, '--json', 'state,headRefOid');
+  if (view.code !== 0) return stop('pr', ghError('gh pr view', view));
+  const p = JSON.parse(view.out);
+  if (p.state !== 'OPEN') return stop('pr', `the PR is ${String(p.state).toLowerCase()}, not open`);
+  const waitingOnThis = queue({}).waiting.filter((w) => w.why.startsWith(`depends on ${slug} (`) || w.why.endsWith(` busy with ${slug}`)).map((w) => w.slug);
+
+  const wt = path.join(root, WORKTREES, slug);
+  let sync;
+  try { process.chdir(wt); sync = await syncBase({}); } catch (e) { sync = { reason: e.message }; } finally { process.chdir(root); }
+  if (sync.again) return stop('sync', `sync-base's generate command still runs (${sync.elapsedS} s)`, { again: true });
+  if (sync.reason) return stop('sync', sync.reason);
+  if (sync.merged || sync.regenerated.length) {
+    const push = exec('git', ['push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`], undefined, false, wt);
+    if (push.code !== 0) return stop('sync', `git push of ${branch} failed: ${(push.err || push.out).split('\n')[0]}`);
+    return stop('sync', `${sync.merged ? `merged ${sync.base}` : `regenerated ${sync.regenerated.join(', ')}`} and pushed: CI runs again`, { again: true });
+  }
+
+  const retried = run.mergeRetried === true;
+  if (inp.rerunFailed && !retried) {
+    const runs = commitRuns(p.headRefOid);
+    if (runs.error) return stop('checks', runs.error);
+    const failed = runs.checks.filter((c) => c.bucket === 'fail');
+    for (const c of failed) {
+      const r = gh('run', 'rerun', String(c.id), '--failed');
+      if (r.code !== 0) return stop('checks', ghError(`gh run rerun ${c.id}`, r));
+    }
+    if (failed.length) {
+      writeRun(slug, { ...readRun(slug), mergeRetried: true });
+      return stop('checks', `reran the failed jobs of ${failed.map((c) => c.name).join(', ')}`, { again: true });
+    }
+  }
+  const snap = prChecks(pr);
+  if (snap.error) return stop('checks', snap.error);
+  const named = (buckets) => snap.checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name);
+  const pending = named(['pending']);
+  if (pending.length) return stop('checks', `CI pending: ${pending.join(', ')}`, { again: true });
+  const red = named(['fail', 'cancel']);
+  if (red.length) {
+    const reason = `failed checks: ${red.join(', ')}${inp.rerunFailed && retried ? ' (the failed jobs were already retried once)' : ''}`;
+    writeRun(slug, { ...readRun(slug), mergeBlocked: reason });
+    return stop('checks', reason);
+  }
+
+  const m = gh('pr', 'merge', branch, '--squash', '--delete-branch');
+  if (m.code !== 0) {
+    // gh exits non-zero also when only the local branch could not be deleted (it is checked out in the worktree).
+    const after = gh('pr', 'view', pr, '--json', 'state');
+    if (!(after.code === 0 && JSON.parse(after.out).state === 'MERGED')) return stop('merge', ghError('gh pr merge', m));
+  }
+  const done = (step, reason) => ({ slug, pr, merged: true, step, reason, unblocked: [] });
+  const base = baseBranch();
+  const onBase = gitOut('branch', '--show-current') === base;
+  // Fast-forward only: `fetch origin base:base` refuses a non-fast-forward, `merge --ff-only` too.
+  let ff = git('fetch', '--quiet', 'origin', onBase ? base : `${base}:${base}`);
+  if (ff.code === 0 && onBase) ff = git('merge', '--ff-only', '--quiet', `origin/${base}`);
+  if (ff.code !== 0) return done('base', `fast-forward of ${base} failed: ${(ff.err || ff.out).split('\n')[0]}`);
+  const sessions = claudeSessions(true);
+  if (!sessions) return done('cleanup', 'claude agents is not available, so running sessions cannot be checked');
+  const entry = worktreeList().find((w) => w.path === realpath(wt));
+  const notes = [];
+  if (entry) {
+    const c = cleanupWorktree(entry, sessions, notes);
+    git('worktree', 'prune');
+    if (!c.removed) return done('cleanup', c.kept || c.skipped);
+  }
+  const ready = queue({}).ready.map((x) => x.slug);
+  return { slug, pr, merged: true, unblocked: waitingOnThis.filter((s) => ready.includes(s)), ...(notes.length ? { notes } : {}) };
+}
+
 const COMMANDS = {
   plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
-  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
+  areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
 async function main(argv) {
