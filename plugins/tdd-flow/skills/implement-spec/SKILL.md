@@ -181,6 +181,17 @@ If there are Important findings, run the workflow `tdd-flow:tdd-implement` once 
 
 Nit and Pre-existing findings are not fixed; they go into the PR body.
 
+**Follow-ups.** A postponed change must not stay only in `review.md` or the PR body: nobody reads either after the merge. Collect:
+
+- `Deferred:` findings of the task reviews that no later task picked up: `grep -n "Deferred:" .tdd-flow/features/<slug>/review.md`, without those a later section reports again with `Was deferred in`;
+- Nit and Pre-existing findings that ask for a change outside this PR: a duplicate to extract, classes to merge, a pattern later specs will copy. Not style nits.
+
+None → skip. Otherwise record them once:
+
+- `tracker: github` in `stack.md` → one issue, `gh issue create --title "Follow-ups of <slug>" --body-file <file>`: one line per finding with `file:line`, what to change and what makes it due, plus the spec's path. Its link goes into the PR body under **Code review**.
+- another tracker or none → append the same lines to the first file of `append-only files` in `stack.md` (for example `TODOS.md`) and commit it as `docs(<slug>): follow-ups`.
+- neither → list them in the final report as "follow-ups not recorded".
+
 ## 5. Push and open the PR
 
 1. `gh pr list --head feature/<slug> --state all --json number,state,url --limit 1`
@@ -214,7 +225,7 @@ Nit and Pre-existing findings are not fixed; they go into the PR body.
    - **Simplification**: the changes step 2 applied (commits). Also, with their reasons: proposals refuted by the verifier (`dropped`), proposals set aside, with the patch path, and proposals that no longer applied. "Lean already" if there were none.
    - **Decisions reused**: each question answered from an earlier decision (question, answer, source spec and Q id), if any
    - **Decisions made by the session**: each plan question you decided yourself (Q id, question, answer, the options not taken and why), if any, so the reviewer can overrule them before the merge
-   - **Code review**: counts per tag; what the fix round fixed; Nit and Pre-existing findings as a list; findings dropped or set aside, with the reason
+   - **Code review**: counts per tag; what the fix round fixed; Nit and Pre-existing findings as a list; findings dropped or set aside, with the reason; the follow-up issue or file, if step 4 recorded follow-ups
    - **Fixed during the run**: each block the fixer repaired (step, `cause`, `changes`), if any
    - **Flaky suite runs**: each entry of `runs` from `tdd-flow flaky` (pass `{}` on stdin): the command, the time and the first lines of `summary`. These suite runs failed and passed when run again on the same files. Leave the section out when `runs` is empty
    - **Not verified here**: the `unverified` list from step 1 (verify commands and browser checks that could not run), if any
