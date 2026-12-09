@@ -11,12 +11,12 @@ const SESSION = { cwd: ROOT, surface: 'terminal', isInteractive: true } as const
 
 const RUNNING: StatusRow = {
   slug: '82-ux-fixes-68f-focus', status: 'running', done: 5, total: 10, current: 'T-6 Settings: inline category…', prUrl: 'https://github.com/o/r/pull/90',
-  details: '', attach: 'claude attach form-error-focus', task: 'T-6', phase: 'GREEN', issueUrl: 'https://github.com/o/r/issues/82',
+  details: '', attach: 'claude attach 75e0d7f4', task: 'T-6', phase: 'GREEN', issueUrl: 'https://github.com/o/r/issues/82',
   title: 'UX fixes', session: 'form-error-focus', sessionState: 'working', at: '2026-11-11T10:00:00.000Z',
   position: 6, issueNumber: 82, prNumber: 90,
 }
 const DECISION: StatusRow = {
-  ...RUNNING, slug: '23-csv', status: 'blocked', done: 2, total: 4, current: 'T-3 Export', prUrl: '', attach: 'claude attach csv-export-flow',
+  ...RUNNING, slug: '23-csv', status: 'blocked', done: 2, total: 4, current: 'T-3 Export', prUrl: '', attach: 'claude attach d6784d48',
   phase: '', issueUrl: '', details: 'needs a decision', sessionState: 'done', position: 3, issueNumber: null, prNumber: null,
   decision: { id: 'Q-2', question: 'Keep the old export?', recommendation: 'Keep it', options: ['Keep it', 'Drop it'], tasks: ['T-3', 'T-4'] },
 }
@@ -33,10 +33,10 @@ function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail
   let releaseRestart = (): void => undefined
   const w = {
     /** What `tdd-flow restart` prints; it answers only after `release()` while `isRestartHeld`. */
-    restartOut: { ok: true, shape: '', result: { slug: '', session: 'new-7', name: 'x', attach: 'claude attach x', notes: [] } } as object,
+    restartOut: { ok: true, shape: '', result: { slug: '', session: 'new-7', name: 'x', attach: 'claude attach new-7', notes: [] } } as object,
     isRestartHeld: false,
     /** What `tdd-flow open-session` prints. */
-    openOut: { ok: true, shape: '', result: { attach: 'claude attach form-error-focus', app: 'iTerm', action: 'opened' } } as object,
+    openOut: { ok: true, shape: '', result: { attach: 'claude attach 75e0d7f4', app: 'iTerm', action: 'opened' } } as object,
     release: () => releaseRestart(),
     rows: opts.rows ?? [RUNNING],
     runs: [] as { argv: readonly string[]; cwd?: string; stdin?: string }[],
@@ -153,7 +153,7 @@ test('rows render with status, tasks, phase, issue and PR links and the attach c
     const words = (await ui.findAll({ type: 'Text', text: /^(running|stalled)$/ })).map(t => t.text)
     expect(words).toEqual(['stalled', 'running'])
     expect((await ui.find({ type: 'Text', text: /5\/10 done · T-6 Settings/ }))?.text).toBe('  5/10 done · T-6 Settings: inline category…')
-    expect((await ui.find({ type: 'Text', text: /GREEN/ }))?.text).toMatch(/^  GREEN · issue #82 · PR #90 · claude attach form-error-focus$/)
+    expect((await ui.find({ type: 'Text', text: /GREEN/ }))?.text).toMatch(/^  GREEN · issue #82 · PR #90 · claude attach 75e0d7f4$/)
     const links = (await ui.findAll({ type: 'Link' })).map(l => [l.props.href, l.text])
     expect(links.slice(0, 2)).toEqual([['https://github.com/o/r/issues/82', 'issue #82'], ['https://github.com/o/r/pull/90', 'PR #90']])
     expect((await ui.find({ type: 'Text', text: /session is idle without a report$/ }))?.text).toBe('  session is idle without a report')
@@ -161,7 +161,7 @@ test('rows render with status, tasks, phase, issue and PR links and the attach c
     await ui.press({ key: 'copy:82-ux-fixes-68f-focus' })
     await ui.unmount()
   }
-  expect(w.copied).toEqual(['claude attach form-error-focus', 'claude attach form-error-focus'])
+  expect(w.copied).toEqual(['claude attach 75e0d7f4', 'claude attach 75e0d7f4'])
 })
 
 test('the open button runs tdd-flow open-session with the attach command; only a failure is logged', async ($, on) => {
@@ -175,11 +175,11 @@ test('the open button runs tdd-flow open-session with the attach command; only a
   await ui.press({ key: 'open:82-ux-fixes-68f-focus' })
   const call = w.runs.find(r => r.argv[1] === 'open-session')
   expect(call?.argv[0]?.endsWith('/bin/tdd-flow')).toBe(true)
-  expect(call?.stdin).toBe('{"attach":"claude attach form-error-focus"}')
+  expect(call?.stdin).toBe('{"attach":"claude attach 75e0d7f4"}')
   expect(w.logs).toEqual([])
   w.openOut = { ok: false, shape: '', error: 'not allowed to control iTerm: allow it in System Settings > Privacy & Security > Automation\nmore' }
   await ui.press({ key: 'open:82-ux-fixes-68f-focus' })
-  expect(w.logs).toEqual(['tdd-flow: open claude attach form-error-focus: not allowed to control iTerm: allow it in System Settings > Privacy & Security > Automation'])
+  expect(w.logs).toEqual(['tdd-flow: open claude attach 75e0d7f4: not allowed to control iTerm: allow it in System Settings > Privacy & Security > Automation'])
   await ui.unmount()
 })
 
