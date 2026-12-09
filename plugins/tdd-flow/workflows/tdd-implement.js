@@ -152,8 +152,16 @@ const TEST_RUN = { repeat: 9, stallMs: 2400000 }
 // cli() recomputes it over the schema's paths, plus an optional o.check(result) -> problem, and on a mismatch has the
 // worker model relay the saved output again (`tdd-flow replay`, the command does not run twice). A relay that still
 // fails returns `relayFailed: true`: the command may have run, so the caller must not treat it as a CLI error.
-const cliSchema = (schema) => ({ type: 'object', required: ['ok', 'shape'], properties: {
-  ok: { type: 'boolean' }, shape: str, error: str, fallback: { type: 'boolean' }, again: { type: 'boolean' }, result: schema } })
+// `shapeHash` is a token of `shape` the agent cannot recompute: a relay that cut an array and `shape` with it fails.
+// The first call of a run carries `_run`: the CLI refuses it (`repeatBlocked`) while the same args failed before on an
+// unchanged tree and plugin, and cli() throws that refusal. recordFailure(e) records a thrown error for that check.
+const cliSchema = (schema) => ({ type: 'object', required: ['ok', 'shape', 'shapeHash'], properties: {
+  ok: { type: 'boolean' }, shape: str, shapeHash: str, error: str, fallback: { type: 'boolean' }, again: { type: 'boolean' }, repeatBlocked: { type: 'boolean' }, result: schema } })
+function hashOf(text) {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619)
+  return (h >>> 0).toString(36)
+}
 function shapeOf(v, p = '', out = []) {
   if (Array.isArray(v)) {
     if (v.length) out.push(`${p}=${v.length}`)
@@ -166,6 +174,7 @@ function shapeOf(v, p = '', out = []) {
 const inSchema = (schema, p) => !!p.split('.').reduce((s, seg) => s && (/^\d+$/.test(seg) ? s.items : s.properties && s.properties[seg]), schema)
 function relayProblem(r, schema, check) {
   if (typeof r.shape !== 'string') return 'no shape in the relayed output'
+  if (r.shapeHash !== hashOf(r.shape)) return 'the relayed shape is not the one the CLI printed (shapeHash differs)'
   if (r.ok && (!r.result || typeof r.result !== 'object')) return 'no result in the relayed output'
   const pick = (entries) => entries.filter(e => inSchema(schema, e.slice(0, e.lastIndexOf('='))))
   const want = pick(r.shape.split(' ').filter(Boolean)), got = pick(shapeOf(r.result || {}))
@@ -183,6 +192,14 @@ const relayRun = (() => {
   return (h >>> 0).toString(36)
 })()
 let relays = 0
+const runArgs = () => (typeof args === 'undefined' ? null : args)
+async function recordFailure(e) {
+  if (e && e.repeatBlocked) return
+  try {
+    await cli('run-failed', { workflow: typeof meta === 'undefined' ? 'workflow' : meta.name, args: runArgs(), error: String((e && e.message) || e) },
+      { type: 'object', properties: { recorded: str } }, { label: 'record failure', final: true })
+  } catch { /* the error itself is what the caller sees */ }
+}
 async function cli(cmd, input, schema, o = {}) {
   const id = `${cmd}-${relayRun}-${++relays}`, label = o.label || cmd
   const relay = (command, stdin, model, lbl) => run(
@@ -191,8 +208,11 @@ async function cli(cmd, input, schema, o = {}) {
     'Return the printed JSON object as your structured output, every field and array item exactly as printed.',
     { agentType: A('script-runner'), model, effort: 'low', schema: cliSchema(schema), label: lbl, phase: o.phase, ...(o.stallMs ? { stallMs: o.stallMs } : {}) },
     o.final)
-  let r = await relay(cmd, { ...input, _relay: id }, o.model || M.light, label)
+  const first = relays === 1 && cmd !== 'run-failed'
+  const runInfo = first ? { _run: { workflow: typeof meta === 'undefined' ? 'workflow' : meta.name, args: runArgs() } } : {}
+  let r = await relay(cmd, { ...input, _relay: id, ...runInfo }, o.model || M.light, label)
   if (!r) return { ok: false, relayFailed: true, error: 'script-runner agent failed' }
+  if (r.repeatBlocked) { const e = new Error(r.error || 'tdd-flow: this run failed before unchanged'); e.repeatBlocked = true; throw e }
   let problem = relayProblem(r, schema, o.check)
   if (problem) {
     log(`${label}: ${problem} - relaying the saved output again on ${M.worker}`)
@@ -202,6 +222,9 @@ async function cli(cmd, input, schema, o = {}) {
   }
   return r
 }
+
+// Everything below runs inside this try: a run that throws is recorded, so the same run is not started again unchanged.
+try {
 
 // ---------- Plan ----------
 phase('Plan')
@@ -809,4 +832,8 @@ return {
   unverified: [...unverified.values()],
   logs: [`${dir}/tdd-log.md`, `${dir}/review.md`],
   next: 'Run /tdd-flow:document, then /tdd-flow:deploy.',
+}
+} catch (e) {
+  await recordFailure(e)
+  throw e
 }

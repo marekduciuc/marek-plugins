@@ -33,7 +33,9 @@ TDD_FLOW_JSON
    `allowed: false` → report blocked as above, with `why`.
 2. Dispatch the `tdd-flow:fixer` agent with the Agent tool, `model: "fable"` and `effort: "high"` (this skill asks for both), and a prompt that gives the slug, the base branch, the step and the full reason. Wait for its report.
 3. By its `status`:
-   - `fixed` → run the step it names in `resume` again and go on from there. Keep `cause` and `changes` for the PR body (**Fixed during the run**).
+   - `fixed` → run the step it names in `resume` again and go on from there; a workflow step gets `"retryReason": "<its cause>"` added to its args (as an object), because a fix the tree does not show (an installed dependency, a service started) would otherwise be refused as an unchanged repeat. Keep `cause` and `changes` for the PR body (**Fixed during the run**).
+
+A workflow that stops with "failed with these args ... and nothing has changed since" was refused as an unchanged repeat of a failed run: never start it again as it is. Give its earlier error to the fixer as the reason (above).
    - `decision` → **report a decision** with its `user` text.
    - `blocked`, or no usable report → report blocked with its `cause` and `user` text.
 
