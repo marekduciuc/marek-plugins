@@ -8,7 +8,7 @@ const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
 
 const CLI = path.join(__dirname, '..', 'bin', 'tdd-flow');
-const { parseSpec, parseTasks, parseTaskTable, compact, kebab, onMergeSummary, setSpecStatus, shapeOf, specTitle } = require(CLI);
+const { parseSpec, parseTasks, parseTaskTable, compact, kebab, onMergeSummary, setSpecStatus, shapeOf, hashOf, specTitle } = require(CLI);
 const { checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend } = require(CLI);
 const { specPaths, serialGroups, readStack, readPermit } = require(CLI);
 
@@ -774,7 +774,7 @@ test('board leaves out worktrees that are not on a feature/<slug> branch', () =>
 
 test('status returns no rows outside a repo and in a repo with no spec run, and never throws', () => {
   const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
-  assert.deepStrictEqual(run(plain, 'status', {}, fakeClaude([])), { ok: true, shape: '', result: { rows: [], paneSeen: false } });
+  assert.deepStrictEqual(run(plain, 'status', {}, fakeClaude([])), { ok: true, shape: '', result: { rows: [], paneSeen: false }, shapeHash: hashOf('') });
   assert.deepStrictEqual(run(trackedRepo().dir, 'status', {}, fakeClaude([])).result, { rows: [], paneSeen: false });
 });
 
@@ -1290,7 +1290,7 @@ test('plan gives criteria only to the tasks the run reaches and reports taskCoun
 function relayHelpers() {
   const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8');
   const block = src.match(/\/\/ Deterministic steps[\s\S]*?\nasync function cli\([\s\S]*?\n}\n/)[0];
-  return new Function('str', `${block}\nreturn { shapeOf, relayProblem };`)({ type: 'string' });
+  return new Function('str', `${block}\nreturn { shapeOf, relayProblem, hashOf };`)({ type: 'string' });
 }
 
 test('every output carries the shape of its result, and replay prints a saved output again', () => {
@@ -1313,12 +1313,31 @@ test('relayProblem catches dropped items and fields, ignores paths outside the s
   const { shapeOf: wfShape, relayProblem } = relayHelpers();
   const schema = { type: 'object', properties: { tasks: { type: 'array', items: { type: 'object', properties: { behaviours: { type: 'array' } } } } } };
   const cli = { tasks: [{ behaviours: [1, 2] }, { behaviours: [] }], extra: [1] };
-  const shape = wfShape(cli).join(' ');
-  assert.strictEqual(relayProblem({ ok: true, shape, result: { tasks: cli.tasks } }, schema), '');
-  assert.match(relayProblem({ ok: true, shape, result: { tasks: [cli.tasks[0]] } }, schema), /CLI: tasks=2; relayed: tasks=1/);
-  assert.match(relayProblem({ ok: true, shape, result: { tasks: [{ behaviours: [] }, { behaviours: [] }] } }, schema), /tasks\.0\.behaviours=2/);
+  const shape = wfShape(cli).join(' '), shapeHash = hashOf(shape);
+  assert.strictEqual(relayProblem({ ok: true, shape, shapeHash, result: { tasks: cli.tasks } }, schema), '');
+  assert.match(relayProblem({ ok: true, shape, shapeHash, result: { tasks: [cli.tasks[0]] } }, schema), /CLI: tasks=2; relayed: tasks=1/);
+  assert.match(relayProblem({ ok: true, shape, shapeHash, result: { tasks: [{ behaviours: [] }, { behaviours: [] }] } }, schema), /tasks\.0\.behaviours=2/);
   assert.match(relayProblem({ ok: true, result: cli }, schema), /no shape/);
-  assert.strictEqual(relayProblem({ ok: true, shape, result: { tasks: cli.tasks } }, schema, () => 'custom'), 'custom');
+  assert.strictEqual(relayProblem({ ok: true, shape, shapeHash, result: { tasks: cli.tasks } }, schema, () => 'custom'), 'custom');
+});
+
+test('relayProblem refuses a shape the relay cut together with the array (shapeHash no longer matches)', () => {
+  const { relayProblem, hashOf: wfHash } = relayHelpers();
+  const schema = { type: 'object', properties: { otherSpecs: { type: 'array' } } };
+  const printed = 'otherSpecs=48';
+  assert.strictEqual(wfHash(printed), hashOf(printed));
+  // session 7fc62725: the agent shortened the array; a matching shorter shape must not pass.
+  assert.match(relayProblem({ ok: true, shape: 'otherSpecs=2', shapeHash: hashOf(printed), result: { otherSpecs: [1, 2] } }, schema), /shapeHash differs/);
+  assert.match(relayProblem({ ok: true, shape: printed, result: { otherSpecs: [] } }, schema), /shapeHash differs/);
+});
+
+test('every CLI output carries the hash of its shape, also an error and a replay', () => {
+  const { dir } = repo();
+  const ok = run(dir, 'plan', { _relay: 'plan-h-1' });
+  assert.strictEqual(ok.shapeHash, hashOf(ok.shape));
+  assert.strictEqual(run(dir, 'replay', { id: 'plan-h-1' }).shapeHash, ok.shapeHash);
+  const err = run(dir, 'nope', {});
+  assert.strictEqual(err.shapeHash, hashOf(''));
 });
 
 /** Fake `gh` printing the given PR list; `exit 1` when prs is null. */
@@ -1559,7 +1578,9 @@ function cliWithReplies(replies, args) {
   const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8');
   const block = src.match(/\/\/ Deterministic steps[\s\S]*?\nasync function cli\([\s\S]*?\n}\n/)[0];
   const labels = [], prompts = [];
-  const fakeRun = async (prompt, opts) => { labels.push(opts.label); prompts.push(prompt); return replies.shift(); };
+  // A scripted reply gets the shapeHash the CLI prints unless the test sets one.
+  const withHash = (r) => (r && typeof r === 'object' && !('shapeHash' in r) ? { ...r, shapeHash: hashOf(r.shape || '') } : r);
+  const fakeRun = async (prompt, opts) => { labels.push(opts.label); prompts.push(prompt); return withHash(replies.shift()); };
   const cli = new Function('str', 'run', 'log', 'A', 'M', 'args', `${block}\nreturn cli;`)({ type: 'string' }, fakeRun, () => {}, (n) => n, { light: 'haiku', worker: 'sonnet' }, args);
   return { cli, labels, prompts };
 }
@@ -1613,6 +1634,65 @@ test('cli() marks a relay that never brings the result as relayFailed, but not a
   const cliError = await cliWithReplies([{ ok: false, shape: '', error: 'git commit failed' }]).cli('commit', {}, COMMIT_SCHEMA);
   assert.strictEqual(cliError.ok, false);
   assert.strictEqual(cliError.relayFailed, undefined);
+});
+
+test('a failed run is refused unchanged: a change to the tree or a retryReason lets it start', () => {
+  const { dir, write } = repo();
+  const runInfo = { workflow: 'analyze-requirements', args: { feature: '55-x', mode: 'recheck' } };
+  assert.strictEqual(run(dir, 'run-failed', { ...runInfo, error: 'context not relayed completely' }).ok, true);
+  // The same args in another key order or as a JSON string are the same run.
+  for (const args of [{ mode: 'recheck', feature: '55-x' }, '{"feature": "55-x", "mode": "recheck"}']) {
+    const r = run(dir, 'plan', { _run: { workflow: 'analyze-requirements', args } });
+    assert.strictEqual(r.repeatBlocked, true);
+    assert.match(r.error, /failed with these args .* context not relayed completely/s);
+    assert.match(r.error, /review-run/);
+  }
+  // Other args, or no _run (every later call of a run), are not checked.
+  assert.strictEqual(run(dir, 'plan', { _run: { workflow: 'analyze-requirements', args: { feature: '56-y', mode: 'recheck' } } }).repeatBlocked, undefined);
+  assert.strictEqual(run(dir, 'plan', {}).repeatBlocked, undefined);
+  // A changed file lets it start.
+  write('notes.txt', 'changed\n');
+  assert.strictEqual(run(dir, 'plan', { _run: runInfo }).repeatBlocked, undefined);
+  fs.rmSync(path.join(dir, 'notes.txt'));
+  assert.strictEqual(run(dir, 'plan', { _run: runInfo }).repeatBlocked, true);
+  // A retryReason lets it start once and uses the record up.
+  const retry = { workflow: 'analyze-requirements', args: { feature: '55-x', mode: 'recheck', retryReason: 'rate limit' } };
+  assert.strictEqual(run(dir, 'plan', { _run: retry }).repeatBlocked, undefined);
+  assert.strictEqual(run(dir, 'plan', { _run: runInfo }).repeatBlocked, undefined);
+});
+
+test('cli() sends _run only with the first call of a run and throws a refused repeat', async () => {
+  const { cli, prompts } = cliWithReplies([{ ok: true, shape: '', result: {} }, { ok: true, shape: '', result: {} }], { feature: 'a' });
+  await cli('context', {}, COMMIT_SCHEMA);
+  await cli('commit', {}, COMMIT_SCHEMA);
+  const stdins = prompts.map((p) => JSON.parse(p.split('\n')[3]));
+  assert.deepStrictEqual(stdins[0]._run.args, { feature: 'a' });
+  assert.strictEqual(stdins[1]._run, undefined);
+  const refused = cliWithReplies([{ ok: false, repeatBlocked: true, shape: '', error: 'tdd-flow: x failed with these args' }]);
+  await assert.rejects(refused.cli('context', {}, COMMIT_SCHEMA), (e) => e.repeatBlocked === true && /failed with these args/.test(e.message));
+});
+
+test('a workflow that throws records the failure, and a refused repeat is not recorded again', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'deploy.js'), 'utf8').replace(/^export const meta/m, 'const meta');
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const go = async (first) => {
+    const sent = [];
+    const agent = async (prompt) => {
+      const cmd = prompt.match(/tdd-flow (\S+) <</)[1];
+      sent.push({ cmd, stdin: JSON.parse(prompt.split('\n')[3]) });
+      const out = cmd === 'run-failed' ? { ok: true, shape: '', result: { recorded: 'x' } } : first;
+      return { ...out, shapeHash: hashOf(out.shape || '') };
+    };
+    await assert.rejects(new AsyncFunction('args', 'agent', 'phase', 'log', src)({ feature: '12-csv' }, agent, () => {}, () => {}));
+    return sent;
+  };
+  const failed = await go({ ok: false, shape: '', error: 'not a git repository' });
+  assert.deepStrictEqual(failed.map((x) => x.cmd), ['preflight', 'run-failed']);
+  assert.strictEqual(failed[1].stdin.workflow, 'deploy');
+  assert.deepStrictEqual(failed[1].stdin.args, { feature: '12-csv' });
+  assert.match(failed[1].stdin.error, /preflight failed/);
+  const refused = await go({ ok: false, repeatBlocked: true, shape: '', error: 'tdd-flow: deploy failed with these args' });
+  assert.deepStrictEqual(refused.map((x) => x.cmd), ['preflight']);
 });
 
 test('commit run again after it went through reports the existing commit and keeps the tick', () => {
@@ -2461,7 +2541,8 @@ async function runDeploy({ cliOut, agents }) {
       const cmd = prompt.match(/tdd-flow (\S+) <</)[1];
       calls.push(cmd);
       const r = cliOut[cmd];
-      return r && r.ok ? { ...r, shape: shapeOf(r.result).join(' ') } : r || { ok: false, shape: '', error: `no scripted output for ${cmd}` };
+      const out = r && r.ok ? { ...r, shape: shapeOf(r.result).join(' ') } : r || { ok: false, shape: '', error: `no scripted output for ${cmd}` };
+      return { ...out, shapeHash: hashOf(out.shape || '') };
     }
     calls.push(o.label);
     return agents[o.label];
@@ -2651,8 +2732,9 @@ test('context with a feature reads the requirement from the spec Source and keep
   assert.strictEqual(r.ok, true, r.error);
   assert.deepStrictEqual(r.result.spec, { slug: 'a-export', title: 'CSV export', status: 'approved', source: 'docs/req.md' });
   assert.deepStrictEqual([r.result.req.slug, r.result.req.text], ['a-export', '# CSV export renamed\n\nUsers export a report.\n']);
-  assert.ok(!r.result.otherSpecs.some((s) => s.slug === 'a-export'));
-  assert.deepStrictEqual(r.result.decisions.map((d) => d.slug), []);
+  const [specs, decisions] = digestOf(r.result);
+  assert.ok(!specs.some((s) => s.slug === 'a-export'));
+  assert.deepStrictEqual(decisions.map((d) => d.slug), []);
   // A spec written from prompt text has no requirement to fetch.
   const t = run(dir, 'context', { feature: 'b-text' }).result;
   assert.deepStrictEqual([t.spec.source, t.req], ['prompt', undefined]);
@@ -2680,7 +2762,10 @@ test('decisions prefers the worktree copy, reads feature/* branches, and works f
   assert.deepStrictEqual(run(wt, 'decisions', {}).result.decisions.map((d) => d.slug), ['12-csv', 'c-branch']);
 });
 
-test('context returns the other specs and their decisions, without the spec being analysed', () => {
+/** The digest files of a context result: [specs, decisions] as parsed JSON Lines. */
+const digestOf = (r) => [r.digest.specsFile, r.digest.decisionsFile].map((f) => fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+
+test('context writes the other specs and their decisions to digest files, without the spec being analysed', () => {
   const { dir, g, write } = trackedRepo();
   write('.tdd-flow/features/a-export/spec.md', decidedSpec('CSV export', '- Q-1 Delimiter? - **Answer:** semicolon (03.11.2026) → AC-1'));
   write('.tdd-flow/features/a-export/tasks.md', '- [ ] T-1 Export (AC-1)\n');
@@ -2689,19 +2774,43 @@ test('context returns the other specs and their decisions, without the spec bein
   write('docs/req.md', '# CSV export\n\nAgain.\n');
   const r = run(dir, 'context', { input: 'Users import a CSV' });
   assert.strictEqual(r.ok, true, r.error);
-  const byslug = Object.fromEntries(r.result.otherSpecs.map((s) => [s.slug, s]));
+  // The output names the files and counts; the lists themselves are not in it (the relay agent cannot retype 150 KB).
+  assert.strictEqual(r.result.otherSpecs, undefined);
+  assert.strictEqual(r.result.decisions, undefined);
+  assert.deepStrictEqual([r.result.digest.otherSpecs, r.result.digest.decisions], [2, 1]);
+  assert.strictEqual(r.shape, '');
+  const [specs, decisions] = digestOf(r.result);
+  const byslug = Object.fromEntries(specs.map((x) => [x.slug, x]));
   assert.deepStrictEqual(Object.keys(byslug), ['12-csv', 'a-export']);
   const a = byslug['a-export'];
   assert.deepStrictEqual([a.title, a.status, a.acs, a.outOfScope], ['CSV export', 'approved', [{ id: 'AC-1', name: 'Export works' }], ['PDF export', 'Scheduling']]);
   assert.strictEqual(a.path, 'main:.tdd-flow/features/a-export/spec.md');
   assert.deepStrictEqual(byslug['12-csv'].acs.map((c) => c.id), ['AC-1', 'AC-2']);
-  assert.deepStrictEqual(r.result.decisions.map((d) => `${d.slug} ${d.id} ${d.answer}`), ['a-export Q-1 semicolon']);
+  assert.deepStrictEqual(decisions.map((d) => `${d.slug} ${d.id} ${d.answer}`), ['a-export Q-1 semicolon']);
+  // The files are in the checkout, ignored by a .gitignore of their own: git status stays clean.
+  assert.ok(r.result.digest.specsFile.startsWith(fs.realpathSync(dir)) || r.result.digest.specsFile.startsWith(dir));
+  assert.strictEqual(g('status', '--porcelain', '--untracked-files=all').toString().split('\n').filter((l) => l.includes('digest')).length, 0);
   // A file input whose slug names an existing spec leaves that spec out.
   const f = run(dir, 'context', { input: 'docs/req.md' }).result;
   assert.strictEqual(f.req.slug, 'csv-export');
   write('docs/req.md', '# A export\n\nAgain.\n');
   const again = run(dir, 'context', { input: 'docs/req.md' }).result;
-  assert.deepStrictEqual([again.otherSpecs.map((s) => s.slug), again.decisions], [['12-csv'], []]);
+  const [s2, d2] = digestOf(again);
+  assert.deepStrictEqual([s2.map((x) => x.slug), d2], [['12-csv'], []]);
+});
+
+test('context of a repo with many specs stays small: the relayed output does not grow with the specs', () => {
+  const { dir, g, write } = trackedRepo();
+  for (let i = 0; i < 60; i++) {
+    write(`.tdd-flow/features/s${i}-x/spec.md`, decidedSpec(`Spec ${i}`, `- Q-1 Long question ${'x'.repeat(300)}? - **Answer:** ${'y'.repeat(300)} (03.11.2026) → AC-1`));
+  }
+  g('add', '.tdd-flow');
+  g('commit', '-qm', 'specs');
+  const out = execFileSync(process.execPath, [CLI, 'context'], { cwd: dir, input: JSON.stringify({ feature: 's0-x' }) }).toString();
+  assert.ok(out.length < 4000, `context printed ${out.length} bytes`);
+  const r = JSON.parse(out);
+  assert.deepStrictEqual([r.result.digest.otherSpecs, r.result.digest.decisions], [60, 59]);
+  assert.strictEqual(digestOf(r.result)[0].some((x) => x.slug === 's0-x'), false);
 });
 
 // ---------- phase, suite {phase}, answer-decision (0.25.0) ----------

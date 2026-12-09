@@ -71,18 +71,16 @@ const REQ = {
     issueId: str, slug: str, problem: str,
   },
 }
-// Earlier decisions: `## Resolved questions` entries of the other specs (tdd-flow decisions).
-const DECISIONS = { type: 'array', items: { type: 'object', required: ['slug', 'id', 'question', 'answer'],
-  properties: { slug: str, title: str, id: str, question: str, answer: str, date: str, where: str } } }
-// A digest of every other spec, for the cross-spec critic: it opens only the specs it suspects.
-const OTHER_SPECS = { type: 'array', items: { type: 'object', required: ['slug', 'path'], properties: {
-  slug: str, title: str, status: str, path: str, outOfScope: strs,
-  acs: { type: 'array', items: { type: 'object', required: ['id', 'name'], properties: { id: str, name: str } } } } } }
+// The other specs (a digest each: title, status, AC names, out of scope, path) and their earlier decisions (the
+// `## Resolved questions` entries) are files the agents read, JSON Lines: in a repo with many specs they are far too
+// long for the relay agent to retype (48 specs and 92 decisions, about 150 KB, were dropped every time).
+const DIGEST = { type: 'object', required: ['otherSpecs', 'decisions', 'specsFile', 'decisionsFile'],
+  properties: { otherSpecs: { type: 'number' }, decisions: { type: 'number' }, specsFile: str, decisionsFile: str } }
 const CONTEXT = {
   type: 'object', required: ['kind'],
   properties: { kind: { type: 'string', enum: ['issue', 'file', 'text'] }, note: str, stack: STACK, req: REQ,
     state: { type: 'object', required: ['feature', 'specStatus'], properties: { feature: str, specStatus: str } },
-    otherSpecs: OTHER_SPECS, decisions: DECISIONS,
+    digest: DIGEST, digestError: str,
     // Only for {feature}: the existing spec that is checked again.
     spec: { type: 'object', required: ['slug', 'title', 'status', 'source'], properties: { slug: str, title: str, status: str, source: str } } },
 }
@@ -93,8 +91,16 @@ const CONTEXT = {
 // cli() recomputes it over the schema's paths, plus an optional o.check(result) -> problem, and on a mismatch has the
 // worker model relay the saved output again (`tdd-flow replay`, the command does not run twice). A relay that still
 // fails returns `relayFailed: true`: the command may have run, so the caller must not treat it as a CLI error.
-const cliSchema = (schema) => ({ type: 'object', required: ['ok', 'shape'], properties: {
-  ok: { type: 'boolean' }, shape: str, error: str, fallback: { type: 'boolean' }, again: { type: 'boolean' }, result: schema } })
+// `shapeHash` is a token of `shape` the agent cannot recompute: a relay that cut an array and `shape` with it fails.
+// The first call of a run carries `_run`: the CLI refuses it (`repeatBlocked`) while the same args failed before on an
+// unchanged tree and plugin, and cli() throws that refusal. recordFailure(e) records a thrown error for that check.
+const cliSchema = (schema) => ({ type: 'object', required: ['ok', 'shape', 'shapeHash'], properties: {
+  ok: { type: 'boolean' }, shape: str, shapeHash: str, error: str, fallback: { type: 'boolean' }, again: { type: 'boolean' }, repeatBlocked: { type: 'boolean' }, result: schema } })
+function hashOf(text) {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619)
+  return (h >>> 0).toString(36)
+}
 function shapeOf(v, p = '', out = []) {
   if (Array.isArray(v)) {
     if (v.length) out.push(`${p}=${v.length}`)
@@ -107,6 +113,7 @@ function shapeOf(v, p = '', out = []) {
 const inSchema = (schema, p) => !!p.split('.').reduce((s, seg) => s && (/^\d+$/.test(seg) ? s.items : s.properties && s.properties[seg]), schema)
 function relayProblem(r, schema, check) {
   if (typeof r.shape !== 'string') return 'no shape in the relayed output'
+  if (r.shapeHash !== hashOf(r.shape)) return 'the relayed shape is not the one the CLI printed (shapeHash differs)'
   if (r.ok && (!r.result || typeof r.result !== 'object')) return 'no result in the relayed output'
   const pick = (entries) => entries.filter(e => inSchema(schema, e.slice(0, e.lastIndexOf('='))))
   const want = pick(r.shape.split(' ').filter(Boolean)), got = pick(shapeOf(r.result || {}))
@@ -124,6 +131,14 @@ const relayRun = (() => {
   return (h >>> 0).toString(36)
 })()
 let relays = 0
+const runArgs = () => (typeof args === 'undefined' ? null : args)
+async function recordFailure(e) {
+  if (e && e.repeatBlocked) return
+  try {
+    await cli('run-failed', { workflow: typeof meta === 'undefined' ? 'workflow' : meta.name, args: runArgs(), error: String((e && e.message) || e) },
+      { type: 'object', properties: { recorded: str } }, { label: 'record failure', final: true })
+  } catch { /* the error itself is what the caller sees */ }
+}
 async function cli(cmd, input, schema, o = {}) {
   const id = `${cmd}-${relayRun}-${++relays}`, label = o.label || cmd
   const relay = (command, stdin, model, lbl) => run(
@@ -132,8 +147,11 @@ async function cli(cmd, input, schema, o = {}) {
     'Return the printed JSON object as your structured output, every field and array item exactly as printed.',
     { agentType: A('script-runner'), model, effort: 'low', schema: cliSchema(schema), label: lbl, phase: o.phase, ...(o.stallMs ? { stallMs: o.stallMs } : {}) },
     o.final)
-  let r = await relay(cmd, { ...input, _relay: id }, o.model || M.light, label)
+  const first = relays === 1 && cmd !== 'run-failed'
+  const runInfo = first ? { _run: { workflow: typeof meta === 'undefined' ? 'workflow' : meta.name, args: runArgs() } } : {}
+  let r = await relay(cmd, { ...input, _relay: id, ...runInfo }, o.model || M.light, label)
   if (!r) return { ok: false, relayFailed: true, error: 'script-runner agent failed' }
+  if (r.repeatBlocked) { const e = new Error(r.error || 'tdd-flow: this run failed before unchanged'); e.repeatBlocked = true; throw e }
   let problem = relayProblem(r, schema, o.check)
   if (problem) {
     log(`${label}: ${problem} - relaying the saved output again on ${M.worker}`)
@@ -143,6 +161,9 @@ async function cli(cmd, input, schema, o = {}) {
   }
   return r
 }
+
+// Everything below runs inside this try: a run that throws is recorded, so the same run is not started again unchanged.
+try {
 
 const DRAFT = {
   type: 'object',
@@ -206,7 +227,9 @@ try {
   // Agents run only for what it could not get: stack detection on the first run, other trackers (Azure DevOps, Jira).
   const cx = await cli('context', recheck ? { feature: opt.feature } : { input }, CONTEXT, { label: 'context', phase: 'Context' })
   const known = cx.ok ? cx.result : { kind: 'unknown' }
+  // Only a missing spec stops a recheck; without the digest it runs without the cross-spec critic.
   if (recheck && !(cx.ok && known.spec)) throw new Error(`tdd-flow: cannot recheck ${opt.feature}: ${cx.error || 'the context step returned no spec'}`)
+  if (known.digestError) log(`context: ${known.digestError} - no cross-spec check and no earlier decisions in this run`)
   if (!cx.ok) log(`context: ${cx.error} - using the agents`)
   else if (known.note) log(`context: ${known.note} - ${recheck ? 'no requirement text, so the completeness critic is skipped' : 'fetching with an agent'}`)
   const firstLine = input.split('\n').find(l => l.trim()) || input
@@ -248,10 +271,14 @@ try {
   if (!req.ok) throw new Error('tdd-flow: could not fetch the requirement. ' + (req.problem || ''))
   const dir = `.tdd-flow/features/${req.slug}`
   log(`Feature ${req.slug} - stack: ${stack.language}, tests: ${stack.testAll}`)
-  // The CLI leaves out the spec of an issue or file; a text requirement's slug is only known here.
-  const otherSpecs = (known.otherSpecs || []).filter(s => s.slug !== req.slug)
-  const decisions = (known.decisions || []).filter(d => d.slug !== req.slug)
-  if (otherSpecs.length) log(`${otherSpecs.length} other spec(s), ${decisions.length} earlier decision(s) to check against`)
+  // The CLI leaves out the spec of an issue, a file or a recheck; a text requirement's slug is only known here.
+  const digest = known.digest || { otherSpecs: 0, decisions: 0 }
+  const otherCount = digest.otherSpecs, decisionCount = digest.decisions
+  if (otherCount) log(`${otherCount} other spec(s), ${decisionCount} earlier decision(s) to check against (${digest.specsFile}, ${digest.decisionsFile})`)
+  const readNote = 'They are JSON Lines files, one entry per line, and can be long: Grep them for the terms of this spec, or Read them in parts (offset/limit, 20 lines at a time: a line can be a few KB); never assume an entry you did not read. ' +
+    `Leave out entries whose slug is ${req.slug} (this spec).\n`
+  const specsRef = `Other specs (one JSON object per line: slug, title, status, path, acs (id, name), outOfScope): ${digest.specsFile}\n`
+  const decisionsRef = `Earlier decisions (one JSON object per line: slug, title, id, question, answer, date, where): ${digest.decisionsFile}\n`
   // state.json names the feature that commands without a slug work on. A new spec takes it over only from a finished
   // or missing one; another feature still in progress keeps it, so a bare /tdd-flow:tdd-implement does not switch.
   const active = !recheck && cx.ok && known.state && known.state.feature !== req.slug && !['done', 'missing'].includes(known.state.specStatus) ? known.state : null
@@ -262,11 +289,11 @@ try {
       ? `Create or overwrite .tdd-flow/state.json as {"feature": "${req.slug}", "phase": "IDLE", "task": "T-1"}.\n`
       : `If .tdd-flow/state.json names another feature whose spec.md Status is not done, leave it unchanged and say so in assumptions; otherwise create or overwrite it as {"feature": "${req.slug}", "phase": "IDLE", "task": "T-1"}.\n`
 
-  const precedents = otherSpecs.length || decisions.length
-    ? 'The other specs of this repo (digest: title, status, AC names, out of scope) and their earlier decisions are below. ' +
+  const precedents = otherCount || decisionCount
+    ? 'The other specs of this repo (digest: title, status, AC names, out of scope) and their earlier decisions are in the files below. ' +
       'Do not specify differently a behaviour another spec already specifies. A question that an earlier decision answers (same subject, same behaviour) is not an open question: ' +
       'write the criteria to match the decision and return it in `resolved` with from = "<slug> Q-<m>".\n' +
-      `Other specs:\n${JSON.stringify(otherSpecs)}\nEarlier decisions:\n${JSON.stringify(decisions)}\n`
+      specsRef + decisionsRef + readNote
     : ''
   // A recheck starts from the spec on disk; the revisions return the rest.
   let spec = { specPath: `${dir}/spec.md`, tasksPath: `${dir}/tasks.md`, acCount: 0, tasks: [], openQuestions: [] }
@@ -292,7 +319,7 @@ try {
           'Set clear = false only when, without an answer, one cannot tell what to build. Then return at most 5 questions, the ones that decide the most, each answerable in a sentence. Do not ask what an earlier decision below answers.\n') +
       '2. Size. "small" only if ALL of these hold: at most 3 tasks (a task is a few red-green cycles); the change stays in one module; no data migration or schema change; no new external API or service; no change to authentication, permissions or roles. In doubt: "full". ' +
       'Return in `modules` the top-level modules or directories the change touches, and in `reason` one sentence for the size.\n' +
-      (decisions.length ? `Earlier decisions:\n${JSON.stringify(decisions)}\n` : ''),
+      (decisionCount ? decisionsRef + readNote : ''),
       { schema: TRIAGE, model: M.worker, effort: 'low', label: 'triage', phase: 'Triage' })
     if (limitHit) throw new Error(LIMIT)
     if (!triage) log('triage: the agent failed - running the full analysis')
@@ -367,12 +394,12 @@ try {
     stateStep +
     'If .tdd-flow/ is not in .gitignore, do not change .gitignore - just mention it in assumptions.\n' +
     KINDS +
-    (decisions.length
-      ? 'Earlier decisions of other specs are below. An open question that one of them answers (same subject, same behaviour) is not listed as open: put it under ## Resolved questions as ' +
+    (decisionCount
+      ? 'Earlier decisions of other specs are in the file below. An open question that one of them answers (same subject, same behaviour) is not listed as open: put it under ## Resolved questions as ' +
         '"- Q-<n> <question> - **Answer:** <answer>, as decided in <slug> Q-<m> (<dd.MM.yyyy of that decision>) → <where it went>", and apply the answer to the criteria. ' +
         'Only a decision that really covers the question counts; if two of them fit and disagree, keep the question open and name both. ' +
-        'A draft\'s `resolved` entry counts only when its `from` names one of the decisions below; drop the others.\n' +
-        `Earlier decisions:\n${JSON.stringify(decisions, null, 1)}\n`
+        'A draft\'s `resolved` entry counts only when its `from` names one of the decisions in that file; drop the others.\n' +
+        decisionsRef + readNote
       : '') +
     (answers
       ? 'The requirement ends with clarifications the user gave before this spec was written. Apply them to the criteria, and record each under ## Resolved questions as ' +
@@ -426,14 +453,14 @@ try {
         'Give where = both ids (e.g. "AC-15 (b) vs AC-46"), problem = the input for which they disagree, fix = which one to change, or the question for the user when it is a product choice.',
     },
     // Contradictions with the other specs, found before approval. No other spec: no agent.
-    ...(otherSpecs.length ? [{
+    ...(otherCount ? [{
       key: 'cross-spec',
-      ask: 'Check the spec against the OTHER specs of this repo (digest below: title, status, AC names, out of scope) and their earlier decisions. ' +
+      ask: 'Check the spec against the OTHER specs of this repo (digest in the file below: title, status, AC names, out of scope) and their earlier decisions. Read every line of both files (in parts). ' +
         'Check the spec has a Depends on line and that each name in it is the slug of a spec in the digest (or `#<n>`); a missing line or an unknown slug is a major issue. ' +
         'Open only the specs you suspect: a path with ":" is `<ref>:<file>`, read it with `git show <path>`; any other path is a file. Report: the same behaviour specified differently, an AC that breaks an AC of another spec, a term used with two meanings, ' +
         'something required here and out of scope there, a question resolved "as decided in" another spec where that decision does not fit, and earlier decisions that contradict each other. ' +
         'Give where = this spec\'s id and the other spec\'s slug and id (e.g. "AC-2 vs 12-csv AC-1"), problem = the contradiction, fix = the earlier decision that settles it, or the question for the user when none does.\n' +
-        `Other specs:\n${JSON.stringify(otherSpecs)}\nEarlier decisions:\n${JSON.stringify(decisions)}`,
+        specsRef + decisionsRef + readNote,
     }] : []),
     ...(designApplies(recheck, drafts, spec.tasks) ? [{
       key: 'design',
@@ -640,4 +667,8 @@ try {
     agentsUsed: spawned,
     next: `Stopped at the agent limit (${MAX_AGENTS} agents per run). Rerun with a higher {maxAgents}. Resuming this run replays its finished agents, and they still count toward the limit.`,
   }
+}
+} catch (e) {
+  await recordFailure(e)
+  throw e
 }
