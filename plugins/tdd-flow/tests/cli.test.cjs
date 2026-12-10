@@ -2621,6 +2621,18 @@ test('ci-watch: pending returns again and keeps its state, a failure brings the 
   assert.ok(!fs.existsSync(stFile));
 });
 
+test('ci-watch: GitHub not reachable returns again and keeps the watch, a real gh error still ends it', () => {
+  const { dir } = githubRepo();
+  const stFile = path.join(dir, '.git', 'tdd-flow-ci-watch.json');
+  const off = run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, scriptedGh({ 'pr checks': { err: 'error connecting to api.github.com\ncheck your internet connection', code: 1 } }));
+  assert.strictEqual(off.again, true);
+  assert.strictEqual(off.result.status, 'pending');
+  assert.match(off.result.offline, /error connecting to api\.github\.com/);
+  assert.ok(fs.existsSync(stFile));
+  const denied = run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, scriptedGh({ 'pr checks': { err: 'HTTP 404: Not Found', code: 1 } })).result;
+  assert.deepStrictEqual(denied, { status: 'unknown', error: 'HTTP 404: Not Found' });
+});
+
 test('ci-watch: no checks after the grace period, a timeout, a stale state file and a commit watch', () => {
   const { dir, g } = githubRepo();
   const stFile = path.join(dir, '.git', 'tdd-flow-ci-watch.json');
@@ -3601,7 +3613,7 @@ function fakeGhStore(init = {}) {
     hook(bare);
     repos[name] = { bare, issues: ((init.issues || {})[name] || []).map((i) => ({ ...i, url: `https://github.test/${name}/issues/${i.number}` })) };
   }
-  fs.writeFileSync(storeFile, JSON.stringify({ repos, origin: init.origin, prs: init.prs || [], checks: init.checks || [], runs: init.runs || [] }));
+  fs.writeFileSync(storeFile, JSON.stringify({ repos, origin: init.origin, prs: init.prs || [], checks: init.checks || [], runs: init.runs || [], offline: init.offline || [] }));
   const f = path.join(d, 'gh');
   fs.writeFileSync(f, `#!/usr/bin/env node
 const fs = require('fs'); const path = require('path'); const { execFileSync } = require('child_process');
@@ -3610,6 +3622,8 @@ const db = JSON.parse(fs.readFileSync(file, 'utf8')); const save = () => fs.writ
 const arg = (n) => a[a.indexOf(n) + 1]; const fail = (m) => { process.stderr.write(m + '\\n'); process.exit(1); };
 const repoName = () => arg('-R') || a[2];
 fs.appendFileSync(path.join(path.dirname(file), 'calls'), a.join(' ') + '\\n');
+// db.offline: the "<cmd> <sub>" calls that fail as gh does without a network
+if ((db.offline || []).includes(a[0] + ' ' + a[1])) fail('error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com');
 const prOf = (ref) => db.prs.find((p) => p.url === ref || p.headRefName === ref || String(p.number) === ref);
 if (a[0] === 'auth') { if (a.join(' ') !== 'auth status --active --hostname github.com') fail('fake gh: unexpected ' + a.join(' ')); process.exit(0); }
 if (a[0] === 'repo' && a[1] === 'view') { if (!db.repos[a[2]]) fail('GraphQL: Could not resolve to a Repository with the name ' + a[2]); console.log(JSON.stringify({ name: a[2].split('/')[1] })); }
@@ -3947,7 +3961,7 @@ test('merge-permit refuses bad slugs and a repo without origin', () => {
  * with one commit pushed as feature/12-csv, its run `done` with PR #7, and a fake gh holding that open PR. `checks`:
  * the PR's check rows; `runs`: gh run list rows of the head commit; `permit`: write a merge permit for 12-csv.
  */
-function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass', link: '', workflow: 'ci' }], runs = [], permit = true } = {}) {
+function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass', link: '', workflow: 'ci' }], runs = [], permit = true, offline = [] } = {}) {
   const r = queueRepo({ '12-csv': { depends: 'none' }, '13-chart': { depends: '12-csv' } });
   const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-'));
   execFileSync('git', ['init', '--bare', '-q', '-b', 'main', origin]);
@@ -3962,7 +3976,7 @@ function mergeRepo({ checks = [{ name: 'test', state: 'SUCCESS', bucket: 'pass',
   const url = 'https://example.test/pr/7';
   run(r.dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: url });
   if (permit) run(r.dir, 'merge-permit', { slugs: ['12-csv'] });
-  const gh = fakeGhStore({ origin, prs: [{ number: 7, state: 'OPEN', url, headRefName: 'feature/12-csv', headRefOid: tip }], checks, runs });
+  const gh = fakeGhStore({ origin, prs: [{ number: 7, state: 'OPEN', url, headRefName: 'feature/12-csv', headRefOid: tip }], checks, runs, offline });
   const mergePr = (input = {}) => run(r.dir, 'merge-pr', { slug: '12-csv', callSeconds: 1, ...input }, { ...gh.env, ...fakeClaude([]) });
   return { ...r, wt, tip, url, gh, mergePr };
 }
@@ -3989,6 +4003,52 @@ test('merge-pr merges a green PR, fast-forwards main, removes the worktree and n
   assert.ok(!fs.existsSync(wt));
   assert.strictEqual(g('branch', '--list', 'feature/12-csv').toString(), '');
   assert.ok(!fs.existsSync(runFilePath(dir, '12-csv')));
+});
+
+test('merge-pr waits when GitHub is not reachable: again, no mergeBlocked, no rerun, no merge', () => {
+  const { dir, gh, mergePr } = mergeRepo({ offline: ['pr checks'] });
+  const out = mergePr({ rerunFailed: true });
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.match(out.result.reason, /GitHub not reachable/);
+  const calls = gh.calls();
+  assert.ok(!calls.includes('pr merge') && !calls.includes('run rerun'), calls);
+  const rec = runFile(dir, '12-csv');
+  assert.strictEqual(rec.mergeBlocked, undefined);
+  assert.strictEqual(rec.mergeRetried, undefined);
+});
+
+test('merge-pr waits when the PR cannot be read because GitHub is not reachable', () => {
+  const { mergePr } = mergeRepo({ offline: ['pr view'] });
+  const out = mergePr();
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.again, true);
+  assert.strictEqual(out.result.step, 'pr');
+  assert.match(out.result.reason, /GitHub not reachable/);
+});
+
+test('merge-pr watch: a green PR is ready without a merge permit and is never merged', () => {
+  const { gh, mergePr, wt, url } = mergeRepo({ permit: false });
+  const out = mergePr({ watch: true });
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.result.merged, false);
+  assert.strictEqual(out.result.ready, true);
+  assert.strictEqual(out.result.pr, url);
+  assert.strictEqual(out.again, undefined);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
+  assert.ok(fs.existsSync(wt));
+});
+
+test('merge-pr watch: a red PR stops at checks like a merge would', () => {
+  const { gh, mergePr } = mergeRepo({ permit: false, checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }] });
+  const out = mergePr({ watch: true });
+  assert.strictEqual(out.ok, true, out.error);
+  assert.strictEqual(out.result.step, 'checks');
+  assert.strictEqual(out.result.ready, undefined);
+  assert.match(out.result.reason, /failed checks: ci \/ test/);
+  assert.ok(!gh.calls().includes('pr merge'), gh.calls());
 });
 
 test('merge-pr waits while CI is pending and never merges', () => {
