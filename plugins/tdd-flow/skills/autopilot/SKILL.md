@@ -8,7 +8,7 @@ argument-hint: "[slug ...] [--parallel N] [--merge]"
 
 Input: $ARGUMENTS - optional feature slugs (default: every spec), optional `--parallel N` (default 3, or 1 when the tests need Docker or a database, or `stack.md` declares `shared paths:`; step 1b decides), optional `--merge` (merge each finished PR and start what it unblocks).
 
-Each spec runs in its own background session (`claude --bg`) in `.claude/worktrees/<slug>` on branch `feature/<slug>`. That session runs `/tdd-flow:implement-spec`, which implements the tasks, simplifies the whole PR, reviews, fixes once and opens a PR. This skill selects the specs, starts them in the order `tdd-flow queue` computes from their `**Depends on:**` field and `serial paths:`, keeps at most N running and reports. It merges only with `--merge`, and only through `tdd-flow merge-pr`.
+Each spec runs in its own background session (`claude --bg`) in `.claude/worktrees/<slug>` on branch `feature/<slug>`. That session runs `/tdd-flow:implement-spec`, which implements the tasks, simplifies the whole PR, reviews, fixes once, opens a PR and waits for its first CI run. This skill selects the specs, starts them in the order `tdd-flow queue` computes from their `**Depends on:**` field and `serial paths:`, keeps at most N running, watches every PR while it runs (conflicts with the base, red CI) and reports. It merges only with `--merge`, and only through `tdd-flow merge-pr`.
 
 `tdd-flow` is the plugin CLI (on the Bash `PATH`); it takes JSON on stdin and prints `{"ok": ..., "result": ...}`. Run it from the main checkout's root.
 
@@ -146,7 +146,7 @@ TDD_FLOW_JSON
 
 It returns when a run finishes or when a running spec ticks a task (`progressed`), with the current `progress`. Pass that `progress` to the next `runs-wait`. Run `runs-wait` itself as the background command: never wrap it in a shell loop or filter its result in the shell. Every return, `progressed` included, must come back to you, so the table is printed after each ticked task. Every time it exits, run `board` again (same slugs, `queued` updated) and print its `table`. Then read `finished`:
 
-- `done` → note the `prUrl`. For the summary, keep the PR number and the worktree: the user can have the PR watched with the built-in `/steward`, which only they can start.
+- `done` → note the `prUrl` and watch the PR (**Merge or watch** below). Its `details`, when there are any, say what the session's own CI watch left (red CI, CI still running).
 - `blocked` → note `details`. With a `decision`, the spec waits for the user's answer: see **Decisions** below.
 - `stalled` → the session went idle or disappeared without a report. Its `details` say why when a hook saw it: `needs permission: <tool>`, `asks a question`, `usage limit reached`, `API error: <kind>`, `session ended`. Note its `attach` command (`runs-wait` gives it with the session id); do not restart it yourself. For `needs permission` and `asks a question`, tell the user at once: the session waits for them (its `attach` command, `claude attach <id>`).
 
@@ -154,9 +154,9 @@ It returns when a run finishes or when a running spec ticks a task (`progressed`
 
 When `runs-wait` returns `limited: true`, a session stopped at the usage limit. Start no queued spec: it would stop at the same limit. Tell the user which specs wait and that they continue when the limit resets (the session may resume by itself; otherwise `/tdd-flow:autopilot <slug>` starts it again). Keep waiting on the running specs, and start queued ones again only after the user says so or after a limited spec is `running` again.
 
-### Merge (only with `--merge`)
+### Merge or watch
 
-For each spec that `runs-wait` returned as `done` (and, once at the start, each PR an earlier run left open), run with the Bash tool and `timeout: 600000`, and while the result has `"again": true` (CI or a generate command still runs), run the identical command again:
+Every PR of this run is watched, with or without `--merge`. For each spec that `runs-wait` returned as `done` (and, once at the start, each PR an earlier run left open), run with the Bash tool and `timeout: 600000`, and while the result has `"again": true` (CI or a generate command still runs, or GitHub is not reachable), run the identical command again:
 
 ```bash
 tdd-flow merge-pr <<'TDD_FLOW_JSON'
@@ -164,18 +164,23 @@ tdd-flow merge-pr <<'TDD_FLOW_JSON'
 TDD_FLOW_JSON
 ```
 
+Without `--merge`, add `"watch": true` to this and every later `merge-pr` call: it needs no permit, merges `<base>` into the branch and waits for CI the same way, and stops at `step: "ready"` instead of merging.
+
+A `reason` that starts with `GitHub not reachable` (no network, the computer was asleep) always comes with `again`: it is no CI result and no conflict. Run the identical command again; never send the fixer for it and never count it as the PR's repair.
+
+- `ready: true` (watch) → one line: `<slug>: PR <pr> ready for your merge`. Do not poll it again until the summary.
 - `merged: true` → one line: `<slug>: merged <pr>` (`pr` is the PR URL), plus `unblocked`. A `step` with it (`base`, `cleanup`) means the merge happened but that step did not: note its `reason` for the summary.
 - `step: "checks"` (red CI) or `step: "sync"` with a conflict → one repair, once per PR in this run:
   1. For a `sync` conflict, start the merge in the worktree yourself, so the fixer resolves it rather than runs it: `git -C .claude/worktrees/<slug> merge origin/<base>` (it stops with the conflicts).
   2. Dispatch the `tdd-flow:fixer` agent with the Agent tool, `model: "fable"` and `effort: "high"`, and a prompt that gives the slug, the base branch, the step (`merge-pr <step>`) and the full `reason`, and says: the worktree is `<absolute path of .claude/worktrees/<slug>>`; begin every Bash command with `cd <that path> && `; for a sync conflict, the merge is in progress: resolve the conflicted files so the spec's criteria hold and finish it with `git commit --no-edit`. Wait for its report.
   3. `fixed` → push: `git -C .claude/worktrees/<slug> push origin feature/<slug>`. Otherwise, for a sync conflict, `git -C .claude/worktrees/<slug> merge --abort`, and keep the fixer's `cause` and `user` text.
-  4. Run `merge-pr` again with `{"slug": "<slug>", "rerunFailed": true}` (it reruns the failed CI jobs once), repeating while `again`.
-  5. Still not merged → note `<slug>: merge blocked - <reason>` (with the fixer's `cause`). The PR stays open; `queue` keeps its dependents waiting, the rest goes on.
-- Any other stop → note `<slug>: merge blocked - <step>: <reason>`. On `permit` (expired or missing), say so once and merge nothing more in this run.
+  4. Run `merge-pr` again with `{"slug": "<slug>", "rerunFailed": true}` (plus `"watch": true` without `--merge`; it reruns the failed CI jobs once), repeating while `again`. Every later `merge-pr` call for this PR in this run keeps `"rerunFailed": true`, also the one right after the fixer's push.
+  5. Still not merged (or, watching, not `ready`) → note `<slug>: merge blocked - <reason>` (with the fixer's `cause`). The PR stays open; `queue` keeps its dependents waiting, the rest goes on.
+- Any other stop → note `<slug>: merge blocked - <step>: <reason>`. On `permit` (expired or missing, only with `--merge`), say so once and merge nothing more in this run.
 
 ### Refill
 
-Then run `queue` again (same input as the plan) and start what is `ready` (step 2). Start `runs-wait` again for the running slugs with the latest `progress`. Leave finished slugs out: `runs-wait` returns at once for them. Repeat until no session is left for `runs-wait` and `queue` has nothing `ready`, then go to the summary. `running` entries that are only open PRs (`PR #<n> open`: `merge blocked`, or without `--merge` waiting for your merge) do not keep the loop going. Without `--merge`, do not poll GitHub for a merge. If `runs-wait` reports `timedOut`, list the running sessions with their `attach` commands and ask the user whether to keep waiting.
+Then run `queue` again (same input as the plan) and start what is `ready` (step 2). Start `runs-wait` again for the running slugs with the latest `progress`. Leave finished slugs out: `runs-wait` returns at once for them. Repeat until no session is left for `runs-wait` and `queue` has nothing `ready`, then go to the summary. `running` entries that are only open PRs (`PR #<n> open`: `merge blocked`, or without `--merge` ready and waiting for your merge) do not keep the loop going. Between the **Merge or watch** calls, do not poll GitHub. If `runs-wait` reports `timedOut`, list the running sessions with their `attach` commands and ask the user whether to keep waiting.
 
 ### Decisions
 
@@ -198,7 +203,9 @@ A decision answered through `/tdd-flow:answer-decision` (for example from the st
 
 ## 4. Summary
 
-First predict the merge conflicts between the spec branches:
+First check every PR of this run that is still open once more, as **Merge or watch** does (same input, `"rerunFailed": true`, with the one repair if this run has not used it on that PR): `<base>` may have moved since it was green, by a merge of another spec or by hand. Without `--merge` this is the last look at the PR: the summary says how to keep it watched.
+
+Then predict the merge conflicts between the spec branches:
 
 ```bash
 tdd-flow conflicts <<'TDD_FLOW_JSON'
@@ -226,7 +233,7 @@ Then the open decisions: slug, question, recommendation. To answer one later:
 - commit in the worktree;
 - run `/tdd-flow:autopilot <slug>`.
 
-For each spec with an open PR on GitHub, print how to have it watched: `(cd .claude/worktrees/<slug> && claude)`, then type `/steward <PR number>` there. The built-in `/steward` watches the PR for up to 7 days and fixes failing checks, conflicts and review comments; it never merges. It must run in the spec's worktree, where the branch is checked out, and only the user can start it.
+For each spec with an open PR on GitHub, print how to have it watched after this run ends: `(cd .claude/worktrees/<slug> && claude)`, then type `/steward <PR number>` there. This run watched it only while it ran (conflicts with `<base>` and CI); a later move of `<base>` or a review comment needs `/steward`. The built-in `/steward` watches the PR for up to 7 days and fixes failing checks, conflicts and review comments; it never merges. It must run in the spec's worktree, where the branch is checked out, and only the user can start it.
 
 Then list the skipped specs (slug - reason) and the worktree of each blocked or stalled spec. With `--merge`, revoke the permit last:
 
@@ -246,4 +253,4 @@ Then:
 
 - Background sessions stop at permission prompts until someone attaches. Step 1b lists the rules they need when they do not run in `auto` mode: `Workflow`, `Bash(tdd-flow *)`, `Bash(git *)`, `Bash(gh pr *)`, `Bash(gh issue view *)`, `Edit`, `Write`, and the frozen install of each tracked lockfile (`Bash(npm ci)`, `Bash(pnpm install *)`, `Bash(yarn install *)`, `Bash(bun install *)`). Allow them in `~/.claude/settings.json` or the main checkout's `.claude/settings.local.json` (worktree sessions use that file too).
 - N sessions use the rolling rate-limit window N times faster. Tests of parallel sessions can collide on shared resources (ports, one local database, docker compose). With `tests need:` or `shared paths:` in `stack.md` the autopilot runs one spec at a time unless you pass `--parallel N`.
-- PRs of parallel specs can conflict with each other; `sync-base` and, with `--merge`, `merge-pr` meet that before the merge. Specs that touch the same generated or shared files belong in one `serial paths:` group in `stack.md`.
+- PRs of parallel specs can conflict with each other; `sync-base` and `merge-pr` (watching or merging) meet that before the merge. Specs that touch the same generated or shared files belong in one `serial paths:` group in `stack.md`.

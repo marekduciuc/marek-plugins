@@ -1,6 +1,6 @@
 ---
 name: implement-spec
-description: This skill should be used when the user runs /tdd-flow:implement-spec, usually as the prompt of a background session the tdd-flow autopilot started in a spec's worktree. It implements one approved spec unattended - all tasks through tdd-implement, a simplification pass over the whole PR, a code review (the built-in `/code-review`) with one fix round, then push and a pull request - and records the result for the autopilot.
+description: This skill should be used when the user runs /tdd-flow:implement-spec, usually as the prompt of a background session the tdd-flow autopilot started in a spec's worktree. It implements one approved spec unattended - all tasks through tdd-implement, a simplification pass over the whole PR, a code review (the built-in `/code-review`) with one fix round, then push, a pull request and its first CI run (one repair when it is red) - and records the result for the autopilot.
 argument-hint: "<feature-slug> [base-branch]"
 ---
 
@@ -249,14 +249,32 @@ None → skip. Otherwise record them once:
    {"branch": "feature/<slug>"}
    TDD_FLOW_JSON
    ```
-   `open` and `pushed` both true → record `done` with its `prUrl`. A `reason` that says origin has the local HEAD but the PR still shows an older commit → run the identical command once more after about 10 s. Otherwise, or if it still does not confirm, report blocked with its `reason` (no PR, a PR that is not open, or one that does not show the local HEAD): a URL alone does not prove the push arrived.
+   `open` and `pushed` both true → watch its CI (step 6). A `reason` that says origin has the local HEAD but the PR still shows an older commit → run the identical command once more after about 10 s. Otherwise, or if it still does not confirm, report blocked with its `reason` (no PR, a PR that is not open, or one that does not show the local HEAD): a URL alone does not prove the push arrived.
 
-## 6. Record the result
+## 6. Watch the first CI run
+
+Without `tracker: github` in `stack.md`, go to step 7. Otherwise wait for the PR's checks, with the Bash tool and `timeout: 600000`; while the printed JSON has `"again": true`, run the identical command again:
 
 ```bash
-tdd-flow run-report <<'TDD_FLOW_JSON'
-{"slug": "<slug>", "status": "done", "prUrl": "<url>"}
+tdd-flow ci-watch <<'TDD_FLOW_JSON'
+{"pr": "<PR number>", "maxMinutes": 30}
 TDD_FLOW_JSON
 ```
 
-End with one line: slug, PR URL, number of tasks, simplifications applied, number of review findings fixed and the number left in the PR. Do not hand the user an engineering choice here (a number, a name, a file place, an order): decide it as the rules above say and name the decision in the PR body. Only a choice about behaviour, scope, cost or security is the user's.
+- `passed` or `none` → step 7.
+- `pending` with `offline` (GitHub not reachable, the computer was asleep) is no CI result: keep running the identical command; it gives up by itself after `maxMinutes`.
+- `timeout` or `unknown` → step 7 with `details`: "CI not finished after 30 min" (add `offline` or `error` when the result has one). The autopilot watches the PR from there.
+- `failed` → one repair, as **The fixer first** says, with step `ci` and the reason `<failingJob>: <first line of log>`. Give the fixer the full `log` and `runUrl`, and say that the PR is open: the fix is a new commit on `feature/<slug>`, never a force-push, and a test that fails only in CI (order, time zone, a missing service) is fixed in the test or its setup, not skipped. `fixed` → `git push origin feature/<slug>` (the push-gate runs; never bypass it), run `ci-watch` once more the same way, and add a PR comment with the fixer's `cause` and `changes` (`gh pr comment <n> --body-file <file>`).
+  - Green now → step 7.
+  - Still red, `fix-attempt` refused, or the fixer reports `blocked` → step 7 with `details`: "CI red: <failingJob> - <the fixer's cause>". Do not report blocked: the PR exists, and the autopilot takes the repair over.
+  - The fixer reports `decision` → **report a decision** with its `user` text. The PR stays open.
+
+## 7. Record the result
+
+```bash
+tdd-flow run-report <<'TDD_FLOW_JSON'
+{"slug": "<slug>", "status": "done", "prUrl": "<url>", "details": "<from step 6; leave the key out when CI passed>"}
+TDD_FLOW_JSON
+```
+
+End with one line: slug, PR URL, number of tasks, simplifications applied, number of review findings fixed and the number left in the PR, and the CI result (passed, fixed, red or not finished). Do not hand the user an engineering choice here (a number, a name, a file place, an order): decide it as the rules above say and name the decision in the PR body. Only a choice about behaviour, scope, cost or security is the user's.
