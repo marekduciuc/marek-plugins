@@ -40,7 +40,7 @@ export type StatusSnapshot = { rows: StatusRow[]; error: string }
 export type SentAnswer = { slug: string; id: string }
 
 /** What a pane button runs: `tdd-flow restart`, `approve`, `merge-spec`, `merge-pr`, or the autopilot skill. */
-export type ActionKind = 'restart' | 'approve' | 'merge-spec' | 'merge-pr' | 'autopilot'
+export type ActionKind = 'restart' | 'approve' | 'merge-spec' | 'merge-pr' | 'autopilot' | 'queue-top' | 'queue-up' | 'queue-down'
 
 /**
  * A button press: in flight (`running`), done until the next status or pipeline no longer offers the button (`sent`),
