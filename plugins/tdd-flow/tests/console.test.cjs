@@ -186,3 +186,226 @@ test('AC-39 timing counts analysis phases of a run with a breakdown as analysis:
   assert.strictEqual(clipped.specs.c.groups['analysis: Draft'], 5 * MIN);
   assert.ok(!clipped.specs.c.groups.analysis);
 });
+
+// ---- page: render.js (T-11) ----
+// Assumed export names of render.js (the spec fixes only tokenFromSearch, connect, githubLine, actionState, eventsUrl):
+// renderOverview(data, filter), renderDetail(detail), renderTiming(data), formatDuration(ms), detailUrl(project, slug),
+// createApi(fetch, token) -> {get, post, spec}.
+const fs = require('node:fs');
+const path = require('node:path');
+const CONSOLE_DIR = path.join(__dirname, '..', 'console');
+const EVIL = '<img src=x onerror=alert(1)>';
+const page = () => require('../console/render.js');
+const stripTags = (s) => s.replace(/<[^>]*>/g, '');
+const rowOf = (html, needle) => (html.split('<tr').find((r) => r.includes(needle)) || '');
+const noStyle = (html) => assert.ok(!/ style=|<style/.test(html), 'no inline style');
+
+const overviewData = () => ({
+  registryError: '', jobs: [],
+  projects: [
+    { id: 'p1', name: 'Alpha', available: true, reason: '', pipelineError: '', queue: [], rows: [
+      { slug: 'a-spec', title: 'A spec', project: 'p1', projectName: 'Alpha', status: 'done', phase: '', done: 3, total: 4, task: 'T-4', prNumber: 12, prUrl: 'https://github.com/o/r/pull/12', ci: 'pass', waitingFor: { kind: 'merge', reason: 'PR #12 green, merge approval' } },
+      { slug: 'untitled-spec', title: '', project: 'p1', projectName: 'Alpha', status: 'running', phase: 'GREEN', done: null, total: null, task: '', prNumber: null, prUrl: '', ci: 'none', waitingFor: null },
+    ] },
+    { id: 'p2', name: 'Beta', available: true, reason: '', pipelineError: '', queue: [], rows: [
+      { slug: 'c-spec', title: 'C spec', project: 'p2', projectName: 'Beta', status: 'draft', phase: '', done: null, total: null, task: '', prNumber: null, prUrl: '', ci: 'none', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' } },
+    ] },
+  ],
+  waiting: [
+    { slug: 'a-spec', title: 'A spec', project: 'p1', projectName: 'Alpha', status: 'done', waitingFor: { kind: 'merge', reason: 'PR #12 green, merge approval' }, prNumber: 12, prUrl: 'https://github.com/o/r/pull/12', ci: 'pass', done: 3, total: 4, task: 'T-4', phase: '' },
+    { slug: 'c-spec', title: 'C spec', project: 'p2', projectName: 'Beta', status: 'draft', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, prNumber: null, prUrl: '', ci: 'none', done: null, total: null, task: '', phase: '' },
+  ],
+});
+
+const detailData = (over = {}) => ({
+  project: 'p1', projectName: 'Alpha', slug: 'a-spec', title: 'A spec', status: 'done', reason: 'run stopped: waiting for merge',
+  waitingFor: { kind: 'merge', reason: 'PR #12 green, merge approval' },
+  openQuestions: [{ id: 'Q-1', kind: 'decision', text: 'Which database?', assumption: 'sqlite' }],
+  resolvedQuestions: [{ id: 'Q-2', answer: 'yes please', date: '14.12.2026' }],
+  tasks: [{ id: 'T-1', title: 'First task', done: true, kind: 'tdd' }, { id: 'T-2', title: 'Second task', done: false, kind: 'tdd' }],
+  findings: [{ heading: 'T-1 round 1', text: 'looks fine' }],
+  prNumber: 12, prUrl: 'https://github.com/o/r/pull/12', checks: 'pass', attach: 'claude attach abc',
+  analysis: { runs: [] },
+  ...over,
+});
+
+test('AC-18 render functions and API client: overview, detail, timing, escaping and token header', async () => {
+  const r = page();
+  // overview, all projects
+  const html = r.renderOverview(overviewData(), 'all');
+  const h2 = (name) => html.search(new RegExp(`<h2[^>]*>\\s*${name}`));
+  assert.ok(h2('Waiting for you') >= 0, 'waiting group heading');
+  assert.ok(h2('Waiting for you') < h2('Alpha') && h2('Alpha') < h2('Beta'), 'waiting group first, then one group per project');
+  const waitingPart = html.slice(h2('Waiting for you'), h2('Alpha'));
+  assert.ok(waitingPart.includes('Alpha') && waitingPart.includes('Beta'), 'waiting rows name their project');
+  assert.ok(/<label[^>]*for="project-filter"/.test(html) && /<select[^>]*id="project-filter"/.test(html), 'labelled select');
+  for (const opt of ['all projects', 'Alpha', 'Beta']) assert.ok(new RegExp(`<option[^>]*>\\s*${opt}\\s*</option>`).test(html), `option ${opt}`);
+  const row = stripTags(rowOf(html.slice(h2('Alpha')), 'a-spec'));
+  for (const part of ['done', '3/4', 'T-4', '12', 'pass', 'PR #12 green, merge approval']) assert.ok(row.includes(part), `row shows ${part}`);
+  assert.ok(/<a[^>]*href="https:\/\/github.com\/o\/r\/pull\/12"/.test(rowOf(html, 'a-spec')), 'PR number is a link');
+  const noTasks = stripTags(rowOf(html.slice(h2('Alpha')), 'untitled-spec'));
+  assert.ok(noTasks.includes('GREEN') && /(^|\s)-(\s|$)/.test(noTasks), 'phase and "-" without tasks.md');
+  assert.ok(stripTags(html).includes('untitled-spec'), 'title-less spec shows its slug');
+  // filter
+  const only2 = r.renderOverview(overviewData(), 'p2');
+  assert.ok(!/<h2[^>]*>\s*Alpha/.test(only2) && !only2.includes('a-spec') && only2.includes('c-spec'), 'filter keeps only that project');
+  assert.ok(/<h2[^>]*>\s*Waiting for you/.test(only2) && only2.includes('draft awaiting approval'));
+  // unavailable project and empty states
+  const d = overviewData(); d.projects[1] = { id: 'p2', name: 'Beta', available: false, reason: 'path missing', rows: [], queue: [], pipelineError: '' };
+  assert.ok(stripTags(r.renderOverview(d, 'all')).includes('unavailable: path missing'));
+  assert.ok(stripTags(r.renderOverview({ projects: [], waiting: [], jobs: [], registryError: '' }, 'all')).includes('no projects yet: run the autopilot or analyze-requirements in a repo, or tdd-flow console --add &lt;path&gt;'));
+  const empty = overviewData(); empty.projects[1].rows = []; empty.waiting = [empty.waiting[0]];
+  assert.ok(stripTags(r.renderOverview(empty, 'all')).includes('no specs yet'));
+  // detail
+  const det = r.renderDetail(detailData());
+  const dt = stripTags(det);
+  for (const part of ['Alpha', 'Q-1', 'Which database?', 'T-1', 'First task', 'Second task', 'T-1 round 1', 'looks fine', 'run stopped: waiting for merge', 'Analysis']) assert.ok(dt.includes(part), `detail shows ${part}`);
+  assert.ok(/<form[^>]*data-action="answer"[^>]*data-project="p1"/.test(det) || /<form[^>]*data-project="p1"[^>]*data-action="answer"/.test(det), 'answer form carries project');
+  assert.ok(/<label/.test(det) && /<textarea/.test(det) && /data-id="Q-1"/.test(det));
+  const btn = (html, action) => (html.match(new RegExp(`<button[^>]*data-action="${action}"[^>]*>`)) || [''])[0];
+  assert.ok(btn(det, 'merge').includes('data-project="p1"') && btn(det, 'merge').includes('data-slug="a-spec"') && btn(det, 'merge').includes('data-kind="feature"'));
+  assert.strictEqual(btn(det, 'approve'), '', 'no Approve for a merge row');
+  assert.ok(/<button[^>]*data-copy="claude attach abc"/.test(det));
+  assert.ok(/<button[^>]*>\s*Back to overview\s*<\/button>/.test(det));
+  const approve = r.renderDetail(detailData({ waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, attach: '', findings: [] }));
+  assert.ok(btn(approve, 'approve').includes('data-project="p1"') && btn(approve, 'merge') === '' && !approve.includes('data-copy'));
+  assert.ok(stripTags(approve).includes('no findings recorded'));
+  assert.ok(btn(r.renderDetail(detailData({ waitingFor: { kind: 'merge-spec', reason: 'x' } })), 'merge').includes('data-kind="spec"'));
+  // timing
+  const tm = { projects: [{ id: 'p1', name: 'Alpha', timing: { specs: { 'a-spec': { groups: { 'GREEN T-1': 3900000, ci: 180000, waiting: 45000 }, running: [], skipped: [] }, 'b-spec': { groups: {}, running: [], skipped: [] } }, total: { groups: {}, bottlenecks: [] } } }],
+    total: { groups: {}, bottlenecks: [{ group: 'GREEN T-1', ms: 3900000, share: 0.5, top: true, waiting: false }, { group: 'ci', ms: 180000, share: 0.3, top: false, waiting: false }, { group: 'waiting', ms: 45000, share: 0.2, top: false, waiting: true }] } };
+  tm.projects[0].timing.total = tm.total;
+  tm.projects[0].timing.specs['a-spec'].bottlenecks = tm.total.bottlenecks;
+  const th = r.renderTiming(tm);
+  const tt = stripTags(th);
+  for (const part of ['1 h 05 min', '3 min', '45 s', 'Alpha', 'a-spec', 'Total', '50%', '30%', '20%', 'no timing recorded']) assert.ok(tt.includes(part), `timing shows ${part}`);
+  for (const v of [50, 30, 20]) assert.ok(th.includes(`<meter min="0" max="100" value="${v}">`), `meter ${v}`);
+  assert.ok(/<tr[^>]*class="[^"]*bottleneck[^"]*"[^>]*>(?:(?!<\/tr>)[\s\S])*GREEN T-1/.test(th), 'bottleneck row marked');
+  assert.ok(/bottleneck/i.test(tt) && tt.includes('GREEN T-1'));
+  assert.ok(stripTags(r.renderTiming({ projects: [], total: { groups: {}, bottlenecks: [] } })).includes('no timing recorded yet'));
+  // accessibility
+  for (const out of [html, det, th]) {
+    for (const m of out.matchAll(/<button([^>]*)>([\s\S]*?)<\/button>/g)) assert.ok(/aria-label="[^"]+"/.test(m[1]) || stripTags(m[2]).trim(), 'button has a name');
+    if (out.includes('<table')) assert.ok(out.includes('<th'), 'tables have header cells');
+  }
+  // escaping + no inline style + no external asset
+  const evilOv = overviewData(); evilOv.projects[0].name = EVIL; evilOv.projects[0].rows[0].title = EVIL; evilOv.projects[0].rows[0].projectName = EVIL;
+  evilOv.waiting[0].title = EVIL; evilOv.waiting[0].projectName = EVIL;
+  const evilDet = r.renderDetail(detailData({ projectName: EVIL, title: EVIL, openQuestions: [{ id: 'Q-1', kind: 'decision', text: EVIL, assumption: EVIL }], resolvedQuestions: [{ id: 'Q-2', answer: EVIL, date: '' }], findings: [{ heading: EVIL, text: EVIL }] }));
+  const evilTm = r.renderTiming({ projects: [{ id: 'p1', name: EVIL, timing: tm.projects[0].timing }], total: tm.total });
+  for (const out of [r.renderOverview(evilOv, 'all'), evilDet, evilTm]) { assert.ok(!out.includes('<img'), 'markup escaped'); assert.ok(out.includes('&lt;img')); }
+  for (const out of [html, only2, det, approve, th, evilDet]) { noStyle(out); assert.ok(!/(src|href)="https?:\/\/(?!github\.com)/.test(out)); assert.ok(!/<(script|link)[^>]*(src|href)="https?:/.test(out)); }
+  for (const f of ['console.js', 'render.js']) assert.ok(!/https?:\/\//.test(fs.readFileSync(path.join(CONSOLE_DIR, f), 'utf8')), `${f} has no external URL`);
+  // API client
+  const calls = [];
+  const fakeFetch = async (url, opts = {}) => { calls.push({ url, opts }); return { ok: true, status: 200, json: async () => ({}) }; };
+  const api = r.createApi(fakeFetch, 't0k');
+  await api.get('/api/overview');
+  await api.post('/api/action/approve', { project: 'p1', slug: 's' });
+  await api.spec('a/b', 's c');
+  assert.strictEqual(calls.length, 3);
+  for (const c of calls) assert.strictEqual(c.opts.headers['X-Console-Token'], 't0k');
+  assert.strictEqual(calls[1].opts.method, 'POST');
+  assert.deepStrictEqual(JSON.parse(calls[1].opts.body), { project: 'p1', slug: 's' });
+  assert.strictEqual(calls[2].url, '/api/p/a%2Fb/spec/s%20c');
+  assert.strictEqual(r.detailUrl('a/b', 's c'), '/api/p/a%2Fb/spec/s%20c');
+  assert.strictEqual(r.eventsUrl('a b&c'), '/api/events?token=a%20b%26c');
+  assert.deepStrictEqual([45000, 180000, 3900000].map(r.formatDuration), ['45 s', '3 min', '1 h 05 min']);
+});
+
+test('AC-23 page state: tokenFromSearch, connect, githubLine and actionState', () => {
+  const r = page();
+  assert.strictEqual(r.tokenFromSearch('?token=abc&x=1'), 'abc');
+  assert.strictEqual(r.tokenFromSearch('?x=1'), '');
+  assert.strictEqual(r.tokenFromSearch(''), '');
+  // fake EventSource: records its URL; fire(type, event) calls the listeners added with addEventListener
+  const made = [];
+  class FakeES {
+    constructor(url) { this.url = url; this.l = {}; made.push(this); }
+    addEventListener(type, fn) { (this.l[type] = this.l[type] || []).push(fn); }
+    fire(type, ev = {}) { for (const fn of this.l[type] || []) fn(ev); }
+  }
+  const states = [];
+  r.connect(FakeES, 'a b', (s) => states.push(s));
+  assert.strictEqual(made.length, 1);
+  assert.strictEqual(made[0].url, r.eventsUrl('a b'));
+  made[0].fire('overview', { data: JSON.stringify({ projects: [], waiting: [], jobs: [] }) });
+  assert.deepStrictEqual(states[states.length - 1].data, { projects: [], waiting: [], jobs: [] });
+  made[0].fire('error');
+  assert.strictEqual(states[states.length - 1].banner, 'reconnecting…');
+  made[0].fire('open');
+  assert.strictEqual(states[states.length - 1].banner, '');
+  made[0].fire('error');
+  made[0].fire('overview', { data: '{"projects":[],"waiting":[],"jobs":[]}' });
+  assert.strictEqual(states[states.length - 1].banner, '');
+  assert.strictEqual(made.length, 1, 'error never opens a second EventSource');
+  // no token
+  const none = [];
+  r.connect(FakeES, '', (s) => none.push(s));
+  assert.strictEqual(made.length, 1, 'no EventSource without a token');
+  assert.strictEqual(none[none.length - 1].banner, 'no token: open the printed URL');
+  // githubLine
+  assert.strictEqual(r.githubLine({ pipelineError: 'gh: not logged in' }), 'GitHub unavailable');
+  assert.strictEqual(r.githubLine({ pipelineError: '' }), '');
+  // actionState
+  assert.deepStrictEqual([['answer', 'answering…'], ['approve', 'approving…'], ['merge', 'merging…']].map(([k, w]) => { const s = r.actionState(k, 'pending', ''); return [s.label, s.disabled, w]; }),
+    [['answering…', true, 'answering…'], ['approving…', true, 'approving…'], ['merging…', true, 'merging…']]);
+  const idle = r.actionState('merge', 'idle', '');
+  assert.strictEqual(idle.disabled, false);
+  assert.notStrictEqual(idle.label, 'merging…');
+  const err = r.actionState('merge', 'error', 'merge refused');
+  assert.strictEqual(err.disabled, false);
+  assert.strictEqual(err.error, 'merge refused');
+  assert.strictEqual(err.label, idle.label);
+  const done = r.actionState('merge', 'done', '');
+  assert.strictEqual(done.label, idle.label);
+  assert.strictEqual(done.disabled, false);
+  assert.ok(!done.error);
+  // the token is never stored
+  for (const f of ['render.js', 'console.js']) assert.ok(!/localStorage|sessionStorage|document\.cookie/.test(fs.readFileSync(path.join(CONSOLE_DIR, f), 'utf8')), `${f} does not store the token`);
+});
+
+test('AC-40 spec detail renders the Analysis section with runs and breakdown', () => {
+  const r = page();
+  const agents = [
+    { label: 'scope', phase: 'Draft', model: 'sonnet', ms: 120000, tokens: 111 },
+    { label: 'risk', phase: 'Draft', model: 'opus', ms: 300000, tokens: 222 },
+    { label: 'context', phase: 'Context', model: 'haiku', ms: 45000, tokens: 333 },
+  ];
+  const phases = [
+    { phase: 'Context', start: T('10:00'), end: T('10:01'), wallMs: 60000, claudeMs: 60000, agents: 1, tokens: 333 },
+    { phase: 'Draft', start: T('10:01'), end: T('10:07'), wallMs: 360000, claudeMs: 600000, agents: 2, tokens: 333 },
+    { phase: 'Synthesize', start: T('10:07'), end: T('10:09'), wallMs: 120000, claudeMs: 120000, agents: 1, tokens: 987 },
+  ];
+  const analysis = { approvedAt: '', runs: [
+    { mode: 'new', status: 'done', start: T('10:00'), end: T('11:05'), claudeMs: 2700000, tokens: 987, breakdown: { phases, agents } },
+    { mode: 'recheck', status: 'failed', start: T('11:10'), end: T('11:13'), breakdown: null, breakdownReason: 'workflow journal not found' },
+  ] };
+  const html = r.renderDetail(detailData({ analysis }));
+  const at = html.search(/<h[23][^>]*>\s*Analysis\s*<\/h[23]>/);
+  assert.ok(at >= 0, 'Analysis heading');
+  const sec = html.slice(at);
+  const text = stripTags(sec);
+  assert.ok(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*new(?:(?!<\/tr>)[\s\S])*done/.test(sec), 'row of the first run');
+  assert.ok(/<tr[^>]*>(?:(?!<\/tr>)[\s\S])*recheck(?:(?!<\/tr>)[\s\S])*failed/.test(sec), 'row of the second run');
+  for (const part of ['1 h 05 min', '45 min', '987', '3 min', 'workflow journal not found']) assert.ok(text.includes(part), `analysis shows ${part}`);
+  assert.strictEqual((sec.match(/<details/g) || []).length, 1, 'one details element, only for the run with a breakdown');
+  const details = sec.slice(sec.indexOf('<details'), sec.indexOf('</details>'));
+  const order = (names) => names.map((n) => details.indexOf(n));
+  const idx = order(['risk', 'scope', 'context']);
+  assert.ok(idx.every((i) => i >= 0) && idx[0] < idx[1] && idx[1] < idx[2], 'agents sorted by time descending');
+  const pidx = order(['>Draft<', '>Synthesize<']);
+  assert.ok(pidx.every((i) => i >= 0) && pidx[0] < pidx[1], 'phases sorted by time descending');
+  for (const part of ['sonnet', 'opus', 'haiku']) assert.ok(details.includes(part));
+  assert.strictEqual((details.match(/class="[^"]*\blongest\b[^"]*"/g) || []).length, 2, 'one longest row per list');
+  assert.strictEqual((stripTags(details).match(/longest/g) || []).length, 2, 'the text longest per list');
+  assert.ok(/<tr[^>]*class="[^"]*\blongest\b[^"]*"[^>]*>(?:(?!<\/tr>)[\s\S])*risk/.test(details), 'longest agent is risk');
+  noStyle(html);
+  // no runs
+  assert.ok(stripTags(r.renderDetail(detailData({ analysis: { runs: [] } }))).includes('no analysis recorded'));
+  // escaping of label, phase and model
+  const evil = { runs: [{ mode: 'new', status: 'done', start: T('10:00'), end: T('10:10'), claudeMs: 1, tokens: 1, breakdown: { phases: [{ phase: EVIL, wallMs: 1, claudeMs: 1, agents: 1, tokens: 1 }], agents: [{ label: EVIL, phase: EVIL, model: EVIL, ms: 1, tokens: 1 }] } }] };
+  const evilHtml = r.renderDetail(detailData({ analysis: evil }));
+  assert.ok(!evilHtml.includes('<img') && evilHtml.includes('&lt;img'));
+  noStyle(evilHtml);
+});
