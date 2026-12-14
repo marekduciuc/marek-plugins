@@ -4821,3 +4821,90 @@ test('AC-38 analysis-time end stores the per phase and per agent breakdown from 
   const cost = execFileSync(process.execPath, [transcript, 'cost', sess]).toString().trim();
   assert.strictEqual(cost, '1 requests in 1 transcript(s), 0.0 M tokens: 86% rereading cached context, 1% writing the cache, 9% fresh input, 4% output; 0 request(s) after a pause of over an hour');
 });
+
+const { projectId: projectIdOf } = require('../bin/console.cjs');
+
+test('AC-28 project-register writes one realpath main-checkout entry per repo to TDD_FLOW_HOME/projects.json, answers id and added, keeps concurrent entries, and refuses non-repos and unreadable files', async () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'nested', 'home');
+  const env = { TDD_FLOW_HOME: home };
+  const a = repo();
+  const wt = path.join(a.dir, '.claude', 'worktrees', 'feat');
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  const sub = path.join(a.dir, 'sub', 'dir');
+  fs.mkdirSync(sub, { recursive: true });
+  const file = path.join(home, 'projects.json');
+  const main = fs.realpathSync(a.dir);
+  const r1 = run(a.dir, 'project-register', {}, env).result;
+  assert.deepStrictEqual(r1, { path: main, name: path.basename(main), id: projectIdOf(main), added: true });
+  const r2 = run(wt, 'project-register', {}, env).result;
+  const r3 = run(sub, 'project-register', {}, env).result;
+  assert.deepStrictEqual([r2.added, r3.added, r2.path, r3.path, r2.id], [false, false, main, main, r1.id]);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { projects: [{ path: main, name: path.basename(main) }] });
+  const b = repo();
+  const mainB = fs.realpathSync(b.dir);
+  assert.strictEqual(run(b.dir, 'project-register', {}, env).result.added, true);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).projects.map((p) => p.path), [main, mainB]);
+  // Concurrent registrations keep both entries.
+  const home2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const c = repo(); const d = repo();
+  const spawnReg = (dir) => new Promise((res) => { const p = require('child_process').spawn(process.execPath, [CLI, 'project-register'], { cwd: dir, env: { ...process.env, TDD_FLOW_HOME: home2 } }); p.stdin.end('{}'); p.on('close', res); });
+  await Promise.all([spawnReg(c.dir), spawnReg(d.dir)]);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(home2, 'projects.json'), 'utf8')).projects.map((p) => p.path).sort(), [fs.realpathSync(c.dir), fs.realpathSync(d.dir)].sort());
+  assert.ok(!fs.existsSync(path.join(a.dir, 'projects.json')) && !fs.existsSync(path.join(a.dir, '.tdd-flow', 'projects.json')));
+  // Outside a git repo: an error, no file.
+  const home3 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  assert.strictEqual(run(plain, 'project-register', {}, { TDD_FLOW_HOME: home3 }).error, 'not inside a git repository');
+  assert.ok(!fs.existsSync(path.join(home3, 'projects.json')));
+  // Unreadable projects.json: an error naming the file, the file stays.
+  fs.writeFileSync(file, '{not json');
+  const bad = run(a.dir, 'project-register', {}, env);
+  assert.ok(bad.error && bad.error.includes('projects.json'), JSON.stringify(bad));
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '{not json');
+});
+
+test('AC-29 console --add and --remove edit the registry, print one line, start no server and reject bad arguments', () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const env = { ...process.env, TDD_FLOW_HOME: home };
+  const cons = (cwd, ...args) => spawnSync(process.execPath, [CLI, 'console', ...args], { cwd, input: '', encoding: 'utf8', env, timeout: 15000 });
+  const a = repo();
+  const wt = path.join(a.dir, '.claude', 'worktrees', 'feat');
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  const sub = path.join(a.dir, 'sub');
+  fs.mkdirSync(sub);
+  const main = fs.realpathSync(a.dir);
+  const name = path.basename(main);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const list = () => JSON.parse(fs.readFileSync(path.join(home, 'projects.json'), 'utf8')).projects;
+  let r = cons(outside, '--add', a.dir);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `registered ${name} ${main}\n`], r.stderr);
+  r = cons(outside, '--add', wt);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `already registered ${name} ${main}\n`]);
+  r = cons(outside, '--add', sub);
+  assert.strictEqual(r.stdout, `already registered ${name} ${main}\n`);
+  assert.deepStrictEqual(list(), [{ path: main, name }]);
+  for (const bad of [path.join(outside, 'missing'), outside]) {
+    r = cons(a.dir, '--add', bad);
+    assert.notStrictEqual(r.status, 0);
+    assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1, r.stdout + r.stderr);
+  }
+  for (const args of [['--add', a.dir, '--remove', a.dir], ['--add'], ['--remove']]) {
+    r = cons(a.dir, ...args);
+    assert.notStrictEqual(r.status, 0, args.join(' '));
+    assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1);
+  }
+  assert.strictEqual(list().length, 1);
+  r = cons(outside, '--remove', wt);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `removed ${name} ${main}\n`]);
+  assert.deepStrictEqual(list(), []);
+  // A path gone from disk is removed by its stored path.
+  const gone = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-'));
+  fs.writeFileSync(path.join(home, 'projects.json'), JSON.stringify({ projects: [{ path: gone, name: path.basename(gone) }] }));
+  fs.rmSync(gone, { recursive: true });
+  r = cons(outside, '--remove', gone);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `removed ${path.basename(gone)} ${gone}\n`]);
+  r = cons(outside, '--remove', path.join(outside, 'unknown'));
+  assert.notStrictEqual(r.status, 0);
+  assert.ok((r.stdout + r.stderr).includes(`not registered: ${path.join(outside, 'unknown')}`));
+  assert.ok(!fs.existsSync(path.join(home, 'console.json')));
+});

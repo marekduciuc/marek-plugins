@@ -4929,8 +4929,66 @@ function queueOrder(inp) {
   return { order: moved, custom: true };
 }
 
+// ---------- project registry (user level, shared with the console) ----------
+const homeDir = () => process.env.TDD_FLOW_HOME || path.join(os.homedir(), '.claude', 'tdd-flow');
+const { projectId } = require('./console.cjs');
+const projectsFile = () => path.join(homeDir(), 'projects.json');
+function readProjects(file) {
+  const raw = read(file);
+  if (raw == null) return { projects: [] };
+  let v;
+  try { v = JSON.parse(raw); } catch { throw new Error(`${file} is not valid JSON; fix or delete it`); }
+  if (!v || !Array.isArray(v.projects)) throw new Error(`${file} has no "projects" list; fix or delete it`);
+  return v;
+}
+/** Edits projects.json under a lock: fn gets the parsed file and returns whether to write it. */
+function editProjects(fn) {
+  const file = projectsFile();
+  return withLock(`${file}.lock`, () => {
+    const reg = readProjects(file);
+    const result = fn(reg);
+    if (result.write) writeAtomic(file, JSON.stringify(reg, null, 2) + '\n');
+    return result.value;
+  });
+}
+/** Registers the main checkout of the repo the cwd is in. Output: {path, name, id, added}. */
+function projectRegister() {
+  if (!gitOut('rev-parse', '--show-toplevel')) throw new Error('not inside a git repository');
+  const root = realpath(mainCheckout());
+  const name = path.basename(root);
+  return editProjects((reg) => {
+    const added = !reg.projects.some((p) => p.path === root);
+    if (added) reg.projects.push({ path: root, name });
+    return { write: added, value: { path: root, name, id: projectId(root), added } };
+  });
+}
+/** `tdd-flow console --add <path>` / `--remove <path>`: edits the registry, prints one line. */
+function consoleRegistry(args, callerDir) {
+  const say = (code, text) => { process.stdout.write(`${text}\n`); return code; };
+  const [flag, target, ...extra] = args;
+  if ((flag !== '--add' && flag !== '--remove') || !target || extra.length) return say(2, 'usage: tdd-flow console --add <path> | --remove <path>');
+  const abs = path.resolve(callerDir, target);
+  const isDir = fs.existsSync(abs) && fs.statSync(abs).isDirectory();
+  try {
+    if (flag === '--add') {
+      if (!isDir) return say(1, `not a directory: ${abs}`);
+      process.chdir(abs);
+      const r = projectRegister();
+      return say(0, `${r.added ? 'registered' : 'already registered'} ${r.name} ${r.path}`);
+    }
+    let root = abs;
+    if (isDir) { process.chdir(abs); if (gitOut('rev-parse', '--show-toplevel')) root = realpath(mainCheckout()); }
+    const gone = editProjects((reg) => {
+      const i = reg.projects.findIndex((p) => p.path === root);
+      if (i < 0) return { write: false, value: null };
+      return { write: true, value: reg.projects.splice(i, 1)[0] };
+    });
+    return gone ? say(0, `removed ${gone.name} ${gone.path}`) : say(1, `not registered: ${target}`);
+  } catch (e) { return say(1, e.message); }
+}
+
 const COMMANDS = {
-  'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'project-register': projectRegister,   'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
@@ -4964,6 +5022,7 @@ async function main(argv) {
     process.stdout.write(`${t.pass ? 'PASS' : 'FAIL'} (${how}) \`${command}\`\n${t.summary}\n`);
     return t.pass ? 0 : 1;
   }
+  if (cmd === 'console') return consoleRegistry(rest, callerDir);
   const print = (o) => process.stdout.write(JSON.stringify({ ...o, shapeHash: hashOf(o.shape || '') }) + '\n');
   let input = {};
   try {
