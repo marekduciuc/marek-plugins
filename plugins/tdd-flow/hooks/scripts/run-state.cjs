@@ -31,6 +31,26 @@ function waitingOf(data) {
   return null;
 }
 
+function writeAtomic(file, obj) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj) + '\n');
+  fs.renameSync(tmp, file);
+}
+
+/** Times the wait in the run file's phases: closes the open entry and opens a `waiting` entry with the note's kind. */
+function openWaiting(runFile, kind, at) {
+  let run;
+  try { run = JSON.parse(fs.readFileSync(runFile, 'utf8')); } catch { return; }
+  const phases = Array.isArray(run.phases) ? run.phases.slice() : [];
+  const last = phases[phases.length - 1];
+  if (last && !last.end) {
+    if (last.phase === 'waiting' && last.kind === kind) return;
+    phases[phases.length - 1] = { ...last, end: at };
+  }
+  phases.push({ phase: 'waiting', kind, task: last ? last.task || '' : '', start: at, end: null });
+  writeAtomic(runFile, { ...run, phases });
+}
+
 /** Writes the waiting file for the spec whose worktree the session runs in. Returns the file path, or '' when nothing was written. */
 function record(data, now = new Date()) {
   const m = String(data.cwd || '').match(WORKTREE_RE);
@@ -52,9 +72,8 @@ function record(data, now = new Date()) {
     try { prev = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* no earlier note */ }
     if (prev && prev.session === session && (prev.kind === 'limit' || prev.kind === 'error')) return '';
   }
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ ...w, session, at: now.toISOString() }) + '\n');
-  fs.renameSync(tmp, file);
+  writeAtomic(file, { ...w, session, at: now.toISOString() });
+  openWaiting(path.join(state, 'runs', `${slug}.json`), w.kind, now.toISOString());
   return file;
 }
 

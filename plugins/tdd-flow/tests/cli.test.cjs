@@ -4563,3 +4563,76 @@ test('AC-1 phase records timed phases entries in the run file and they survive r
   assert.strictEqual(fs.existsSync(runFilePath(other.dir, '12-csv')), false);
   assert.strictEqual(fs.existsSync(runFilePath(other.dir, 'other')), false);
 });
+
+// T-2 / AC-2: startup and waiting time are timed in the run file.
+test('AC-2 phases get a startup entry and a waiting entry with its kind, closed in order, earlier entries kept', () => {
+  const w = withWorktree();
+  const status = run(w.dir, 'worktree', { slug: '12-csv' }); // the run starts: run file `starting`
+  assert.strictEqual(status.ok, true, status.error);
+  assert.strictEqual(runFile(w.dir, '12-csv').status, 'starting');
+  fs.writeFileSync(path.join(w.wt, '.tdd-flow/state.json'), '{"feature":"12-csv","phase":"IDLE","task":"T-2"}\n');
+  runStateHook.record({ session_id: 's-1-uuid', cwd: w.wt, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
+  run(w.wt, 'phase', { phase: 'RED' });
+  run(w.wt, 'phase', { phase: 'GREEN' });
+  const phases = runFile(w.dir, '12-csv').phases || [];
+  assert.deepStrictEqual(phases.map((p) => p.phase), ['startup', 'waiting', 'RED', 'GREEN']);
+  assert.strictEqual(phases[1].kind, 'permission');
+  assert.strictEqual(phases[0].end, phases[1].start);
+  assert.strictEqual(phases[1].end, phases[2].start);
+  for (const p of phases.slice(0, 3)) assert.ok(Date.parse(p.end) >= Date.parse(p.start), JSON.stringify(p));
+  // A restart of the spec keeps the earlier entries and appends new ones.
+  const before = phases.map((p) => JSON.stringify(p));
+  run(w.wt, 'phase', { phase: 'IDLE' });
+  run(w.dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'x' });
+  const after = (runFile(w.dir, '12-csv').phases || []).map((p) => JSON.stringify(p));
+  assert.deepStrictEqual(after.slice(0, 3), before.slice(0, 3));
+  assert.strictEqual(JSON.parse(after[3]).phase, 'GREEN');
+});
+
+// T-2 / AC-2: a CI wait is timed as a `ci` entry (ci-watch), earlier entries are kept.
+test('AC-2 ci-watch records a ci entry from the first pending call to the final verdict, earlier entries kept', () => {
+  const { dir } = githubRepo();
+  run(dir, 'run-report', { slug: '12-csv', status: 'running', session: 's-1' });
+  run(dir, 'phase', { phase: 'RED' });
+  run(dir, 'phase', { phase: 'IDLE' });
+  const checks = (bucket) => ({ out: JSON.stringify([{ name: 't', state: 'X', bucket, link: '', workflow: 'ci' }]), code: bucket === 'pending' ? 8 : 0 });
+  const gh = (bucket) => scriptedGh({ 'pr checks': checks(bucket), 'pr view': { out: '{"reviewDecision":"APPROVED"}' } });
+  assert.strictEqual(run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, gh('pending')).again, true);
+  const waiting = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(waiting.map((p) => p.phase), ['RED', 'ci']);
+  assert.strictEqual(waiting[1].end, null);
+  assert.strictEqual(run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, gh('pending')).again, true);
+  assert.strictEqual(runFile(dir, '12-csv').phases.length, 2, 'a second pending call continues the same ci entry');
+  assert.strictEqual(run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, gh('pass')).result.status, 'passed');
+  const phases = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(phases.map((p) => p.phase), ['RED', 'ci']);
+  assert.deepStrictEqual(phases[0], waiting[0]);
+  assert.ok(phases[1].end && Date.parse(phases[1].end) >= Date.parse(phases[1].start), JSON.stringify(phases[1]));
+});
+
+// T-2 / AC-2: merge-pr waiting for checks is timed as a `ci` entry too.
+test('AC-2 merge-pr waiting for checks records a ci entry and keeps the earlier entries', () => {
+  const { dir, wt, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'PENDING', bucket: 'pending', link: '', workflow: 'ci' }] });
+  run(wt, 'phase', { phase: 'RED' });
+  run(wt, 'phase', { phase: 'IDLE' });
+  const out = mergePr();
+  assert.strictEqual(out.result.step, 'checks', JSON.stringify(out));
+  const phases = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(phases.map((p) => p.phase), ['RED', 'ci']);
+  assert.ok(Date.parse(phases[0].end) <= Date.parse(phases[1].start), JSON.stringify(phases));
+});
+
+// T-2 / AC-2: answer-decision ends the open waiting entry.
+test('AC-2 answer-decision closes the open waiting entry, not before its start', () => {
+  const b = blockedSpec();
+  runStateHook.record({ session_id: 'old-1', cwd: b.wt, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
+  const open = b.runFileJson().phases.filter((p) => p.phase === 'waiting' && !p.end);
+  assert.strictEqual(open.length, 1, JSON.stringify(b.runFileJson().phases));
+  const r = b.answer({});
+  assert.strictEqual(r.ok, true, r.error);
+  const waiting = b.runFileJson().phases.filter((p) => p.phase === 'waiting');
+  assert.strictEqual(waiting.length, 1);
+  assert.strictEqual(waiting[0].kind, 'permission');
+  assert.ok(waiting[0].end && Date.parse(waiting[0].end) >= Date.parse(waiting[0].start), JSON.stringify(waiting[0]));
+  assert.ok(!b.runFileJson().phases.some((p) => !p.end && p.phase === 'waiting'));
+});
