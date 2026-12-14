@@ -8,7 +8,8 @@ A `PreToolUse` hook that reads every Bash command before Claude runs it and step
 |---|---|
 | `git commit`, `git push`, merge or rebase on a feature branch | passes |
 | commit, merge, rebase or push on the default branch (`main`, `master`, `origin/HEAD`, `init.defaultBranch`) | asks the user |
-| `gh pr merge`, `tdd-flow merge-pr` | asks the user, except for a branch of a running `autopilot --merge` (permit, 24 h) |
+| `gh pr merge`, `tdd-flow merge-pr` | asks the user, except for a branch of a running `autopilot --merge` (permit, 24 h); `merge-pr` with `approvedByPerson` (the tdd-flow status pane's merge PR button) always asks |
+| `tdd-flow merge-spec` | asks the user (only the tdd-flow status pane's merge button runs it unasked, outside Bash) |
 | `git tag`, `git cherry-pick`, `gh release ...`, `gh api` calls that merge or move refs | asks the user |
 | `--no-verify`, `git push --all/--tags/--delete`, a remote other than `origin`, `GIT_*` variables, `git -c`, `--git-dir` | asks the user |
 | `npm/pnpm/yarn publish`, `npm version`, `changeset publish`, Maven deploy/release, Gradle publish | asks the user |

@@ -328,7 +328,11 @@ function analyse(command, cwd, inheritedBranchChange = false, inheritedVars = nu
     if (cmd === 'git') analyseGit(tokens.slice(1))
     else if (cmd === 'gh') analyseGh(tokens.slice(1))
     else if (base === 'tdd-flow' || (base === 'node' && path.basename(tokens[1] || '') === 'tdd-flow')) {
-      if (tokens[base === 'node' ? 2 : 1] === 'merge-pr' && !(dirKnown && permittedBranches(dir))) raise('ask', 'tdd-flow merge-pr merges a pull request')
+      const sub = tokens[base === 'node' ? 2 : 1]
+      // approvedByPerson is the status pane's merge PR button: from Claude it is never covered by the permit.
+      if (sub === 'merge-pr' && (/approvedByPerson/.test(command) || !(dirKnown && permittedBranches(dir)))) raise('ask', 'tdd-flow merge-pr merges a pull request')
+      // A spec PR is never on an autopilot's permit: the status pane's merge button is the only unasked caller.
+      if (sub === 'merge-spec') raise('ask', 'tdd-flow merge-spec merges a spec pull request')
     }
     else if (/^(\.\/)?mvnw?$/.test(cmd) && tokens.some(t => t === 'deploy' || /^release:[a-z-]+$/.test(t))) raise('ask', 'Maven deploy/release publishes artifacts')
     else if (/^(\.\/)?gradlew?$/.test(cmd) && tokens.some(t => /^publish[A-Za-z]*$|^uploadArchives$/.test(t))) raise('ask', 'Gradle publish publishes artifacts')
