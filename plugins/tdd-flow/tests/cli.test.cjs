@@ -655,6 +655,95 @@ test('queue fails when gh cannot list the pull requests', () => {
   assert.match(run(dir, 'queue', {}, { ...fakeGh(null), ...fakeClaude([]) }).error, /gh pr list failed: gh: not logged in/);
 });
 
+/** Fake `gh` for pipeline: `pr list` prints `prs`, `pr checks` prints `checks` (the same for every PR). */
+function pipelineGh(prs, checks = []) {
+  return { TDD_FLOW_GH_BIN: fakeBin('gh', `case "$1 $2" in\n  "pr list") echo '${JSON.stringify(prs)}' ;;\n  "pr checks") echo '${JSON.stringify(checks)}' ;;\n  *) echo "unexpected: gh $*" >&2; exit 1 ;;\nesac`) };
+}
+const pipeline = (dir, prs = [], sessions = [], checks = []) => run(dir, 'pipeline', {}, { ...pipelineGh(prs, checks), ...fakeClaude(sessions) });
+
+test('pipeline puts approved specs that have not started into waves by Depends on', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: { depends: 'b' }, d: { depends: 'none' }, e: {} });
+  const r = pipeline(dir);
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.queue, [
+    { slug: 'a', title: 'Spec a', wave: 1, why: '' },
+    { slug: 'd', title: 'Spec d', wave: 1, why: '' },
+    { slug: 'b', title: 'Spec b', wave: 2, why: 'depends on a (not started)' },
+    { slug: 'c', title: 'Spec c', wave: 3, why: 'depends on b (not started)' },
+  ]);
+  assert.deepStrictEqual(r.result.skipped, [{ slug: 'e', why: 'no Depends on field' }]);
+  assert.deepStrictEqual(r.result.awaiting, []);
+});
+
+test('pipeline leaves out running and merged specs and starts their dependents in the right wave', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: { depends: 'none' }, d: { depends: 'c' } });
+  run(dir, 'run-report', { slug: 'a', status: 'running', session: 's-a' });
+  const r = pipeline(dir, [pr('c', 'MERGED', 4)], [{ id: 's-a', kind: 'background', name: 'a', state: 'working' }]).result;
+  // a runs (shown in the spec list above), c is merged: b waits on a running spec in wave 2, d can start.
+  assert.deepStrictEqual(r.queue.map((x) => [x.slug, x.wave, x.why]), [['d', 1, ''], ['b', 2, 'depends on a (running)']]);
+  // An open PR counts as running.
+  assert.deepStrictEqual(pipeline(dir, [pr('a', 'OPEN', 5), pr('c', 'MERGED', 4)]).result.queue.map((x) => [x.slug, x.wave]), [['d', 1], ['b', 2]]);
+});
+
+test('pipeline does not apply the parallel limit: every spec without unmet dependencies is wave 1', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none' }, d: { depends: 'none' } });
+  assert.deepStrictEqual(pipeline(dir).result.queue.map((x) => x.wave), [1, 1, 1, 1]);
+});
+
+test('pipeline keeps a spec held by its serial group in wave 1 with the reason', () => {
+  const { dir } = queueRepo({ a: { depends: 'none', paths: ['backend/x.java'] }, b: { depends: 'none', paths: ['backend/x.java'] } }, 'serial paths: backend/');
+  assert.deepStrictEqual(pipeline(dir).result.queue.map((x) => [x.slug, x.wave, x.why]), [['a', 1, ''], ['b', 1, 'serial group backend/ busy with a']]);
+});
+
+test('pipeline lists drafts awaiting approval with tasks, dependencies and open questions', () => {
+  const { dir, write, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a', status: 'draft' } });
+  write('.tdd-flow/features/b/tasks.md', '- [ ] T-1 One (AC-1)\n- [ ] T-2 Two (AC-1)\n');
+  g('commit', '-qam', 'b tasks');
+  // A draft that is only in the working tree, with open questions.
+  write('.tdd-flow/features/c/spec.md', '# Spec c\n\n- Status: draft\n- Depends on: none\n\n## Open questions\n\n- Q-1 [user] Which one? - *assumption if unanswered:* x\n- Q-2 [tech] Name? - *assumption if unanswered:* y\n\n## Resolved questions\n\n- Q-3 Old - **Answer:** z\n');
+  const r = pipeline(dir).result;
+  assert.deepStrictEqual(r.awaiting, [
+    { slug: 'b', title: 'Spec b', kind: 'draft', tasks: 2, dependsOn: ['a'], openQuestions: 0, prNumber: null, prUrl: '', checks: '' },
+    { slug: 'c', title: 'Spec c', kind: 'draft', tasks: 0, dependsOn: [], openQuestions: 2, prNumber: null, prUrl: '', checks: '' },
+  ]);
+  // A draft is not in the queue and not among the skipped specs.
+  assert.deepStrictEqual(r.queue.map((x) => x.slug), ['a']);
+  assert.deepStrictEqual(r.skipped, []);
+});
+
+test('pipeline shows a draft with an open spec PR as spec-pr with its checks', () => {
+  const { dir } = queueRepo({ b: { depends: 'none', status: 'draft' } });
+  const specPr = { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/b' };
+  const green = pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'pass' }]).result.awaiting;
+  assert.deepStrictEqual(green, [{ slug: 'b', title: 'Spec b', kind: 'spec-pr', tasks: 1, dependsOn: [], openQuestions: 0, prNumber: 12, prUrl: 'https://example.test/pr/12', checks: 'pass' }]);
+  assert.strictEqual(pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'pass' }, { name: 'e2e', bucket: 'pending' }]).result.awaiting[0].checks, 'pending');
+  assert.strictEqual(pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'fail' }]).result.awaiting[0].checks, 'fail');
+  assert.strictEqual(pipeline(dir, [specPr], [], []).result.awaiting[0].checks, 'none');
+  // A merged or closed spec PR leaves the draft as a draft.
+  assert.strictEqual(pipeline(dir, [{ ...specPr, state: 'CLOSED' }]).result.awaiting[0].kind, 'draft');
+});
+
+test('pipeline lists open implementation PRs and says whether an autopilot runs', () => {
+  const { dir, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' } });
+  g('remote', 'add', 'origin', 'https://example.test/o/r.git');
+  const idle = pipeline(dir, [pr('a', 'OPEN', 9), pr('b', 'MERGED', 3)]).result;
+  assert.deepStrictEqual(idle.openPrs, [{ slug: 'a', prNumber: 9, prUrl: 'https://example.test/pr/9' }]);
+  assert.strictEqual(idle.autopilotRunning, false);
+  // A merge permit whose branch still has an open PR: an autopilot --merge run is between waves.
+  assert.strictEqual(run(dir, 'merge-permit', { slugs: ['a'] }).ok, true);
+  assert.strictEqual(pipeline(dir, [pr('a', 'OPEN', 9)]).result.autopilotRunning, true);
+  // The same permit once its PR is merged and nothing of it is queued: a run that ended without revoking it.
+  assert.strictEqual(pipeline(dir, [pr('a', 'MERGED', 9), pr('b', 'MERGED', 3)]).result.autopilotRunning, false);
+  run(dir, 'merge-permit', { revoke: true });
+  run(dir, 'run-report', { slug: 'b', status: 'running', session: 's-b' });
+  assert.strictEqual(pipeline(dir, [], [{ id: 's-b', kind: 'background', name: 'b', state: 'working' }]).result.autopilotRunning, true);
+});
+
+test('pipeline returns an error instead of failing when gh cannot list the pull requests', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' } });
+  assert.match(run(dir, 'pipeline', {}, { ...fakeGh(null), ...fakeClaude([]) }).error, /gh pr list failed/);
+});
+
 test('worktree creates .claude/worktrees/<slug> on feature/<slug>, excludes it, and is reused', () => {
   const { dir, g } = trackedRepo();
   const r = run(dir, 'worktree', { slug: '12-csv' });
@@ -3638,6 +3727,11 @@ else if (a[0] === 'issue' && a[1] === 'create') {
 }
 else if (a[0] === 'issue' && a[1] === 'edit') { const i = db.repos[arg('-R')].issues.find((x) => x.number === Number(a[2])); i.body = fs.readFileSync(arg('--body-file'), 'utf8'); save(); console.log(i.url); }
 else if (a[0] === 'pr' && a[1] === 'list') { const head = a.includes('--head') ? arg('--head') : null; console.log(JSON.stringify(db.prs.filter((p) => !head || p.headRefName === head))); }
+else if (a[0] === 'pr' && a[1] === 'create') {
+  const head = arg('--head'); const number = Math.max(0, ...db.prs.map((p) => p.number)) + 1; const url = 'https://example.test/pr/' + number;
+  const oid = execFileSync('git', ['-C', db.origin, 'rev-parse', 'refs/heads/' + head]).toString().trim();
+  db.prs.push({ number, state: 'OPEN', url, headRefName: head, headRefOid: oid, baseRefName: arg('--base'), title: arg('--title') }); save(); console.log(url);
+}
 else if (a[0] === 'pr' && a[1] === 'view') { const p = prOf(a[2]); if (!p) fail('no pull requests found for branch "' + a[2] + '"'); console.log(JSON.stringify(p)); }
 else if (a[0] === 'pr' && a[1] === 'checks') { if (!db.checks.length) fail('no checks reported on the ' + a[2] + ' branch'); console.log(JSON.stringify(db.checks)); }
 else if (a[0] === 'pr' && a[1] === 'merge') {
@@ -3992,6 +4086,17 @@ test('merge-pr refuses without a merge permit and never calls gh pr merge', () =
   assert.strictEqual(run(mergeRepo().dir, 'merge-pr', { slug: '../x' }).ok, false);
 });
 
+test('merge-pr with approvedByPerson merges without a permit and leaves an autopilot permit alone', () => {
+  const m = mergeRepo({ permit: false });
+  run(m.dir, 'merge-permit', { slugs: ['13-chart'] });
+  const permitFile = path.join(path.resolve(m.dir, m.g('rev-parse', '--git-common-dir').toString().trim()), 'tdd-flow', 'merge-permit.json');
+  const permit = fs.readFileSync(permitFile, 'utf8');
+  const r = m.mergePr({ approvedByPerson: true });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.strictEqual(r.result.merged, true, r.result.reason);
+  assert.strictEqual(fs.readFileSync(permitFile, 'utf8'), permit);
+});
+
 test('merge-pr merges a green PR, fast-forwards main, removes the worktree and names the unblocked spec', () => {
   const { dir, g, wt, tip, url, gh, mergePr } = mergeRepo();
   const out = mergePr();
@@ -4188,4 +4293,90 @@ test('merge-pr waits while the PR does not show the worktree HEAD yet', () => {
   assert.strictEqual(out.result.step, 'checks');
   assert.ok(!gh.calls().includes('pr merge'), gh.calls());
   assert.ok(fs.existsSync(wt));
+});
+
+/** A repo with an origin and a fake gh on it, the draft `b` committed on main; `a` approved. */
+function approveRepo({ checks = [] } = {}) {
+  const r = queueRepo({ a: { depends: 'none' }, b: { depends: 'a', status: 'draft' } });
+  const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-'));
+  execFileSync('git', ['init', '--bare', '-q', '-b', 'main', origin]);
+  r.g('remote', 'add', 'origin', origin);
+  r.g('push', '-q', 'origin', 'main');
+  const gh = fakeGhStore({ origin, checks });
+  const show = (ref, file) => execFileSync('git', ['-C', origin, 'show', `${ref}:${file}`]).toString();
+  return { ...r, origin, gh, show, call: (cmd, input) => run(r.dir, cmd, input, { ...gh.env, ...fakeClaude([]) }) };
+}
+
+test('approve pushes spec/<slug> with Status approved from the working tree and opens a PR, leaving the checkout as it is', () => {
+  const { dir, g, write, read: readFile, gh, show, call } = approveRepo();
+  // An edit nobody committed yet (resolve-questions) and an untracked file go along.
+  write('.tdd-flow/features/b/spec.md', readFile('.tdd-flow/features/b/spec.md').replace('## Goal', '## Goal\nEdited.'));
+  write('.tdd-flow/features/b/notes.md', 'notes\n');
+  const head = g('rev-parse', 'HEAD').toString();
+  const before = g('status', '--porcelain').toString();
+  const r = call('approve', { slug: 'b' });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result, { slug: 'b', branch: 'spec/b', prUrl: 'https://example.test/pr/1' });
+  const spec = show('spec/b', '.tdd-flow/features/b/spec.md');
+  assert.match(spec, /- Status: approved\n/);
+  assert.match(spec, /Edited\./);
+  assert.strictEqual(show('spec/b', '.tdd-flow/features/b/notes.md'), 'notes\n');
+  assert.strictEqual(show('spec/b', '.tdd-flow/features/a/spec.md'), show('main', '.tdd-flow/features/a/spec.md'));
+  assert.strictEqual(execFileSync('git', ['-C', dir, 'log', '-1', '--format=%s', 'spec/b']).toString().trim(), 'docs(b): approve spec');
+  assert.deepStrictEqual(gh.store().prs.map((p) => [p.headRefName, p.baseRefName, p.title]), [['spec/b', 'main', 'docs(b): approve spec']]);
+  // The main checkout: same commit, same branch, same changes, its own index untouched.
+  assert.strictEqual(g('rev-parse', 'HEAD').toString(), head);
+  assert.strictEqual(g('branch', '--show-current').toString().trim(), 'main');
+  assert.strictEqual(g('status', '--porcelain').toString(), before);
+  assert.match(readFile('.tdd-flow/features/b/spec.md'), /- Status: draft\n/);
+  // A second approval is refused: the branch exists.
+  assert.match(call('approve', { slug: 'b' }).error, /spec\/b already exists here/);
+});
+
+test('approve refuses a spec that is not a draft or has open questions', () => {
+  const { write, read: readFile, gh, call } = approveRepo();
+  assert.match(call('approve', { slug: 'a' }).error, /a is "approved", not a draft/);
+  write('.tdd-flow/features/b/spec.md', `${readFile('.tdd-flow/features/b/spec.md')}\n## Open questions\n\n- Q-1 [user] Which? - *assumption if unanswered:* x\n`);
+  assert.match(call('approve', { slug: 'b' }).error, /b has 1 open question: resolve them first \(\/tdd-flow:resolve-questions b\)/);
+  assert.match(call('approve', { slug: 'zz' }).error, /spec\.md is missing/);
+  assert.deepStrictEqual(gh.store().prs, []);
+});
+
+test('merge-spec merges a green spec PR, deletes the branch and fast-forwards main onto the approved spec', () => {
+  const { g, read: readFile, gh, call } = approveRepo({ checks: [{ name: 'ci', state: 'SUCCESS', bucket: 'pass', link: '', workflow: '' }] });
+  assert.strictEqual(call('approve', { slug: 'b' }).ok, true);
+  const r = call('merge-spec', { slug: 'b' });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result, { slug: 'b', pr: 'https://example.test/pr/1', merged: true });
+  assert.match(gh.calls(), /pr merge spec\/b --squash --delete-branch --match-head-commit [0-9a-f]{40}/);
+  assert.match(readFile('.tdd-flow/features/b/spec.md'), /- Status: approved\n/);
+  assert.strictEqual(g('status', '--porcelain').toString(), '');
+  assert.strictEqual(g('branch', '--list', 'spec/*').toString(), '');
+});
+
+test('merge-spec drops an untracked draft copy so main fast-forwards, and keeps one edited after the approval', () => {
+  const { g, write, read: readFile, call } = approveRepo();
+  write('.tdd-flow/features/c/spec.md', '# Spec c\n\n- Status: draft\n- Depends on: none\n');
+  assert.strictEqual(call('approve', { slug: 'c' }).ok, true);
+  assert.strictEqual(call('merge-spec', { slug: 'c' }).result.reason, undefined);
+  assert.match(readFile('.tdd-flow/features/c/spec.md'), /- Status: approved\n/);
+  assert.strictEqual(g('status', '--porcelain').toString(), '');
+  write('.tdd-flow/features/d/spec.md', '# Spec d\n\n- Status: draft\n- Depends on: none\n');
+  assert.strictEqual(call('approve', { slug: 'd' }).ok, true);
+  write('.tdd-flow/features/d/spec.md', '# Spec d\n\n- Status: draft\n- Depends on: c\n');
+  const r = call('merge-spec', { slug: 'd' }).result;
+  assert.strictEqual(r.merged, true);
+  assert.match(r.reason, /features\/d was edited after the approval: main was not fast-forwarded/);
+  assert.match(readFile('.tdd-flow/features/d/spec.md'), /Depends on: c/);
+});
+
+test('merge-spec refuses red or pending checks and a closed PR, and merges nothing', () => {
+  const { gh, call } = approveRepo({ checks: [{ name: 'ci', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'test' }] });
+  assert.strictEqual(call('approve', { slug: 'b' }).ok, true);
+  assert.match(call('merge-spec', { slug: 'b' }).error, /failed checks: test \/ ci/);
+  gh.update((db) => { db.checks = [{ name: 'ci', state: 'PENDING', bucket: 'pending', link: '', workflow: '' }]; });
+  assert.match(call('merge-spec', { slug: 'b' }).error, /CI still runs: ci/);
+  gh.update((db) => { db.prs[0].state = 'CLOSED'; });
+  assert.match(call('merge-spec', { slug: 'b' }).error, /spec PR #1 is closed, not open/);
+  assert.doesNotMatch(gh.calls(), /pr merge/);
 });
