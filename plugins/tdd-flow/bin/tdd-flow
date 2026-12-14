@@ -5078,7 +5078,7 @@ async function main(argv) {
     process.stdout.write(`${t.pass ? 'PASS' : 'FAIL'} (${how}) \`${command}\`\n${t.summary}\n`);
     return t.pass ? 0 : 1;
   }
-  if (cmd === 'console') return consoleRegistry(rest, callerDir);
+  if (cmd === 'console') return rest[0] === '--add' || rest[0] === '--remove' ? consoleRegistry(rest, callerDir) : require('./console-server.cjs').runConsole(rest);
   const print = (o) => process.stdout.write(JSON.stringify({ ...o, shapeHash: hashOf(o.shape || '') }) + '\n');
   let input = {};
   try {
@@ -5099,7 +5099,7 @@ async function main(argv) {
   const out = (o) => { const text = JSON.stringify({ ...o, shapeHash: hashOf(o.shape || '') }) + '\n'; process.stdout.write(text); if (relay) saveRelay(relay, text); };
   const refused = repeatCheck(runInfo);
   if (refused) { out({ ok: false, repeatBlocked: true, shape: '', error: refused }); return 1; }
-  if (!fn) { out({ ok: false, shape: '', error: `unknown command "${cmd}". Commands: test, replay, ${Object.keys(COMMANDS).join(', ')}` }); return 2; }
+  if (!fn) { out({ ok: false, shape: '', error: `unknown command "${cmd}". Commands: test, console, replay, ${Object.keys(COMMANDS).join(', ')}` }); return 2; }
   try {
     const result = await fn(input);
     const again = result && result.again;

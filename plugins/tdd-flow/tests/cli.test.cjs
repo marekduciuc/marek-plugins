@@ -4988,3 +4988,121 @@ test('AC-40 console-read spec answers analysis {runs, approvedAt} from the slug 
   assert.strictEqual(b.ok, true, b.error);
   assert.deepStrictEqual(b.result.analysis, { runs: [] });
 });
+
+/** Starts `tdd-flow console --no-open` in cwd; resolves {child, line, url, port, token} after the first stdout line. */
+function startConsole(cwd, home, extra = []) {
+  const { spawn } = require('child_process');
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, 'console', '--no-open', ...extra], { cwd, env: { ...process.env, TDD_FLOW_HOME: home } });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('no URL line: ' + out + err)); }, 8000);
+    child.stderr.on('data', (d) => { err += d; });
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (!out.includes('\n')) return;
+      clearTimeout(timer);
+      const line = out.split('\n')[0];
+      const m = /^http:\/\/127\.0\.0\.1:(\d+)\/\?token=([0-9a-f]{32,})$/.exec(line);
+      if (!m) { child.kill('SIGKILL'); return reject(new Error('bad first line: ' + out + err)); }
+      resolve({ child, line, port: Number(m[1]), token: m[2], err: () => err, out: () => out });
+    });
+    child.on('close', (code) => { clearTimeout(timer); reject(new Error('console exited early ' + code + ': ' + out + err)); });
+  });
+}
+const stopConsole = (c) => new Promise((res) => { c.child.removeAllListeners('close'); c.child.on('close', (code, sig) => res([code, sig])); c.child.kill('SIGINT'); });
+
+test('AC-5 console --no-open prints one http://127.0.0.1:<port>/?token=<hex32+> line from any cwd, a new token per start, listens on loopback only, exits 0 on SIGINT, and is listed in the unknown command error', async () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const a = repo();
+  const wt = path.join(a.dir, '.claude', 'worktrees', 'feat');
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  const sub = path.join(a.dir, 'sub');
+  fs.mkdirSync(sub);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const tokens = new Set();
+  for (const cwd of [a.dir, wt, sub, outside]) {
+    const c = await startConsole(cwd, home);
+    tokens.add(c.token);
+    assert.strictEqual(c.out().trim().split('\n').length, 1, c.out());
+    assert.ok(!c.out().includes('"ok"'), 'no JSON envelope');
+    // Listens on loopback: the port answers on 127.0.0.1.
+    const sock = await new Promise((res) => { const s = require('net').connect(c.port, '127.0.0.1'); s.on('connect', () => { s.destroy(); res(true); }); s.on('error', () => res(false)); });
+    assert.ok(sock, 'port answers on 127.0.0.1');
+    const lsof = spawnSync('lsof', ['-nP', '-a', '-p', String(c.child.pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' });
+    if (lsof.status === 0) { assert.match(lsof.stdout, /127\.0\.0\.1:\d+ \(LISTEN\)/); assert.ok(!/\*:\d+|\[::\]|0\.0\.0\.0/.test(lsof.stdout), lsof.stdout); }
+    assert.ok(!c.err().includes(c.token), 'token not logged');
+    const [code] = await stopConsole(c);
+    assert.strictEqual(code, 0);
+  }
+  assert.strictEqual(tokens.size, 4, 'token differs between starts');
+  const bad = spawnSync(process.execPath, [CLI, 'nope-command'], { cwd: outside, input: '{}', encoding: 'utf8' });
+  assert.ok((bad.stdout + bad.stderr).includes('console'), bad.stdout + bad.stderr);
+});
+
+test('AC-6 console refuses requests without or with a wrong token, a foreign Host or a foreign Origin with 403, serves / with the right token, and sets the security headers on every response', async () => {
+  const http = require('http');
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await startConsole(outside, home);
+  const req = (p, { method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method, headers: { Host: `127.0.0.1:${c.port}`, ...headers } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+  try {
+    const refused = [
+      await req('/'), await req('/?token='), await req('/?token=wrong'), await req('/console.js'), await req('/api/projects'),
+      await req('/api/events'), await req('/api/x', { method: 'POST', headers: { 'X-Console-Token': c.token, Origin: 'http://evil.test' } }),
+      await req('/api/x', { method: 'POST' }),
+      await req(`/?token=${c.token}`, { headers: { Host: 'evil.test' } }),
+      await req(`/?token=${c.token}`, { headers: { Host: `127.0.0.1:${c.port + 1}` } }),
+    ];
+    const bodies = new Set(refused.map((r) => r.body));
+    for (const r of refused) { assert.strictEqual(r.status, 403, r.body); assert.ok(!r.body.includes(c.token)); }
+    assert.strictEqual(bodies.size, 1, 'fixed body');
+    const okQuery = await req(`/?token=${c.token}`);
+    assert.strictEqual(okQuery.status, 200);
+    assert.match(okQuery.headers['content-type'], /^text\/html/);
+    const okHeader = await req('/', { headers: { 'X-Console-Token': c.token, Host: `localhost:${c.port}` } });
+    assert.strictEqual(okHeader.status, 200);
+    for (const r of [...refused, okQuery, okHeader]) {
+      assert.strictEqual(r.headers['referrer-policy'], 'no-referrer');
+      assert.strictEqual(r.headers['cache-control'], 'no-store');
+      assert.strictEqual(r.headers['x-content-type-options'], 'nosniff');
+      assert.match(r.headers['content-security-policy'], /default-src 'self'/);
+      assert.ok(!r.headers['set-cookie']);
+      assert.ok(!Object.keys(r.headers).some((h) => h.startsWith('access-control-')));
+    }
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-5 R1-1 console on a taken port prints one error line and exits non-zero, with no Node stack trace', async () => {
+  const net = require('net');
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const blocker = net.createServer();
+  await new Promise((res) => blocker.listen(0, '127.0.0.1', res));
+  try {
+    const r = spawnSync(process.execPath, [CLI, 'console', '--no-open', '--port', String(blocker.address().port)], { cwd: os.tmpdir(), encoding: 'utf8', env: { ...process.env, TDD_FLOW_HOME: home }, timeout: 15000 });
+    assert.notStrictEqual(r.status, 0, r.stdout + r.stderr);
+    assert.ok(r.status !== null && r.status > 0, 'exits by itself with a code');
+    const text = r.stdout + r.stderr;
+    assert.ok(!/\n\s+at /.test(text) && !text.includes('node:internal'), 'no stack trace: ' + text);
+    assert.strictEqual(text.trim().split('\n').length, 1, text);
+    assert.ok(!r.stdout.includes('http://'), 'no URL printed');
+  } finally { blocker.close(); }
+});
+
+test('AC-5 R1-2 console rejects an unknown flag with one error line and non-zero exit before starting a server', () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const r = spawnSync(process.execPath, [CLI, 'console', '--no-open', '--bogus'], { cwd: os.tmpdir(), encoding: 'utf8', env: { ...process.env, TDD_FLOW_HOME: home }, timeout: 4000 });
+  assert.ok(r.status !== null && r.status > 0, 'exits by itself with a non-zero code, got ' + r.status + ' ' + r.signal);
+  assert.ok(!r.stdout.includes('http://'), 'no server URL: ' + r.stdout);
+  assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1, r.stdout + r.stderr);
+});
