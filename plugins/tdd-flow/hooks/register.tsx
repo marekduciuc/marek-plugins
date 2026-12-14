@@ -20,6 +20,9 @@ const ACTION_TIMEOUT_MS: Record<ActionKind, number> = {
   // merge-pr returns `again` while CI runs: the pane asks again, up to this long in all.
   'merge-pr': 30 * 60_000,
   autopilot: 120_000,
+  'queue-top': 30_000,
+  'queue-up': 30_000,
+  'queue-down': 30_000,
 }
 /** One merge-pr call waits for CI this long before it returns `again`. */
 const MERGE_CALL_SECONDS = 120
@@ -163,6 +166,11 @@ function isOffered(action: ActionState, rows: StatusRow[], pipe: PipelineSnapsho
       return pipe?.awaiting.some(a => a.slug === action.slug && a.kind === 'spec-pr') ?? true
     case 'merge-pr':
       return pipe?.openPrs.some(p => p.slug === action.slug) ?? true
+    case 'queue-top':
+    case 'queue-up':
+    case 'queue-down':
+      // A reorder that went through is done; a refusal stays while the spec is queued.
+      return action.state !== 'sent' && (pipe?.queue.some(q => q.slug === action.slug) ?? true)
     case 'autopilot':
       return !(pipe?.autopilotRunning ?? false)
   }
@@ -279,6 +287,14 @@ async function runOnce($: EngineInterface, kind: 'restart' | 'approve' | 'merge-
     if (!out.ok) return `tdd-flow ${kind}: ${firstLine(out.error ?? `exit ${out.exitCode}`)}`
     if (out.result?.reason) $.ui.log(`tdd-flow ${kind} ${slug}: ${firstLine(out.result.reason)}`)
     return ''
+  })
+}
+
+/** top / up / down on a queued spec: `tdd-flow queue-order {action, slug}`. */
+async function queueOrder($: EngineInterface, action: 'top' | 'up' | 'down', slug: string): Promise<void> {
+  await runAction($, `queue-${action}`, slug, async root => {
+    const out = await callCli($, root, 'queue-order', { action, slug }, ACTION_TIMEOUT_MS[`queue-${action}`])
+    return out.ok ? '' : `tdd-flow queue-order: ${firstLine(out.error ?? `exit ${out.exitCode}`)}`
   })
 }
 
@@ -502,7 +518,19 @@ export const register: Register = on => {
     // Lower part: two columns side by side at every width, the queue left, what awaits the person right.
     const half = Math.max(10, Math.floor((cols - 3) / 2))
 
-    const queueEntry = (q: QueueEntry, isFirstOfWave: boolean) => (
+    // Reorder buttons only inside wave 1 (specs that can start), and only the moves that change something.
+    const reorderButtons = (p: PipelineSnapshot, i: number) => {
+      const q = p.queue[i]
+      if (!q || q.wave !== 1) return null
+      const wave1 = p.queue.filter(x => x.wave === 1).length
+      if (wave1 < 2) return null
+      const moves: ('top' | 'up' | 'down')[] = []
+      if (i > 0) moves.push('top', 'up')
+      if (i < wave1 - 1) moves.push('down')
+      return moves.map(m => actionButton(`queue-${m}`, q.slug, m, 'moving…', () => void queueOrder($, m, q.slug), 2))
+    }
+
+    const queueEntry = (q: QueueEntry, isFirstOfWave: boolean, buttons: JSX.Element[] | null = null) => (
       <Box flexDirection="column">
         <Text wrap="truncate-end">
           {isFirstOfWave ? <Text bold>{String(q.wave).padEnd(2)}</Text> : '  '}
@@ -511,6 +539,7 @@ export const register: Register = on => {
           {q.title ? <Text dimColor>{` ${q.title}`}</Text> : null}
         </Text>
         {q.why ? <Text dimColor wrap="truncate-end">{`    ${q.why}`}</Text> : null}
+        {buttons}
       </Box>
     )
 
@@ -522,7 +551,7 @@ export const register: Register = on => {
           {canStart ? actionButton('autopilot', '', 'start autopilot', 'starting autopilot…', () => void startAutopilot($), 0) : null}
           {p.autopilotRunning ? <Text color="suggestion">autopilot running</Text> : null}
           {p.queue.length === 0 ? <Text dimColor>nothing queued</Text> : null}
-          {p.queue.map((q, i) => queueEntry(q, i === 0 || p.queue[i - 1]?.wave !== q.wave))}
+          {p.queue.map((q, i) => queueEntry(q, i === 0 || p.queue[i - 1]?.wave !== q.wave, reorderButtons(p, i)))}
           {p.skipped.length > 0 ? <Text dimColor>skipped</Text> : null}
           {p.skipped.map(x => (
             <Text dimColor wrap="truncate-end">{`  ${x.slug} ${x.why}`}</Text>

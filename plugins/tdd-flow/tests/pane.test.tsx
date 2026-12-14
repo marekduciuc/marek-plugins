@@ -32,6 +32,7 @@ const PANE: Omit<RenderInput<'Pane'>, 'surface'> = {
 /** The engine beneath the plugin: a repo with .tdd-flow/, a canned `tdd-flow status`, and a record of what was asked. */
 function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail?: string; isClosedStored?: boolean } = {}) {
   let releaseRestart = (): void => undefined
+  let releaseQueue = (): void => undefined
   const w = {
     /** What `tdd-flow restart` prints; it answers only after `release()` while `isRestartHeld`. */
     restartOut: { ok: true, shape: '', result: { slug: '', session: 'new-7', name: 'x', attach: 'claude attach new-7', notes: [] } } as object,
@@ -44,6 +45,9 @@ function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail
     /** What `tdd-flow open-session` prints. */
     openOut: { ok: true, shape: '', result: { attach: 'claude attach 75e0d7f4', app: 'iTerm', action: 'opened' } } as object,
     release: () => releaseRestart(),
+    /** While `isQueueHeld`, `tdd-flow queue-order` answers only after `releaseQueueOrder()`. */
+    isQueueHeld: false,
+    releaseQueueOrder: () => releaseQueue(),
     rows: opts.rows ?? [RUNNING],
     runs: [] as { argv: readonly string[]; cwd?: string; stdin?: string }[],
     commands: [] as string[],
@@ -72,7 +76,8 @@ function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail
       const out = w.pipelineError ? { ok: false, shape: '', error: w.pipelineError } : { ok: true, shape: '', result: w.pipeline }
       return { value: { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
-    if (['approve', 'merge-spec', 'merge-pr'].includes(command)) {
+    if (command === 'queue-order' && w.isQueueHeld) await new Promise<void>(resolve => { releaseQueue = resolve })
+    if (['approve', 'merge-spec', 'merge-pr', 'queue-order'].includes(command)) {
       const outs = w.actionOuts[command] ?? [{ ok: true, shape: '', result: {} }]
       const out = outs.length > 1 ? outs.shift() : outs[0]
       return { value: { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -625,5 +630,66 @@ test('start autopilot runs the autopilot skill with --merge, and is not offered 
   w.pipeline = { ...PIPELINE, queue: PIPELINE.queue.filter(q => q.why !== '') }
   await clock.advance(60_000)
   expect(await ui.find({ type: 'Button', key: 'autopilot:' })).toBeUndefined()
+  await ui.unmount()
+})
+
+// ---------- queue reorder buttons (AC-7, AC-8) ----------
+
+const Q = (slug: string, wave: number, why = '') => ({ slug, title: slug.toUpperCase(), wave, why })
+
+test('AC-7: queued specs of wave 1 get top / up / down buttons by position; specs waiting on a dependency get none', async ($, on) => {
+  const w = world(on, { rows: [] })
+  w.pipeline = { ...PIPELINE, queue: [Q('a', 1), Q('b', 1), Q('c', 2, 'depends on a (queued)'), Q('d', 2, 'depends on a (queued)')] }
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(1)
+  const ui = await openPane($)
+  expect((await ui.findAll({ type: 'Text', text: /○ / })).map(t => t.text)).toEqual(['1 ○ a A', '  ○ b B', '2 ○ c C', '  ○ d D'])
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('queue-'))
+  expect(keys).toEqual(['queue-down:a', 'queue-top:b', 'queue-up:b'])
+  // A spec alone in wave 1 has no reorder button.
+  w.pipeline = { ...PIPELINE, queue: [Q('a', 1), Q('c', 2, 'depends on a (queued)')] }
+  await clock.advance(60_000)
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('queue-'))).toEqual([])
+  await ui.unmount()
+})
+
+test('AC-8: a reorder button runs queue-order once, shows moving…, shows a refusal, and can be pressed again after success', async ($, on) => {
+  const w = world(on, { rows: [] })
+  w.pipeline = { ...PIPELINE, queue: [Q('a', 1), Q('b', 1), Q('c', 1)] }
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(1)
+  const ui = await openPane($)
+  const calls = () => w.runs.filter(r => r.argv[1] === 'queue-order')
+  // Refusal: the CLI's error line is shown and the button stays.
+  w.actionOuts['queue-order'] = [{ ok: false, shape: '', error: 'b is not in wave 1\nmore' }]
+  await ui.press({ key: 'queue-top:b' })
+  await settle(() => calls().length > 0)
+  expect(JSON.parse(calls()[0]?.stdin ?? '{}')).toEqual({ action: 'top', slug: 'b' })
+  expect((await ui.find({ type: 'Text', text: /is not in wave 1/ }))?.text).toBe('  tdd-flow queue-order: b is not in wave 1')
+  expect(await ui.find({ type: 'Button', key: 'queue-top:b' })).toBeDefined()
+  // In flight: moving… instead of the button, a second press starts no second call.
+  w.actionOuts['queue-order'] = [{ ok: true, shape: '', result: {} }]
+  w.isQueueHeld = true
+  const pressing = ui.press({ key: 'queue-down:b' })
+  await settle(() => calls().length > 1)
+  expect(calls().length).toBe(2)
+  expect(JSON.parse(calls()[1]?.stdin ?? '{}')).toEqual({ action: 'down', slug: 'b' })
+  expect((await ui.find({ type: 'Text', text: /moving…/ }))?.text).toBe('  moving…')
+  expect(await ui.find({ type: 'Button', key: 'queue-down:b' })).toBeUndefined()
+  w.isQueueHeld = false
+  w.releaseQueueOrder()
+  await pressing
+  expect(calls().length).toBe(2)
+  // After success the press is not kept: the pipeline read that follows shows the new order and the button is back.
+  w.pipeline = { ...PIPELINE, queue: [Q('a', 1), Q('c', 1), Q('b', 1)] }
+  await clock.advance(60_000)
+  expect(await ui.find({ type: 'Text', text: /moving…/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'queue-up:b' })).toBeDefined()
+  await ui.press({ key: 'queue-up:b' })
+  await settle(() => calls().length > 2)
+  expect(calls().length).toBe(3)
+  expect(JSON.parse(calls()[2]?.stdin ?? '{}')).toEqual({ action: 'up', slug: 'b' })
   await ui.unmount()
 })

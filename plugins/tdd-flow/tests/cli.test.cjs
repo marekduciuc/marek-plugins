@@ -4380,3 +4380,152 @@ test('merge-spec refuses red or pending checks and a closed PR, and merges nothi
   assert.match(call('merge-spec', { slug: 'b' }).error, /spec PR #1 is closed, not open/);
   assert.doesNotMatch(gh.calls(), /pr merge/);
 });
+
+// ---- queue-order (T-1) ----
+
+/** Runs `queue-order` and returns the parsed output plus the exit status. */
+function queueOrder(dir, input, prs = [], sessions = []) {
+  const r = spawnSync(process.execPath, [CLI, 'queue-order'], { cwd: dir, input: JSON.stringify(input || {}), encoding: 'utf8', env: { ...process.env, ...fakeGh(prs), ...fakeClaude(sessions) } });
+  let out = {};
+  try { out = JSON.parse(r.stdout.trim()); } catch { /* no JSON: the assertions on status and fields report it */ }
+  return { ...out, status: r.status };
+}
+const orderFile = (dir) => path.join(path.resolve(dir, execFileSync('git', ['-C', dir, 'rev-parse', '--git-common-dir']).toString().trim()), 'tdd-flow', 'queue-order.json');
+const slugsOf = (r) => (r.result ? r.result.order : []).map((x) => x.slug);
+
+test('queue-order stores the order under the git common dir, shared by worktrees (AC-1)', () => {
+  const { dir, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none' } });
+  const wt = path.join(fs.realpathSync(dir), '..', `tdd-flow-wt-${path.basename(dir)}`);
+  g('worktree', 'add', '-q', '-b', 'other', wt);
+  const moved = queueOrder(dir, { action: 'top', slug: 'c' });
+  assert.strictEqual(moved.ok, true, moved.error);
+  assert.strictEqual(fs.existsSync(path.join(path.resolve(dir, execFileSync('git', ['-C', dir, 'rev-parse', '--git-common-dir']).toString().trim()), 'tdd-flow', 'queue-order.json')), true);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(orderFile(dir), 'utf8')).order.slice(0, 1), ['c']);
+  assert.deepStrictEqual(slugsOf(queueOrder(wt, { action: 'show' })), ['c', 'a', 'b']);
+  assert.strictEqual(g('status', '--porcelain').toString(), '');
+  assert.strictEqual(execFileSync('git', ['-C', wt, 'status', '--porcelain']).toString(), '');
+});
+
+test('queue-order moves inside the wave and resets (AC-2)', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none' }, d: { depends: 'none' }, e: { depends: 'a' }, f: { depends: 'a' } });
+  const shown = queueOrder(dir, { action: 'show' });
+  assert.strictEqual(shown.ok, true, shown.error);
+  assert.deepStrictEqual(slugsOf(shown), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.deepStrictEqual(shown.result.order.map((x) => x.wave), [1, 1, 1, 1, 2, 2]);
+  assert.strictEqual(shown.result.custom, false);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'up', slug: 'c' })), ['a', 'c', 'b', 'd', 'e', 'f']);
+  assert.strictEqual(queueOrder(dir, { action: 'show' }).result.custom, true);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'reset' })), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'top', slug: 'd' })), ['d', 'a', 'b', 'c', 'e', 'f']);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'bottom', slug: 'd' })), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'down', slug: 'a' })), ['b', 'a', 'c', 'd', 'e', 'f']);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'move', slug: 'd', position: 2 })), ['b', 'd', 'a', 'c', 'e', 'f']);
+  // No-ops at the edges and at the current place succeed.
+  for (const input of [{ action: 'top', slug: 'b' }, { action: 'up', slug: 'b' }, { action: 'bottom', slug: 'c' }, { action: 'down', slug: 'c' }, { action: 'move', slug: 'd', position: 2 }]) {
+    const r = queueOrder(dir, input);
+    assert.strictEqual(r.status, 0, JSON.stringify(input));
+    assert.deepStrictEqual(slugsOf(r), ['b', 'd', 'a', 'c', 'e', 'f']);
+  }
+  // Wave 2 specs stay behind wave 1; reset returns the default order, also from `queue`.
+  assert.strictEqual(queueOrder(dir, { action: 'reset' }).status, 0);
+  assert.strictEqual(fs.existsSync(orderFile(dir)), false);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'show' })), ['a', 'b', 'c', 'd', 'e', 'f']);
+  assert.strictEqual(queueOrder(dir, { action: 'reset' }).status, 0);
+  assert.deepStrictEqual(queue(dir, {}).result.ready.map((x) => x.slug), ['a', 'b', 'c', 'd']);
+});
+
+test('queue-order refuses bad targets and leaves the order file alone (AC-3)', () => {
+  const { dir } = queueRepo({ x: { depends: 'none' }, y: { depends: 'none', status: 'draft' }, z: { depends: 'none' }, a: { depends: 'none' }, b: { depends: 'none' }, e: { depends: 'a' }, f: { depends: 'a' } });
+  run(dir, 'run-report', { slug: 'z', status: 'running', session: 's-z' });
+  const prs = [pr('x', 'MERGED', 3)];
+  const sessions = [{ id: 's-z', kind: 'background', name: 'z', state: 'working' }];
+  const refused = (input, re) => {
+    const r = queueOrder(dir, input, prs, sessions);
+    assert.notStrictEqual(r.status, 0, JSON.stringify(input));
+    assert.match(String(r.error), re, JSON.stringify(input));
+  };
+  refused({ action: 'top', slug: 'nope' }, /unknown slug/i);
+  refused({ action: 'top', slug: 'Bad Slug!' }, /unknown slug|invalid slug/i);
+  refused({ action: 'top', slug: 'x' }, /not queued.*merged/i);
+  refused({ action: 'top', slug: 'y' }, /not queued.*draft/i);
+  refused({ action: 'top', slug: 'z' }, /not queued.*running/i);
+  refused({ action: 'top', slug: 'e' }, /waits on a/);
+  refused({ action: 'down', slug: 'f' }, /waits on a/);
+  refused({ action: 'move', slug: 'a', position: 3 }, /position.*2/i);
+  refused({ action: 'move', slug: 'a', position: 0 }, /position/i);
+  refused({ action: 'move', slug: 'a' }, /position/i);
+  refused({ action: 'top' }, /slug/i);
+  refused({ slug: 'a' }, /action/i);
+  assert.strictEqual(fs.existsSync(orderFile(dir)), false);
+  // A refusal keeps an existing file as it was.
+  assert.strictEqual(queueOrder(dir, { action: 'bottom', slug: 'a' }, prs, sessions).status, 0);
+  const before = fs.readFileSync(orderFile(dir), 'utf8');
+  refused({ action: 'top', slug: 'e' }, /waits on a/);
+  assert.strictEqual(fs.readFileSync(orderFile(dir), 'utf8'), before);
+});
+
+test('queue-order ignores stale entries, keeps non-queued ones on write and reads broken files as none (AC-4)', () => {
+  const { dir } = queueRepo({ r: { depends: 'none' }, b: { depends: 'none' }, a: { depends: 'none' }, d: { depends: 'none' } });
+  run(dir, 'run-report', { slug: 'r', status: 'running', session: 's-r' });
+  const prs = [pr('b', 'MERGED', 3)];
+  const sessions = [{ id: 's-r', kind: 'background', name: 'r', state: 'working' }];
+  fs.mkdirSync(path.dirname(orderFile(dir)), { recursive: true });
+  fs.writeFileSync(orderFile(dir), JSON.stringify({ order: ['r', 'b', 'c', 'a'] }));
+  const before = fs.readFileSync(orderFile(dir), 'utf8');
+  assert.deepStrictEqual(queue(dir, { parallel: 5 }, prs, sessions).result.ready.map((x) => x.slug), ['a', 'd']);
+  assert.deepStrictEqual(run(dir, 'pipeline', {}, { ...pipelineGh(prs, []), ...fakeClaude(sessions) }).result.queue.map((x) => x.slug), ['a', 'd']);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'show' }, prs, sessions)), ['a', 'd']);
+  assert.strictEqual(fs.readFileSync(orderFile(dir), 'utf8'), before);
+  assert.deepStrictEqual(slugsOf(queueOrder(dir, { action: 'top', slug: 'd' }, prs, sessions)), ['d', 'a']);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(orderFile(dir), 'utf8')), { order: ['d', 'a', 'r'] });
+  for (const broken of ['{not json', '["a"]', '{"order":"a"}', '{"order":[1,2]}']) {
+    fs.writeFileSync(orderFile(dir), broken);
+    const r = queueOrder(dir, { action: 'show' }, prs, sessions);
+    assert.deepStrictEqual([slugsOf(r), r.result && r.result.custom], [['a', 'd'], false], broken);
+  }
+  fs.rmSync(orderFile(dir));
+  assert.strictEqual(queueOrder(dir, { action: 'show' }, prs, sessions).result.custom, false);
+});
+
+test('queue-order refuses a spec that waits on an issue reference and writes no file (R1-1)', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, w: { depends: '#12' } });
+  const r = queueOrder(dir, { action: 'top', slug: 'w' });
+  assert.notStrictEqual(r.status, 0);
+  assert.match(String(r.error), /w waits on #12/);
+  assert.strictEqual(fs.existsSync(orderFile(dir)), false);
+});
+
+// ---- queue honours the stored order (T-2) ----
+
+/** Writes a stored queue order the way `queue-order` stores it. */
+function storeOrder(dir, order) {
+  fs.mkdirSync(path.dirname(orderFile(dir)), { recursive: true });
+  fs.writeFileSync(orderFile(dir), JSON.stringify({ order }));
+}
+
+test('queue honours the stored order, dependencies still win (AC-5)', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'a' }, d: { depends: 'none' } });
+  storeOrder(dir, ['c', 'd']);
+  const r = queue(dir, {});
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.ready.map((x) => x.slug), ['d', 'a', 'b']);
+  assert.deepStrictEqual(r.result.waiting.map((x) => x.slug), ['c']);
+  const readyText = r.result.text.split('\n').filter((l) => l.startsWith('ready')).join('\n');
+  assert.ok(readyText.indexOf('Spec d') >= 0 && readyText.indexOf('Spec d') < readyText.indexOf('Spec a') && readyText.indexOf('Spec a') < readyText.indexOf('Spec b'), readyText);
+  const parallel = queue(dir, { parallel: 1 }).result;
+  assert.deepStrictEqual(parallel.ready.map((x) => x.slug), ['d']);
+  assert.deepStrictEqual(parallel.waiting.map((x) => x.slug), ['c', 'a', 'b']);
+  const merged = queue(dir, {}, [pr('a', 'MERGED')]).result;
+  assert.strictEqual(merged.ready[0].slug, 'c');
+});
+
+test('pipeline Queue column lists the effective order, wave 1 before wave 2 (AC-6)', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, d: { depends: 'a' }, e: { depends: 'a' } });
+  storeOrder(dir, ['e', 'b']);
+  const r = pipeline(dir);
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.queue.map((x) => x.slug), ['b', 'a', 'e', 'd']);
+  assert.deepStrictEqual(r.result.queue.map((x) => x.wave), [1, 1, 2, 2]);
+  assert.ok(r.result.queue.every((x) => 'why' in x));
+  assert.deepStrictEqual(r.result.queue.map((x) => x.slug), slugsOf(queueOrder(dir, { action: 'show' })));
+});

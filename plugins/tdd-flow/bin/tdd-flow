@@ -1806,6 +1806,22 @@ function specs(inp) {
   return { base: sel.base, runnable, skipped, ...(sel.id.warning ? { warnings: [sel.id.warning] } : {}) };
 }
 
+const QUEUE_ORDER_FILE = () => path.join(commonDir(), 'tdd-flow', 'queue-order.json');
+
+/** The stored queue order (slugs), or null when the file is missing, not JSON or not shaped `{order: [string]}`. */
+function readQueueOrder() {
+  try {
+    const o = JSON.parse(fs.readFileSync(QUEUE_ORDER_FILE(), 'utf8'));
+    return o && Array.isArray(o.order) && o.order.every((x) => typeof x === 'string') ? o.order : null;
+  } catch { return null; }
+}
+
+/** slug -> place in the stored order; specs it does not name come after all that it does, in their default order. */
+function storedRank() {
+  const stored = readQueueOrder() || [];
+  return (slug) => { const i = stored.indexOf(slug); return i < 0 ? Infinity : i; };
+}
+
 /**
  * The start plan behind `queue` and `pipeline`. Input: {slugs?: [...], parallel?: n}. A spec is `ready` when `specs`
  * would start it, it has a `Depends on` field, every spec it depends on is merged, no spec of its serial group (stack.md
@@ -1857,7 +1873,8 @@ function startPlan(inp) {
   let slots = parallel - sel.all.filter((s) => stateOf(s).kind === 'running').length;
   const graph = new Map(sel.all.map((s) => [s, (sel.entry(s).dependsOn || []).filter((d) => !d.startsWith('#'))]));
   const ready = [], waiting = [], skipped = [], merged = [], running = [];
-  for (const slug of sel.selected) {
+  const rank = storedRank();
+  for (const slug of [...sel.selected].sort((a, b) => rank(a) - rank(b))) {
     const e = sel.entry(slug);
     const st = stateOf(slug);
     if (st.kind === 'merged') { merged.push(slug); continue; }
@@ -1910,6 +1927,26 @@ function checksWord(pr) {
   return buckets.some((b) => ['fail', 'cancel'].includes(b)) ? 'fail' : buckets.includes('pending') ? 'pending' : 'pass';
 }
 
+/** The queued specs of a start plan with their `wave` and `why`, in the effective order: wave, then the stored order, then the default order. */
+function queueEntries(plan) {
+  const { sel } = plan;
+  const merged = new Set(plan.merged);
+  const queued = [...plan.ready.map((x) => ({ ...x, why: '' })), ...plan.waiting];
+  const bySlug = new Map(queued.map((x) => [x.slug, x]));
+  const waves = new Map();
+  const waveOf = (slug, trail = []) => {
+    if (!bySlug.has(slug) || trail.includes(slug)) return 1;
+    if (!waves.has(slug)) {
+      const unmet = (sel.entry(slug).dependsOn || []).filter((d) => !merged.has(d));
+      waves.set(slug, unmet.length ? 1 + Math.max(...unmet.map((d) => (bySlug.has(d) ? waveOf(d, [...trail, slug]) : 1))) : 1);
+    }
+    return waves.get(slug);
+  };
+  const rank = storedRank();
+  return queued.map((x) => ({ slug: x.slug, title: x.title || specTitle(sel.entry(x.slug).specText), wave: waveOf(x.slug), why: x.why }))
+    .sort((a, b) => a.wave - b.wave || rank(a.slug) - rank(b.slug));
+}
+
 /**
  * Data for the status pane's lower part. `queue`: approved specs that have not started (no session, no open PR, not
  * merged), each with its `wave` (1: no unmet dependency; else one more than the latest wave among the specs it waits
@@ -1923,19 +1960,7 @@ function pipeline() {
   const plan = startPlan({});
   const { sel, prs } = plan;
   const merged = new Set(plan.merged);
-  const queued = [...plan.ready.map((x) => ({ ...x, why: '' })), ...plan.waiting];
-  const bySlug = new Map(queued.map((x) => [x.slug, x]));
-  const waves = new Map();
-  const waveOf = (slug, trail = []) => {
-    if (!bySlug.has(slug) || trail.includes(slug)) return 1;
-    if (!waves.has(slug)) {
-      const unmet = (sel.entry(slug).dependsOn || []).filter((d) => !merged.has(d));
-      waves.set(slug, unmet.length ? 1 + Math.max(...unmet.map((d) => (bySlug.has(d) ? waveOf(d, [...trail, slug]) : 1))) : 1);
-    }
-    return waves.get(slug);
-  };
-  const queue = queued.map((x) => ({ slug: x.slug, title: x.title || specTitle(sel.entry(x.slug).specText), wave: waveOf(x.slug), why: x.why }))
-    .sort((a, b) => a.wave - b.wave);
+  const queue = queueEntries(plan);
   const skipped = plan.skipped.filter((x) => sel.entry(x.slug).status === 'approved');
   const openPr = (branch) => prs.find((p) => p.headRefName === branch && p.state === 'OPEN');
   const awaiting = [];
@@ -4664,9 +4689,65 @@ function runFailed(inp) {
   return { recorded: path.basename(f) };
 }
 
+/**
+ * Shows or changes the stored queue order (under the git common dir, shared by worktrees). Input: {action: show | reset |
+ * top | bottom | up | down | move, slug?, position?}. A move acts inside the spec's wave and returns the new effective order.
+ * Output: {order: [{slug, title, wave, why}], custom}.
+ */
+function queueOrder(inp) {
+  const action = inp.action;
+  const actions = ['show', 'reset', 'top', 'bottom', 'up', 'down', 'move'];
+  if (!action) throw new Error(`missing action (${actions.join(', ')})`);
+  if (!actions.includes(action)) throw new Error(`unknown action "${action}" (${actions.join(', ')})`);
+  // The order is shared by all worktrees: read the specs where the main checkout has them.
+  if (realpath(gitOut('rev-parse', '--git-dir')) !== commonDir()) process.chdir(mainCheckout());
+  const file = QUEUE_ORDER_FILE();
+  if (action === 'reset') withLock(`${file}.lock`, () => fs.rmSync(file, { force: true }));
+  const plan = startPlan({});
+  const order = queueEntries(plan);
+  if (action === 'show' || action === 'reset') return { order, custom: readQueueOrder() !== null };
+  const slug = inp.slug;
+  if (!slug) throw new Error('missing slug');
+  const { sel, stateOf } = plan;
+  if (typeof slug !== 'string' || !SLUG.test(slug) || !sel.all.includes(slug)) throw new Error(`unknown slug "${slug}"`);
+  const at = order.findIndex((x) => x.slug === slug);
+  if (at < 0) {
+    const st = stateOf(slug);
+    const skipped = plan.skipped.find((x) => x.slug === slug);
+    throw new Error(`${slug} is not queued: ${skipped ? skipped.why : st.kind === 'unapproved' ? sel.entry(slug).status || st.why : st.kind}`);
+  }
+  const wave = order[at].wave;
+  if (wave > 1) {
+    const waitsOn = (sel.entry(slug).dependsOn || []).find((d) => !(sel.all.includes(d) && stateOf(d).kind === 'merged'));
+    throw new Error(`${slug} waits on ${waitsOn || 'an earlier wave'}`);
+  }
+  const group = order.filter((x) => x.wave === wave).map((x) => x.slug);
+  const from = group.indexOf(slug);
+  let to;
+  if (action === 'move') {
+    if (inp.position == null) throw new Error('missing position');
+    if (!Number.isInteger(inp.position) || inp.position < 1 || inp.position > group.length) throw new Error(`position ${JSON.stringify(inp.position)} is out of range: wave ${wave} has ${group.length} specs`);
+    to = inp.position - 1;
+  } else {
+    to = { top: 0, bottom: group.length - 1, up: Math.max(from - 1, 0), down: Math.min(from + 1, group.length - 1) }[action];
+  }
+  group.splice(from, 1);
+  group.splice(to, 0, slug);
+  const entryOf = new Map(order.map((x) => [x.slug, x]));
+  let n = 0;
+  const moved = order.map((x) => (x.wave === wave ? entryOf.get(group[n++]) : x));
+  const slugs = moved.map((x) => x.slug);
+  withLock(`${file}.lock`, () => {
+    // Specs that exist but are not queued keep their place; merged and vanished ones are dropped.
+    const kept = (readQueueOrder() || []).filter((s) => !slugs.includes(s) && SLUG.test(s) && sel.all.includes(s) && stateOf(s).kind !== 'merged');
+    writeAtomic(file, JSON.stringify({ order: [...slugs, ...kept] }) + '\n');
+  });
+  return { order: moved, custom: true };
+}
+
 const COMMANDS = {
   'run-failed': runFailed, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
-  'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
+  'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
 
