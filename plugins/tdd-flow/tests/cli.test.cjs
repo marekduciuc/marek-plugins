@@ -4908,3 +4908,83 @@ test('AC-29 console --add and --remove edit the registry, print one line, start 
   assert.ok((r.stdout + r.stderr).includes(`not registered: ${path.join(outside, 'unknown')}`));
   assert.ok(!fs.existsSync(path.join(home, 'console.json')));
 });
+
+/** Fake `gh`: `pr checks <n>` answers the JSON given for n, anything else `[]`. */
+function checksGh(byPr) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gh-')), 'gh');
+  const cases = Object.entries(byPr).map(([n, c]) => `  ${n}) echo '${JSON.stringify(c)}';;`).join('\n');
+  fs.writeFileSync(f, `#!/bin/sh\nif [ "$1" = pr ] && [ "$2" = checks ]; then\ncase "$3" in\n${cases}\n  *) echo "no checks reported" >&2; exit 1;;\nesac\nelse echo '[]'; fi\n`, { mode: 0o755 });
+  return { TDD_FLOW_GH_BIN: f };
+}
+
+test('AC-35 reviewSections lists the ## sections in file order, leaves text before the first heading out, [] without a heading', () => {
+  const { reviewSections } = require(CLI);
+  assert.strictEqual(typeof reviewSections, 'function');
+  assert.deepStrictEqual(reviewSections('intro text\n\n## T-1 round 1\nfound a\nmore\n\n## T-2 round 1\nfound b\n'),
+    [{ heading: 'T-1 round 1', text: 'found a\nmore' }, { heading: 'T-2 round 1', text: 'found b' }]);
+  assert.deepStrictEqual(reviewSections('just text\n# Title\nno section\n'), []);
+  assert.deepStrictEqual(reviewSections(''), []);
+});
+
+test('AC-35 console-read answers paths, checks, spec, timing and an unknown-view error, the same from the main checkout, a worktree and a subdirectory, and writes no file', () => {
+  const { dir, write, read } = trackedRepo();
+  const wt = fs.realpathSync(run(dir, 'worktree', { slug: '12-csv' }).result.path);
+  const main = fs.realpathSync(dir);
+  const sub = path.join(dir, 'sub', 'deep');
+  fs.mkdirSync(sub, { recursive: true });
+  const common = path.join(main, '.git');
+  write('.tdd-flow/features/12-csv/review.md', 'preface\n\n## T-1 round 1\nfound a\n\n## T-2 round 1\nfound b\n');
+  fs.mkdirSync(path.join(common, 'tdd-flow', 'runs'), { recursive: true });
+  fs.mkdirSync(path.join(common, 'tdd-flow', 'analysis'), { recursive: true });
+  fs.writeFileSync(path.join(common, 'tdd-flow', 'runs', '12-csv.json'), JSON.stringify({ slug: '12-csv', phases: [{ phase: 'RED', start: 1000, end: 2000 }] }));
+  fs.writeFileSync(path.join(common, 'tdd-flow', 'analysis', '12-csv.json'), JSON.stringify({ runs: [{ mode: 'new', status: 'done', start: 1, end: 2 }] }));
+  const env = checksGh({ 5: [{ name: 'a', state: 'SUCCESS', bucket: 'pass', workflow: 'CI' }], 6: [{ name: 'b', state: 'FAILURE', bucket: 'fail', workflow: 'CI' }] });
+  const filesBefore = () => execFileSync('find', [common, path.join(main, '.tdd-flow'), '-type', 'f', '-newer', path.join(main, '.gitignore')], { encoding: 'utf8' }).split('\n').sort().join('\n');
+  const before = filesBefore();
+  const cwds = [dir, wt, sub];
+  const answer = (input) => {
+    const all = cwds.map((c) => run(c, 'console-read', input, env));
+    all.forEach((a) => assert.deepStrictEqual(a, all[0], `same answer from every cwd for ${JSON.stringify(input)}`));
+    return all[0];
+  };
+  const paths = answer({ view: 'paths' });
+  assert.strictEqual(paths.ok, true, paths.error);
+  assert.deepStrictEqual(paths.result, { main, commonDir: fs.realpathSync(common) });
+  const checks = answer({ view: 'checks', prs: [5, 6] });
+  assert.deepStrictEqual(checks.result, { 5: 'pass', 6: 'fail' });
+  const spec = answer({ view: 'spec', slug: '12-csv' });
+  assert.strictEqual(spec.ok, true, spec.error);
+  assert.deepStrictEqual(spec.result.findings, [{ heading: 'T-1 round 1', text: 'found a' }, { heading: 'T-2 round 1', text: 'found b' }]);
+  assert.deepStrictEqual(spec.result.tasks.map((t) => [t.id, t.done]), [['T-1', false], ['T-2', false], ['T-20', false]]);
+  const timing = answer({ view: 'timing' });
+  assert.strictEqual(timing.ok, true, timing.error);
+  assert.deepStrictEqual(timing.result.runs['12-csv'].phases, [{ phase: 'RED', start: 1000, end: 2000 }]);
+  assert.strictEqual(timing.result.analysis['12-csv'].runs.length, 1);
+  const nope = answer({ view: 'nope' });
+  assert.strictEqual(nope.ok, false);
+  assert.match(nope.error, /nope/);
+  // Must not: a write.
+  assert.strictEqual(filesBefore(), before);
+  assert.ok(read('.tdd-flow/features/12-csv/review.md'));
+});
+
+test('AC-40 console-read spec answers analysis {runs, approvedAt} from the slug analysis file, {runs: []} without one', () => {
+  const { dir, write } = trackedRepo();
+  write('.tdd-flow/features/13-x/spec.md', SPEC.replace('12-csv', '13-x'));
+  const adir = path.join(fs.realpathSync(dir), '.git', 'tdd-flow', 'analysis');
+  fs.mkdirSync(adir, { recursive: true });
+  const file = {
+    runs: [
+      { mode: 'new', status: 'done', start: 1000, end: 9000, claudeMs: 5000, tokens: 1234, breakdown: { phases: [{ label: 'context', phase: 'context', model: 'm', ms: 10, tokens: 5 }], agents: [] } },
+      { mode: 'recheck', status: 'done', start: 10000, end: 11000, breakdown: null, breakdownReason: 'no workflow folder' },
+    ],
+    approvedAt: 12000,
+  };
+  fs.writeFileSync(path.join(adir, '12-csv.json'), JSON.stringify(file));
+  const a = run(dir, 'console-read', { view: 'spec', slug: '12-csv' });
+  assert.strictEqual(a.ok, true, a.error);
+  assert.deepStrictEqual(a.result.analysis, file);
+  const b = run(dir, 'console-read', { view: 'spec', slug: '13-x' });
+  assert.strictEqual(b.ok, true, b.error);
+  assert.deepStrictEqual(b.result.analysis, { runs: [] });
+});

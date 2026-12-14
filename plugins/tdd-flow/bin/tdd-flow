@@ -4987,8 +4987,64 @@ function consoleRegistry(args, callerDir) {
   } catch (e) { return say(1, e.message); }
 }
 
+/** The `## ` sections of a review.md as [{heading, text}] in file order; text before the first heading is left out. */
+function reviewSections(md) {
+  const out = [];
+  for (const line of String(md || '').split(/\r?\n/)) {
+    const m = line.match(/^##[ \t]+(.*?)[ \t]*$/);
+    if (m) out.push({ heading: m[1], lines: [] });
+    else if (out.length) out[out.length - 1].lines.push(line);
+  }
+  return out.map((s) => ({ heading: s.heading, text: s.lines.join('\n').trim() }));
+}
+
+/** Every `<slug>.json` of a folder of the common dir as {<slug>: parsed}; unreadable files are left out. Writes nothing. */
+function jsonByslug(dir) {
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { /* no folder yet */ }
+  const out = {};
+  for (const n of names) { const v = readJSON(path.join(dir, n)); if (v) out[n.slice(0, -5)] = v; }
+  return out;
+}
+
+/** The spec detail the console shows (read-only). */
+function consoleSpec(slug, root) {
+  if (!SLUG.test(String(slug))) throw new Error(`invalid slug "${slug}"`);
+  const base = baseBranch();
+  const spec = featureFile(slug, 'spec.md', root, base);
+  const run = readRun(slug);
+  if (spec == null && !run) throw new Error(`no spec "${slug}"`);
+  const tasksMd = featureFile(slug, 'tasks.md', root, base);
+  const { row } = boardRows([slug], new Set(), root, claudeSessions())[0];
+  const pr = urlNumber(row.prUrl, 'pull');
+  const analysis = readJSON(path.join(analysisDir(), `${slug}.json`)) || { runs: [] };
+  return {
+    slug, title: spec ? specTitle(spec) : '',
+    openQuestions: spec ? parseOpenQuestions(spec) : [],
+    resolvedQuestions: spec ? parseDecisions(spec).decisions : [],
+    tasks: tasksMd ? parseTasks(tasksMd) : [],
+    analysis,
+    prUrl: row.prUrl, prNumber: pr, checks: pr ? checksWord(pr) : '',
+    status: row.status, details: row.details, decision: row.decision || '', waiting: row.waiting || '',
+    findings: reviewSections(featureFile(slug, 'review.md', root, base)),
+    attach: row.attach,
+  };
+}
+
+/** Read-only views for the console (one project per call): paths, checks, spec, timing. */
+function consoleRead(inp) {
+  const root = mainCheckout();
+  switch (inp.view) {
+    case 'paths': return { main: root, commonDir: commonDir() };
+    case 'checks': return Object.fromEntries((inp.prs || []).map((n) => [n, checksWord(n)]));
+    case 'spec': return consoleSpec(inp.slug, root);
+    case 'timing': return { runs: jsonByslug(path.join(commonDir(), 'tdd-flow', 'runs')), analysis: jsonByslug(analysisDir()) };
+    default: throw new Error(`unknown view "${inp.view}" (paths, checks, spec, timing)`);
+  }
+}
+
 const COMMANDS = {
-  'project-register': projectRegister,   'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'console-read': consoleRead, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
@@ -5059,4 +5115,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, hashOf, runKey, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, readPermit, mergePermit, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
+module.exports = { main, reviewSections, shapeOf, hashOf, runKey, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, readPermit, mergePermit, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
