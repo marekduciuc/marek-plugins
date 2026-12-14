@@ -15,6 +15,7 @@ const HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Content-Security-Policy': "default-src 'self'",
 };
+const SLUG = /^[a-z0-9][a-z0-9._-]*$/i; // same pattern as SLUG in bin/tdd-flow
 const REFUSED = 'forbidden\n';
 const FONTS = ['IBMPlexSans-Regular', 'IBMPlexSans-Medium', 'IBMPlexSans-SemiBold', 'IBMPlexMono-Medium'];
 // The fixed list of served files: URL path -> [file under console/, content type, rewrite of the token].
@@ -54,6 +55,20 @@ function startServer({ port = 0 } = {}) {
     if (req.method === 'GET' && url.pathname === '/api/overview') {
       return overview.read().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
         (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/timing') {
+      return overview.timing().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
+        (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
+    }
+    const detail = req.method === 'GET' && /^\/api\/p\/([^/]*)\/spec\/([^/]*)$/.exec(url.pathname);
+    if (detail) {
+      let slug;
+      try { slug = decodeURIComponent(detail[2]); } catch { slug = ''; }
+      if (!SLUG.test(slug)) return send(res, 400, 'text/plain; charset=utf-8', 'invalid slug\n');
+      return overview.detail(detail[1], slug).then(({ status, body }) => (typeof body === 'string'
+        ? send(res, status, 'text/plain; charset=utf-8', body)
+        : send(res, status, 'application/json; charset=utf-8', JSON.stringify(body) + '\n')),
+      (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
     }
     const asset = req.method === 'GET' && Object.hasOwn(ASSETS, rawPath) ? ASSETS[rawPath] : null;
     if (asset) {

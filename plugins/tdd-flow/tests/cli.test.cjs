@@ -5441,3 +5441,154 @@ test('AC-30 GET /api/overview shows a missing, a non-git and a failing project a
     await stopConsole(c);
   }
 });
+
+// ---- Spec detail and timing API (AC-11, AC-12, AC-34, AC-40) ----
+
+/** A tracked repo whose spec 12-csv has the given title, open and resolved questions, a review, a blocked run with a session and PR 5. */
+function detailProject(title) {
+  const r = trackedRepo();
+  r.write('.tdd-flow/features/12-csv/spec.md', SPEC.replace('- Slug: 12-csv', `# ${title}\n\n- Slug: 12-csv`).replace('## Task breakdown', '## Open questions\n\n- Q-1 [user] Which delimiter? - *assumption if unanswered:* comma\n\n## Resolved questions\n\n- Q-2 Encoding? - **Answer:** utf-8 (03.11.2026) → EC-1\n\n## Task breakdown'));
+  r.write('.tdd-flow/features/12-csv/tasks.md', '- [x] T-1 Docker compose (AC-2) [setup]\n- [ ] T-2 Export header (AC-1, EC-1)\n');
+  r.write('.tdd-flow/features/12-csv/review.md', 'intro\n\n## T-1 round 1\nfound a\n\n## T-2 round 1\nfound b\n');
+  r.g('add', '.tdd-flow');
+  r.g('commit', '-qm', 'detail');
+  assert.strictEqual(run(r.dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'GREEN AC-1\nmore', session: 'sess-1', prUrl: 'https://github.com/o/r/pull/5' }).ok, true);
+  return { ...r, main: fs.realpathSync(r.dir) };
+}
+const detailEnv = () => ({ ...checksGh({ 5: [{ name: 'ci', state: 'SUCCESS', bucket: 'pass', workflow: 'CI' }] }), ...fakeClaude([{ id: 'sess-1', name: 'csv', kind: 'background', state: 'idle', cwd: '/nowhere' }]) });
+const consoleOf = (envVars, home) => withEnvVars({ ...envVars, TDD_FLOW_HOME: home }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+
+test('AC-11 GET /api/p/<id>/spec/<slug> answers the console-read spec result of that project plus project and projectName, 400 for an invalid slug and 404 for an unknown id or a missing spec, each without a spawn where the spec says so', async () => {
+  const P = detailProject('CSV export');
+  const env = detailEnv();
+  const id = projectIdOf(P.main);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [P.main]);
+  const expected = run(P.main, 'console-read', { view: 'spec', slug: '12-csv' }, env);
+  assert.strictEqual(expected.ok, true, expected.error);
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, home);
+  try {
+    const r = await consoleGet(c, `/api/p/${id}/spec/12-csv`);
+    assert.strictEqual(r.status, 200, r.body);
+    assert.deepStrictEqual(r.json, { ...expected.result, project: id, projectName: path.basename(P.main) });
+    assert.deepStrictEqual(r.json.openQuestions.map((q) => q.id), ['Q-1']);
+    assert.deepStrictEqual(r.json.resolvedQuestions.map((q) => q.id), ['Q-2']);
+    assert.deepStrictEqual(r.json.tasks.map((t) => [t.id, t.done]), [['T-1', true], ['T-2', false]]);
+    assert.deepStrictEqual(r.json.findings, [{ heading: 'T-1 round 1', text: 'found a' }, { heading: 'T-2 round 1', text: 'found b' }]);
+    assert.strictEqual(r.json.prUrl, 'https://github.com/o/r/pull/5');
+    assert.strictEqual(r.json.checks, 'pass');
+    assert.strictEqual(r.json.attach, 'claude attach sess-1');
+    assert.ok(r.json.details.startsWith('GREEN AC-1'), r.json.details);
+    const spawned = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'console-read');
+    assert.deepStrictEqual(spawned.map((x) => [x.cwd, x.input]), [[P.main, { view: 'spec', slug: '12-csv' }]]);
+    // Invalid slugs answer 400 and an unregistered id 404, with no further spawn.
+    fs.writeFileSync(cliLog, '');
+    for (const bad of ['..%2Fx', 'A%20B', '']) assert.strictEqual((await consoleGet(c, `/api/p/${id}/spec/${bad}`)).status, 400, bad);
+    for (const badId of [P.main, encodeURIComponent(P.main), '..', 'ffffffffffff']) assert.strictEqual((await consoleGet(c, `/api/p/${badId}/spec/12-csv`)).status, 404, badId);
+    assert.strictEqual((await consoleGet(c, `/api/p/${id}/spec/13-none`)).status, 404);
+    assert.deepStrictEqual(readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.input && x.input.slug && x.input.slug !== '13-none'), []);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-12 GET /api/timing answers {projects: [{id, name, timing}], total} from the spawned console-read timing of each available project, lists an unavailable project with its reason outside the total, and rewrites no run file', async () => {
+  const { timing, timingTotal } = require('../bin/console.cjs');
+  const T = (hm) => `2026-12-14T${hm}:00.000Z`;
+  const mk = (slugs) => {
+    const r = trackedRepo();
+    const common = path.join(fs.realpathSync(r.dir), '.git', 'tdd-flow');
+    fs.mkdirSync(path.join(common, 'runs'), { recursive: true });
+    fs.mkdirSync(path.join(common, 'analysis'), { recursive: true });
+    const runs = {};
+    for (const [k, slug] of slugs.entries()) {
+      runs[slug] = { slug, status: 'done', phases: [{ phase: 'RED', task: 'T-1', start: T('10:00'), end: T(`10:${10 + k}`) }, { phase: 'ci', task: 'T-1', start: T('11:00'), end: T('11:05') }] };
+      fs.writeFileSync(path.join(common, 'runs', `${slug}.json`), JSON.stringify(runs[slug]));
+    }
+    const analysis = { [slugs[0]]: { runs: [{ mode: 'new', status: 'done', start: T('08:00'), end: T('08:05') }], approvedAt: T('08:30') } };
+    fs.writeFileSync(path.join(common, 'analysis', `${slugs[0]}.json`), JSON.stringify(analysis[slugs[0]]));
+    return { ...r, main: fs.realpathSync(r.dir), runs, analysis, files: () => fs.readdirSync(path.join(common, 'runs')).map((n) => fs.readFileSync(path.join(common, 'runs', n), 'utf8')) };
+  };
+  const A = mk(['s-a1', 's-a2']);
+  const B = mk(['s-b1', 's-b2']);
+  const gone = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-'))), 'deleted');
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main, gone]);
+  const before = [A.files(), B.files()];
+  const c = await consoleOf({ ...fakeClaude([]), TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, home);
+  try {
+    const r = await consoleGet(c, '/api/timing');
+    assert.strictEqual(r.status, 200, r.body);
+    const now = Date.now();
+    const exp = (P) => ({ id: projectIdOf(P.main), name: path.basename(P.main), timing: timing({ runs: P.runs, analysis: P.analysis }, now) });
+    const expected = [exp(A), exp(B)];
+    const live = r.json.projects.filter((p) => p.timing);
+    assert.deepStrictEqual(live, JSON.parse(JSON.stringify(expected)));
+    assert.deepStrictEqual(r.json.total, JSON.parse(JSON.stringify(timingTotal(expected))));
+    assert.ok(r.json.total.groups['RED T-1'] > 0 && Object.keys(live[0].timing.specs).length === 2);
+    const missing = r.json.projects.find((p) => p.id === projectIdOf(gone));
+    assert.ok(missing && !missing.timing && missing.reason === 'path missing', JSON.stringify(r.json.projects));
+    const spawned = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'console-read');
+    assert.deepStrictEqual(spawned.map((x) => [x.cwd, x.input]).sort(), [[A.main, { view: 'timing' }], [B.main, { view: 'timing' }]].sort());
+    // Must not: a run file rewritten by the read.
+    assert.deepStrictEqual([A.files(), B.files()], before);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-34 each detail read is console-read spec spawned with the cwd of its own project and answers that project spec title, never the other project data', async () => {
+  const A = detailProject('Title of project A');
+  const B = detailProject('Title of project B');
+  const env = detailEnv();
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, home);
+  try {
+    for (const [P, other, title] of [[A, B, 'Title of project A'], [B, A, 'Title of project B']]) {
+      fs.writeFileSync(cliLog, '');
+      const r = await consoleGet(c, `/api/p/${projectIdOf(P.main)}/spec/12-csv`);
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(r.json.title, title);
+      assert.strictEqual(r.json.project, projectIdOf(P.main));
+      const spawned = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'console-read');
+      assert.deepStrictEqual(spawned.map((x) => [x.cwd, x.input]), [[P.main, { view: 'spec', slug: '12-csv' }]]);
+      assert.ok(!r.body.includes(path.basename(other.main) + '"') || path.basename(other.main) === path.basename(P.main));
+    }
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-40 GET /api/p/<id>/spec/<slug> passes the analysis file of the slug through unchanged and {runs: []} for a spec without one', async () => {
+  const P = detailProject('CSV export');
+  P.write('.tdd-flow/features/13-x/spec.md', SPEC.replace('12-csv', '13-x'));
+  P.g('add', '.tdd-flow');
+  P.g('commit', '-qm', 'second spec');
+  const adir = path.join(P.main, '.git', 'tdd-flow', 'analysis');
+  fs.mkdirSync(adir, { recursive: true });
+  const file = {
+    runs: [
+      { mode: 'new', status: 'done', start: 1000, end: 9000, claudeMs: 5000, tokens: 1234, breakdown: { phases: [{ label: 'context', phase: 'context', model: 'm', ms: 10, tokens: 5 }], agents: [{ label: 'a1', phase: 'context', model: 'm', ms: 7, tokens: 3 }] } },
+      { mode: 'recheck', status: 'done', start: 10000, end: 11000, breakdown: null, breakdownReason: 'no workflow folder' },
+    ],
+    approvedAt: 12000,
+  };
+  fs.writeFileSync(path.join(adir, '12-csv.json'), JSON.stringify(file));
+  const home = tmpHome();
+  writeRegistry(home, [P.main]);
+  const c = await consoleOf(detailEnv(), home);
+  try {
+    const a = await consoleGet(c, `/api/p/${projectIdOf(P.main)}/spec/12-csv`);
+    assert.strictEqual(a.status, 200, a.body);
+    assert.deepStrictEqual(a.json.analysis, file);
+    const b = await consoleGet(c, `/api/p/${projectIdOf(P.main)}/spec/13-x`);
+    assert.strictEqual(b.status, 200, b.body);
+    assert.deepStrictEqual(b.json.analysis, { runs: [] });
+  } finally {
+    await stopConsole(c);
+  }
+});

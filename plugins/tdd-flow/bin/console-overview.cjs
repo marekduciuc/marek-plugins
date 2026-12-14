@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
-const { projectId, overviewRows, overviewAll } = require('./console.cjs');
+const { projectId, timing, timingTotal, overviewRows, overviewAll } = require('./console.cjs');
 
 const DEFAULT_GH_REFRESH_MS = 60000;
 const firstLine = (text) => String(text || '').split('\n')[0].trim();
@@ -100,7 +100,30 @@ function createOverview({ registryFile }) {
     } catch (e) { return firstLine(`projects.json is not valid JSON: ${e.message}`); }
   };
 
+  const resolved = async () => {
+    loadRegistry();
+    return (await resolveEntries(entries)).map((p) => ({ ...p, id: projectId(p.main) }));
+  };
+
   return {
+    /** Spec detail of one registered project: {status, body}; 404 for an unknown id or a missing spec, 500 for other failures. */
+    async detail(id, slug) {
+      const project = (await resolved()).find((p) => p.id === id && !p.reason);
+      if (!project) return { status: 404, body: 'not found\n' };
+      const r = await callCli(project.main, 'console-read', { view: 'spec', slug });
+      if (!r.ok) return { status: /^no spec/.test(r.error) ? 404 : 500, body: `${r.error}\n` };
+      return { status: 200, body: { ...r.result, project: id, projectName: project.name } };
+    },
+    /** Timing of every available project and in total; unavailable projects are listed with their reason. */
+    async timing() {
+      const now = Date.now();
+      const projects = await Promise.all((await resolved()).map(async (p) => {
+        if (p.reason) return { id: p.id, name: p.name, reason: p.reason };
+        const r = await callCli(p.main, 'console-read', { view: 'timing' });
+        return r.ok ? { id: p.id, name: p.name, timing: timing(r.result, now) } : { id: p.id, name: p.name, reason: r.error };
+      }));
+      return { projects, total: timingTotal(projects.filter((p) => p.timing)) };
+    },
     async read() {
       const registryError = loadRegistry();
       const projects = await Promise.all((await resolveEntries(entries)).map(readProject));
