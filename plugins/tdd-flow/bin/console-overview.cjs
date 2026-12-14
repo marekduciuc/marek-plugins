@@ -62,7 +62,8 @@ async function runCli(cwd, command, input, ctx) {
   let answer = null;
   try { answer = JSON.parse(stdout); } catch { /* not JSON */ }
   if (answer && answer.ok) return { ok: true, result: answer.result };
-  return { ok: false, error: firstLine((answer && answer.error) || stderr || (error && error.message)) || `${command} failed` };
+  const timedOut = Boolean(error && error.killed);
+  return { ok: false, timedOut, error: timedOut ? 'timeout' : firstLine((answer && answer.error) || stderr || (error && error.message)) || `${command} failed` };
 }
 
 /** The main checkout of the repo at dir, or null when dir is not inside a git repository. */
@@ -282,7 +283,24 @@ function createOverview({ registryFile }) {
     pump();
   };
 
+  // One action per project and slug at a time; a second one is refused while the first runs.
+  const runningActions = new Set(); // "main\0slug"
+
   return {
+    /** Runs a CLI action of one registered project in its main checkout: {status, body}; 404 for an unknown project, 409 for a CLI error, 504 after the action timeout. A finished action drops that project's gh cache and has it read again. */
+    async action(id, command, input) {
+      const project = (await resolved()).find((p) => p.id === id && !p.reason);
+      if (!project) return { status: 404, body: 'not found\n' };
+      const key = `${project.main}\0${input.slug}`;
+      if (runningActions.has(key)) return { status: 409, body: 'action in progress\n' };
+      runningActions.add(key);
+      let r;
+      try { r = await runCli(project.main, command, input, null); } finally { runningActions.delete(key); }
+      ghCache.delete(project.main);
+      touch(project.main);
+      if (r.ok) return { status: 200, body: r.result };
+      return { status: r.timedOut ? 504 : 409, body: `${r.error}\n` };
+    },
     /** Calls listener(body) with the current overview and after each change of it; returns the unsubscribe function. The first listener starts the watchers and timers, the last one's unsubscribe stops them. */
     subscribe(listener) {
       listeners.add(listener);

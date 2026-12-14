@@ -16,6 +16,45 @@ const HEADERS = {
   'Content-Security-Policy': "default-src 'self'",
 };
 const SLUG = /^[a-z0-9][a-z0-9._-]*$/i; // same pattern as SLUG in bin/tdd-flow
+const MAX_BODY = 64 * 1024;
+const ID = /^Q-\d+$/;
+const text = (res, status, body) => send(res, status, 'text/plain; charset=utf-8', body);
+// Action name -> the CLI input built from the body, or an error text; only the listed fields reach the CLI.
+const ACTIONS = {
+  'answer-decision': (b) => {
+    if (typeof b.slug !== 'string' || !SLUG.test(b.slug)) return 'invalid slug';
+    if (typeof b.id !== 'string' || !ID.test(b.id)) return 'invalid id';
+    if (typeof b.answer !== 'string' || !b.answer.trim()) return 'empty answer';
+    if (b.where !== undefined && typeof b.where !== 'string') return 'invalid where';
+    return { slug: b.slug, id: b.id, answer: b.answer, ...(b.where === undefined ? {} : { where: b.where }) };
+  },
+  approve: (b) => (typeof b.slug === 'string' && SLUG.test(b.slug) ? { slug: b.slug } : 'invalid slug'),
+};
+
+/** Reads a JSON body of at most MAX_BODY bytes; resolves {body} or {status, message}. */
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let over = false;
+    if (Number(req.headers['content-length']) > MAX_BODY) { over = true; req.resume(); }
+    req.on('data', (d) => {
+      if (over) return;
+      size += d.length;
+      if (size > MAX_BODY) { over = true; chunks.length = 0; resolve({ status: 413, message: 'body too large' }); return; }
+      chunks.push(d);
+    });
+    req.on('end', () => {
+      if (over) return resolve({ status: 413, message: 'body too large' });
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('not an object');
+        return resolve({ body });
+      } catch { return resolve({ status: 400, message: 'body is not a JSON object' }); }
+    });
+    req.on('error', () => resolve({ status: 400, message: 'unreadable body' }));
+  });
+}
 const REFUSED = 'forbidden\n';
 const FONTS = ['IBMPlexSans-Regular', 'IBMPlexSans-Medium', 'IBMPlexSans-SemiBold', 'IBMPlexMono-Medium'];
 // The fixed list of served files: URL path -> [file under console/, content type, rewrite of the token].
@@ -74,6 +113,23 @@ function startServer({ port = 0 } = {}) {
     if (req.method === 'GET' && url.pathname === '/api/timing') {
       return overview.timing().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
         (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
+    }
+    const action = /^\/api\/action\/([^/]*)$/.exec(url.pathname);
+    if (action) {
+      const build = Object.hasOwn(ACTIONS, action[1]) ? ACTIONS[action[1]] : null;
+      // A request refused before its body is read ends its connection, so unread body bytes never reach the next request.
+      const refuse = (status, message) => { res.setHeader('Connection', 'close'); return text(res, status, message); };
+      if (!build) return refuse(404, 'not found\n');
+      if (req.method !== 'POST') return refuse(405, 'method not allowed\n');
+      if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] || '')) return refuse(415, 'content type must be application/json\n');
+      return readJson(req).then(async (got) => {
+        if (!got.body) return text(res, got.status, `${got.message}\n`);
+        if (typeof got.body.project !== 'string' || !got.body.project) return text(res, 400, 'missing project\n');
+        const input = build(got.body);
+        if (typeof input === 'string') return text(res, 400, `${input}\n`);
+        const { status, body } = await overview.action(got.body.project, action[1], input);
+        return typeof body === 'string' ? text(res, status, body) : send(res, status, 'application/json; charset=utf-8', JSON.stringify(body) + '\n');
+      }).catch((e) => text(res, 500, `${e.message}\n`));
     }
     const detail = req.method === 'GET' && /^\/api\/p\/([^/]*)\/spec\/([^/]*)$/.exec(url.pathname);
     if (detail) {

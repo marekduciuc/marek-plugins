@@ -3729,7 +3729,8 @@ else if (a[0] === 'issue' && a[1] === 'edit') { const i = db.repos[arg('-R')].is
 else if (a[0] === 'pr' && a[1] === 'list') { const head = a.includes('--head') ? arg('--head') : null; console.log(JSON.stringify(db.prs.filter((p) => !head || p.headRefName === head))); }
 else if (a[0] === 'pr' && a[1] === 'create') {
   const head = arg('--head'); const number = Math.max(0, ...db.prs.map((p) => p.number)) + 1; const url = 'https://example.test/pr/' + number;
-  const oid = execFileSync('git', ['-C', db.origin, 'rev-parse', 'refs/heads/' + head]).toString().trim();
+  let originDir = db.origin; try { originDir = execFileSync('git', ['config', '--get', 'remote.origin.url']).toString().trim() || db.origin; } catch {} // the origin of the repo gh runs in
+  const oid = execFileSync('git', ['-C', originDir, 'rev-parse', 'refs/heads/' + head]).toString().trim();
   db.prs.push({ number, state: 'OPEN', url, headRefName: head, headRefOid: oid, baseRefName: arg('--base'), title: arg('--title') }); save(); console.log(url);
 }
 else if (a[0] === 'pr' && a[1] === 'view') { const p = prOf(a[2]); if (!p) fail('no pull requests found for branch "' + a[2] + '"'); console.log(JSON.stringify(p)); }
@@ -5872,6 +5873,269 @@ test('AC-13 a client that reconnects while the first client read is still runnin
     assert.strictEqual(p.available, true, `reason: ${p.reason}`);
     assert.strictEqual(p.pipelineError, '');
     assert.deepStrictEqual(p.rows.map((r) => r.slug), ['m0']);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Action endpoints (AC-14, AC-15, AC-17) and their effect on the overview (AC-9, AC-13) ----
+
+/** POSTs (or another method) to the console with the token and its own Origin; resolves {status, body, json} once the answer is in. */
+function consolePost(c, p, { body = {}, contentType = 'application/json', origin = `http://127.0.0.1:${c.port}`, method = 'POST' } = {}) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const headers = { Host: `127.0.0.1:${c.port}`, 'X-Console-Token': c.token };
+    if (contentType) headers['Content-Type'] = contentType;
+    if (origin) headers.Origin = origin;
+    let answered = false;
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method, headers }, (res) => {
+      let text = '';
+      const done = () => { if (answered) return; answered = true; let json = null; try { json = JSON.parse(text); } catch { /* not json */ } resolve({ status: res.statusCode, body: text, json }); };
+      res.setEncoding('utf8');
+      res.on('data', (d) => { text += d; });
+      res.on('end', done);
+      res.on('close', done);
+    });
+    r.on('error', (e) => { if (!answered) reject(e); });
+    r.end(typeof body === 'string' ? body : JSON.stringify(body));
+  });
+}
+const actionCalls = (log) => readLog(log).map((l) => JSON.parse(l)).filter((x) => !['status', 'pipeline', 'console-read'].includes(x.cmd));
+
+test('AC-14 POST /api/action/answer-decision runs tdd-flow answer-decision with exactly slug, id, answer, where in the main checkout of the project, answers 200 with its result and 409 with the CLI first line, rejects bad input with 400 and an unknown project with 404 before any CLI call, and stores a shell-looking answer as text', async () => {
+  const b = blockedSpec();
+  const main = fs.realpathSync(b.dir);
+  const id = projectIdOf(main);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [main]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ ...b.claude.env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(outside, home));
+  const url = '/api/action/answer-decision';
+  const good = { project: id, slug: '12-csv', id: 'Q-2', answer: '$(touch pwned)', where: 'AC-1' };
+  try {
+    // Rejected before the CLI.
+    for (const bad of [{ ...good, id: 'Q-x' }, { ...good, id: 'q-2' }, { ...good, answer: '' }, { ...good, slug: '../x' }, { ...good, project: undefined }]) {
+      assert.strictEqual((await consolePost(c, url, { body: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, project: 'ffffffffffff' } })).status, 404);
+    assert.deepStrictEqual(actionCalls(cliLog), [], 'no CLI call for a rejected request');
+    // The good call: only the four fields reach the CLI, in the main checkout.
+    const ok = await consolePost(c, url, { body: { ...good, extra: 'x' } });
+    assert.strictEqual(ok.status, 200, ok.body);
+    assert.deepStrictEqual([ok.json.slug, ok.json.id, ok.json.answer], ['12-csv', 'Q-2', '$(touch pwned)']);
+    const calls = actionCalls(cliLog);
+    assert.deepStrictEqual(calls.map((x) => [x.cmd, x.cwd]), [['answer-decision', main]]);
+    assert.deepStrictEqual(calls[0].input, { slug: '12-csv', id: 'Q-2', answer: '$(touch pwned)', where: 'AC-1' });
+    assert.ok(fs.readFileSync(b.specFile, 'utf8').includes('**Answer:** $(touch pwned)'), 'answer stored as text');
+    for (const d of [main, b.wt, outside, process.cwd()]) assert.ok(!fs.existsSync(path.join(d, 'pwned')), `no file created in ${d}`);
+    // A second answer: what the CLI answers, as 409 with its first line.
+    const again = await consolePost(c, url, { body: good });
+    assert.strictEqual(again.status, 409, again.body);
+    assert.match(again.body, /already answered or another question/);
+    assert.ok(!again.body.trim().includes('\n'), 'first line only');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-15 POST /api/action/approve runs tdd-flow approve {slug} in the main checkout of the named project, answers 200 {slug, branch, prUrl}, creates spec/<slug> only in that repo, answers 409 with the CLI first line for a non-draft and 404 for an unknown project', async () => {
+  const A = approveRepo();
+  const mk = (defs) => {
+    const r = queueRepo(defs);
+    const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-'));
+    execFileSync('git', ['init', '--bare', '-q', '-b', 'main', origin]);
+    r.g('remote', 'add', 'origin', origin);
+    r.g('push', '-q', 'origin', 'main');
+    return r;
+  };
+  const B = mk({ z: { depends: 'none', status: 'draft' } });
+  const mainA = fs.realpathSync(A.dir);
+  const mainB = fs.realpathSync(B.dir);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA, mainB]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ ...A.gh.env, ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(outside, home));
+  const url = '/api/action/approve';
+  const branches = (r) => r.g('branch', '--list', 'spec/*').toString().trim();
+  try {
+    assert.strictEqual((await consolePost(c, url, { body: { project: 'ffffffffffff', slug: 'b' } })).status, 404);
+    assert.deepStrictEqual(actionCalls(cliLog), [], 'unknown project reaches no CLI');
+    const first = await consolePost(c, url, { body: { project: projectIdOf(mainA), slug: 'b' } });
+    assert.strictEqual(first.status, 200, first.body);
+    assert.deepStrictEqual(Object.keys(first.json).sort(), ['branch', 'prUrl', 'slug']);
+    assert.deepStrictEqual([first.json.slug, first.json.branch], ['b', 'spec/b']);
+    assert.match(first.json.prUrl, /^https:\/\/example\.test\/pr\/\d+$/);
+    const second = await consolePost(c, url, { body: { project: projectIdOf(mainB), slug: 'z' } });
+    assert.strictEqual(second.status, 200, second.body);
+    assert.deepStrictEqual([second.json.slug, second.json.branch], ['z', 'spec/z']);
+    assert.match(branches(B), /spec\/z/);
+    assert.ok(!/spec\/z/.test(branches(A)), 'spec/z not in the first repo');
+    assert.ok(!/spec\/b/.test(branches(B)), 'spec/b not in the second repo');
+    assert.deepStrictEqual(actionCalls(cliLog).map((x) => [x.cmd, x.cwd, x.input]), [['approve', mainA, { slug: 'b' }], ['approve', mainB, { slug: 'z' }]]);
+    // Not a draft: the CLI error, first line, 409.
+    const refused = await consolePost(c, url, { body: { project: projectIdOf(mainA), slug: 'a' } });
+    assert.strictEqual(refused.status, 409, refused.body);
+    assert.match(refused.body, /not a draft/);
+    assert.ok(!refused.body.trim().includes('\n'), 'first line only');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-17 bad action requests answer 404, 405, 415, 400 and 413 and run nothing, and an action still running after TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS is killed with 504 timeout while the overview keeps serving', async () => {
+  const A = plainRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log, { hangs: { [path.basename(A)]: ['answer-decision', 'approve'] } });
+  const home = tmpHome();
+  writeRegistry(home, [A]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS: '300' }, () => startConsole(outside, home));
+  const body = { project: projectIdOf(A), slug: 'x', id: 'Q-1', answer: 'a' };
+  try {
+    assert.strictEqual((await consolePost(c, '/api/action/nope', { body })).status, 404);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { method: 'GET' })).status, 405);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body, contentType: 'text/plain' })).status, 415);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body, contentType: null })).status, 415);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: 'not json' })).status, 400);
+    const big = JSON.stringify({ ...body, pad: 'a'.repeat(70 * 1024) });
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: big })).status, 413);
+    assert.deepStrictEqual(actionCalls(log), [], 'nothing ran');
+    // A hanging action: 504 timeout within 2 s, the overview answers meanwhile, the child is gone.
+    const t0 = Date.now();
+    const hanging = consolePost(c, '/api/action/answer-decision', { body });
+    await sleep(100);
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200, 'overview serves while the action hangs');
+    const r = await hanging;
+    assert.strictEqual(r.status, 504, r.body);
+    assert.match(r.body, /timeout/);
+    assert.ok(Date.now() - t0 < 2000, 'answered within 2 s');
+    const approve = await consolePost(c, '/api/action/approve', { body: { project: body.project, slug: 'x' } });
+    assert.strictEqual(approve.status, 504, approve.body);
+    await sleep(300);
+    const hung = readLog(log).map((l) => JSON.parse(l)).filter((x) => x.hang && ['answer-decision', 'approve'].includes(x.cmd));
+    assert.strictEqual(hung.length, 2);
+    assert.ok(hung.every((x) => !alive(x.pid)), 'the stub processes are gone');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** A gh stub for two overviewRepo()s whose `pr checks` bucket is read from bucketFile on every call; logs `<cwd>|<args>`. */
+function bucketGh(log, bucketFile) {
+  const prs = [{ number: 9, state: 'OPEN', url: 'https://example.test/pr/9', headRefName: 'feature/c' }, { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/d' }];
+  return fakeBin('gh', `echo "$(pwd -P)|$*" >> '${log}'\ncase "$1 $2" in\n"pr list") echo '${JSON.stringify(prs)}';;\n"pr checks") printf '[{"name":"ci","state":"X","bucket":"%s","workflow":"CI"}]\\n' "$(cat '${bucketFile}')";;\n*) echo '[]';;\nesac`);
+}
+const rowCi = (body, main, slug) => body.projects.find((p) => p.path === main).rows.find((r) => r.slug === slug).ci;
+
+test('AC-9 a finished action (success or CLI error) drops the gh cache of its project only, a request rejected with 400 or 404 drops none, and the next overview shows the changed checks', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const cliLog = path.join(tmp, 'cli.log');
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const first = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(first, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: projectIdOf(A.main), slug: '../x' } })).status, 400);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: 'ffffffffffff', slug: 'a' } })).status, 404);
+    const cached = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(cached, A.main, 'c'), 'pass', 'rejected requests drop no cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    // A finished action in A (the CLI refuses: a is not a draft): A is read again at once, B is not.
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: projectIdOf(A.main), slug: 'a' } })).status, 409);
+    const after = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(after, A.main, 'c'), 'fail', 'A shows the new checks');
+    assert.strictEqual(rowCi(after, B.main, 'c'), 'pass', 'B keeps its cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 1]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-13 after a finished action the project is recomputed with its gh cache dropped and one overview event carries the result, while the other project is not read again', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '20000', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 8000), 'first event');
+    assert.strictEqual(rowCi(ev.events[0], A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: projectIdOf(A.main), slug: 'a' } })).status, 409);
+    assert.ok(await ev.until((s) => s.events.length === 2, 2500), 'an event after the finished action');
+    assert.strictEqual(rowCi(ev.events[1], A.main, 'c'), 'fail');
+    assert.strictEqual(rowCi(ev.events[1], B.main, 'c'), 'pass');
+    await sleep(500);
+    assert.strictEqual(ev.events.length, 2, 'one event');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 1]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** Polls cond every 20 ms until it is true or ms passed; resolves whether it became true. */
+async function waitFor(cond, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (cond()) return true; await sleep(20); }
+  return cond();
+}
+
+/** Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd} as JSON lines, then hangs for ms and fails. */
+function hangingCli(log, ms) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-hang-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs');
+fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: fs.realpathSync(process.cwd()), cmd: process.argv[2] }) + '\\n');
+setTimeout(() => { process.stdout.write(JSON.stringify({ ok: false, error: 'stub done' }) + '\\n'); process.exit(1); }, ${ms});
+`);
+  return f;
+}
+
+test('EC-10 R1-1 a second action on a project and slug that is still running is refused with 409 without calling the CLI, the same slug in another project is not blocked, and the lock is released after the action', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-lock-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const calls = () => readLog(log).map((l) => JSON.parse(l)).filter((e) => e.cmd === 'approve');
+  const c = await withEnvVars({ ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: hangingCli(log, 1500) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  const post = (main, slug) => consolePost(c, '/api/action/approve', { body: { project: projectIdOf(main), slug } });
+  try {
+    const first = post(A.main, 'a');
+    assert.ok(await waitFor(() => calls().length === 1, 5000), 'the first action reached the CLI');
+    const second = await post(A.main, 'a');
+    assert.strictEqual(second.status, 409, second.body);
+    assert.match(second.body, /in progress/);
+    // Same slug in the other project: its own lock, so it reaches the CLI while the first one still hangs.
+    const other = post(B.main, 'a');
+    assert.ok(await waitFor(() => calls().length === 2, 1000), 'the other project is not blocked');
+    assert.strictEqual(calls().length, 2, 'the refused request called no CLI');
+    assert.deepStrictEqual(calls().map((e) => e.cwd).sort(), [A.main, B.main].sort());
+    await first; await other;
+    // Released: a new action on the same project and slug runs the CLI again.
+    const third = post(A.main, 'a');
+    assert.ok(await waitFor(() => calls().length === 3, 1000), 'the lock was released');
+    await third;
   } finally {
     await stopConsole(c);
   }
