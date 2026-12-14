@@ -409,3 +409,84 @@ test('AC-40 spec detail renders the Analysis section with runs and breakdown', (
   assert.ok(!evilHtml.includes('<img') && evilHtml.includes('&lt;img'));
   noStyle(evilHtml);
 });
+
+// ---- AC-19 merge confirmation dialog (T-12) ----
+// Assumed API of render.js: createMergeDialog({document, host, post, describe}) -> {open(button)}; it delegates `click` and `keydown`
+// on `host`: a click on [data-action="merge"] opens the dialog (host.innerHTML = renderMergeDialog markup, role="dialog" aria-modal="true",
+// buttons [data-merge-confirm] and [data-merge-cancel]), Escape or Cancel closes it and focuses the Merge button again,
+// Confirm calls post('/api/action/merge', {project, slug, kind, confirm: true}) and the button shows `merging…`, disabled.
+function domStub() {
+  const doc = { activeElement: null };
+  const mk = (name, attrs = {}) => ({ name, attrs, disabled: false, textContent: attrs.text || '', focus() { doc.activeElement = this; },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }, closest(sel) { return this.sels && this.sels.includes(sel) ? this : null; } });
+  const host = {
+    listeners: {}, _html: '', els: {},
+    addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+    dispatch(t, ev) { for (const fn of this.listeners[t] || []) fn(ev); },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) {
+      this._html = v; this.els = {};
+      if (/role="dialog"/.test(v)) {
+        const dlg = mk('dialog', { role: 'dialog', 'aria-modal': (v.match(/<[^>]*role="dialog"[^>]*aria-modal="([^"]*)"/) || v.match(/<[^>]*aria-modal="([^"]*)"[^>]*role="dialog"/) || [])[1] });
+        dlg.textContent = v.replace(/<[^>]*>/g, ' ');
+        const ok = mk('confirm'); ok.sels = ['[data-merge-confirm]'];
+        const cancel = mk('cancel'); cancel.sels = ['[data-merge-cancel]'];
+        this.els = { dialog: dlg, ok, cancel };
+      }
+    },
+    querySelector(sel) {
+      const e = this.els;
+      if (/role="dialog"|\[role=dialog\]/.test(sel)) return e.dialog || null;
+      if (sel.includes('data-merge-confirm')) return e.ok || null;
+      if (sel.includes('data-merge-cancel')) return e.cancel || null;
+      return null;
+    },
+    open() { return !!this.els.dialog; },
+  };
+  const button = mk('merge', { 'data-action': 'merge', 'data-project': 'p1', 'data-slug': 'a-spec', 'data-kind': 'feature' });
+  button.sels = ['[data-action="merge"]'];
+  return { doc, host, button };
+}
+
+test('AC-19 merge dialog names project, PR and title and takes focus, Escape and Cancel close it without a request, Confirm posts with confirm:true and the button shows merging…', async () => {
+  const { doc, host, button } = domStub();
+  const posts = [];
+  const post = async (url, body) => { posts.push([url, body]); return { ok: true }; };
+  const r = page();
+  assert.strictEqual(typeof r.createMergeDialog, 'function', 'render.js exports createMergeDialog');
+  r.createMergeDialog({ document: doc, host, post, describe: () => ({ projectName: 'Alpha', prNumber: 12, title: 'A spec title' }) });
+  const isOpen = () => !!host.querySelector('[role="dialog"]');
+
+  // activate Merge: dialog opens, names things, has focus; no POST yet
+  doc.activeElement = button;
+  host.dispatch('click', { target: button });
+  assert.ok(isOpen(), 'dialog is open');
+  const dlg = host.querySelector('[role="dialog"]');
+  assert.strictEqual(dlg.getAttribute('aria-modal'), 'true');
+  for (const part of ['Alpha', '12', 'A spec title']) assert.ok(dlg.textContent.includes(part), `dialog names ${part}`);
+  assert.ok(doc.activeElement && doc.activeElement !== button, 'focus moved into the dialog');
+  assert.deepStrictEqual(posts, [], 'no POST before Confirm');
+
+  // Escape closes, no request, focus back on Merge
+  host.dispatch('keydown', { key: 'Escape', target: dlg });
+  assert.ok(!isOpen(), 'Escape closes the dialog');
+  assert.strictEqual(doc.activeElement, button, 'focus returns to Merge');
+  assert.deepStrictEqual(posts, []);
+
+  // Cancel closes, no request, focus back on Merge
+  host.dispatch('click', { target: button });
+  assert.ok(isOpen());
+  host.dispatch('click', { target: host.querySelector('[data-merge-cancel]') });
+  assert.ok(!isOpen(), 'Cancel closes the dialog');
+  assert.strictEqual(doc.activeElement, button);
+  assert.deepStrictEqual(posts, []);
+
+  // open again and confirm
+  host.dispatch('click', { target: button });
+  host.dispatch('click', { target: host.querySelector('[data-merge-confirm]') });
+  await new Promise((res) => setImmediate(res));
+  assert.deepStrictEqual(posts, [['/api/action/merge', { project: 'p1', slug: 'a-spec', kind: 'feature', confirm: true }]]);
+  assert.ok(!isOpen(), 'dialog closed after Confirm');
+  assert.strictEqual(button.textContent, 'merging…');
+  assert.strictEqual(button.disabled, true, 'button stays disabled until the job ends');
+});

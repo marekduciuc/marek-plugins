@@ -165,7 +165,41 @@
     return out.join('\n');
   }
 
-  const api = { formatDuration, detailUrl, eventsUrl, tokenFromSearch, githubLine, actionState, createApi, connect, renderOverview, renderDetail, renderTiming };
+  // ---- merge confirmation dialog ----
+  function renderMergeDialog(info) {
+    return `<div role="dialog" aria-modal="true" aria-labelledby="merge-title">
+<h2 id="merge-title">Merge ${esc(info.projectName)} PR #${esc(info.prNumber)}</h2>
+<p>${esc(info.title)}</p>
+<button type="button" data-merge-confirm>Confirm</button>
+<button type="button" data-merge-cancel>Cancel</button>
+</div>`;
+  }
+
+  // Delegates click and keydown on host: Merge opens the dialog, Escape or Cancel closes it, Confirm posts.
+  function createMergeDialog({ host, post, describe }) {
+    let button = null;
+    const close = () => { host.innerHTML = ''; if (button) button.focus(); };
+    host.addEventListener('click', (ev) => {
+      const t = ev.target;
+      const merge = t.closest('[data-action="merge"]');
+      if (merge) {
+        button = merge;
+        host.innerHTML = renderMergeDialog(describe(merge));
+        host.querySelector('[data-merge-confirm]').focus();
+      } else if (t.closest('[data-merge-cancel]')) {
+        close();
+      } else if (t.closest('[data-merge-confirm]')) {
+        const body = { project: button.getAttribute('data-project'), slug: button.getAttribute('data-slug'), kind: button.getAttribute('data-kind'), confirm: true };
+        host.innerHTML = '';
+        button.textContent = LABELS.merge[1];
+        button.disabled = true;
+        post('/api/action/merge', body);
+      }
+    });
+    host.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && button && host.querySelector('[role="dialog"]')) close(); });
+  }
+
+  const api = { createMergeDialog, formatDuration,detailUrl, eventsUrl, tokenFromSearch, githubLine, actionState, createApi, connect, renderOverview, renderDetail, renderTiming };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ConsoleRender = api;
 })(typeof window !== 'undefined' ? window : globalThis);
