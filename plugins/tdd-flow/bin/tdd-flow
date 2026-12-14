@@ -86,6 +86,27 @@ const featureDir = (slug) => `.tdd-flow/features/${slug}`;
 // The TDD phase in state.json: tdd-guard blocks production edits in RED, the status pane shows it.
 const PHASES = ['RED', 'GREEN', 'REFACTOR', 'SETUP', 'REVIEW', 'IDLE'];
 
+/**
+ * Times the phase change in the run file of the feature this state.json names: entering a phase closes the open
+ * entry, IDLE opens none, a repeat of the open phase and task adds nothing. No run file, no record.
+ */
+function recordPhase(st, value) {
+  if (!st.feature) return;
+  const slug = String(st.feature);
+  if (!SLUG.test(slug)) return;
+  const run = readRun(slug);
+  if (!run || typeof run !== 'object') return;
+  const phases = Array.isArray(run.phases) ? run.phases.slice() : [];
+  const name = value === 'REVIEW' ? 'review' : value;
+  const task = st.task ? String(st.task) : '';
+  const open = phases.length && !phases[phases.length - 1].end ? phases[phases.length - 1] : null;
+  if (open && open.phase === name && open.task === task) return;
+  const now = new Date().toISOString();
+  if (open) phases[phases.length - 1] = { ...open, end: now };
+  if (value !== 'IDLE') phases.push({ phase: name, task, start: now, end: null });
+  writeRun(slug, { ...run, phases });
+}
+
 /** Writes only `phase` of this checkout's state.json, atomically (tdd-guard and the pane read it). A missing file is not created. */
 function setPhase(value) {
   if (!PHASES.includes(value)) throw new Error(`phase must be one of ${PHASES.join(', ')}, not ${JSON.stringify(value)}`);
@@ -93,6 +114,7 @@ function setPhase(value) {
   const st = readJSON(STATE);
   if (!st || typeof st !== 'object') throw new Error(`${STATE} is not a JSON object; fix or delete it`);
   writeAtomic(STATE, JSON.stringify({ ...st, phase: value }) + '\n');
+  try { recordPhase(st, value); } catch { /* the timing record is optional */ }
   return { phase: value, previous: st.phase == null ? '' : String(st.phase) };
 }
 
@@ -2521,7 +2543,7 @@ function startWorktree(inp) {
     const sessions = claudeSessions(true);
     if (!sessions || isLive(findSession(sessions, run, w.path))) return w;
   }
-  writeRun(slug, { slug, status: 'starting', at: new Date().toISOString() });
+  writeRun(slug, { slug, status: 'starting', at: new Date().toISOString(), ...phasesOf(slug) });
   try { fs.rmSync(autoRestartsFile(slug), { force: true }); } catch { /* the cap is only a guard */ }
   return w;
 }
@@ -2535,6 +2557,12 @@ function checkDecision(d) {
   return { id: d.id, question: String(d.question).trim(), recommendation: String(d.recommendation).trim(), options: list('options'), tasks: list('tasks') };
 }
 
+/** The timed phases of the run file, kept when the run file is rewritten. */
+function phasesOf(slug) {
+  const prev = readRun(slug);
+  return prev && Array.isArray(prev.phases) ? { phases: prev.phases } : {};
+}
+
 /**
  * Records a run result. Input: {slug, status: running|done|blocked, session?, prUrl?, details?, decision?}. `decision`
  * (blocked only) is the question the session added to the worktree's spec.md and needs the user to answer.
@@ -2543,7 +2571,7 @@ function runReport(inp) {
   const slug = checkSlug(inp.slug);
   if (!['running', ...RUN_FINAL].includes(inp.status)) throw new Error(`status must be running, done or blocked, not "${inp.status}"`);
   if (inp.decision && inp.status !== 'blocked') throw new Error('decision goes with status blocked');
-  const run = { slug, status: inp.status, at: new Date().toISOString() };
+  const run = { slug, status: inp.status, at: new Date().toISOString(), ...phasesOf(slug) };
   for (const k of ['session', 'prUrl', 'details']) if (inp[k]) run[k] = String(inp[k]);
   if (inp.decision) run.decision = checkDecision(inp.decision);
   writeRun(slug, run);

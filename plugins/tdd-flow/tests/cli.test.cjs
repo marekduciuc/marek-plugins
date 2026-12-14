@@ -4529,3 +4529,37 @@ test('pipeline Queue column lists the effective order, wave 1 before wave 2 (AC-
   assert.ok(r.result.queue.every((x) => 'why' in x));
   assert.deepStrictEqual(r.result.queue.map((x) => x.slug), slugsOf(queueOrder(dir, { action: 'show' })));
 });
+
+// T-1 / AC-1: phase changes are timed in the run file.
+test('AC-1 phase records timed phases entries in the run file and they survive run-report and merge-pr save', () => {
+  const { dir, wt, url, mergePr } = mergeRepo({ permit: false, checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }] });
+  const before = runFile(dir, '12-csv');
+  fs.writeFileSync(path.join(wt, '.tdd-flow/state.json'), '{"feature":"12-csv","phase":"IDLE","task":"T-2"}\n');
+  // Output of phase is unchanged.
+  assert.deepStrictEqual(run(wt, 'phase', { phase: 'RED' }).result, { phase: 'RED', previous: 'IDLE' });
+  run(wt, 'phase', { phase: 'RED' }); // repeat with the open phase and task: no new entry
+  run(wt, 'phase', { phase: 'GREEN' });
+  run(wt, 'phase', { phase: 'IDLE' });
+  run(dir, 'run-report', { slug: '12-csv', status: 'running', session: 's-1' });
+  const phases = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(phases.map((p) => [p.phase, p.task]), [['RED', 'T-2'], ['GREEN', 'T-2']]);
+  for (const p of phases) assert.ok(!Number.isNaN(Date.parse(p.start)) && !Number.isNaN(Date.parse(p.end)), JSON.stringify(p));
+  assert.strictEqual(phases[0].end, phases[1].start);
+  // REVIEW is recorded as lower-case review.
+  run(wt, 'phase', { phase: 'REVIEW' });
+  run(wt, 'phase', { phase: 'IDLE' });
+  assert.strictEqual(runFile(dir, '12-csv').phases[2].phase, 'review');
+  // merge-pr's save() keeps phases and the other fields (a done run with a PR, so merge-pr reaches the checks).
+  run(dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: url, session: 's-1' });
+  assert.strictEqual(mergePr({ watch: true }).result.step, 'checks');
+  const after = runFile(dir, '12-csv');
+  assert.strictEqual(after.phases.length, 3);
+  assert.strictEqual(after.slug, before.slug);
+  assert.strictEqual(after.session, 's-1');
+  // A state.json naming another feature creates no run file and does not fail.
+  const other = repo();
+  other.write('.tdd-flow/state.json', '{"feature":"other","phase":"IDLE","task":"T-2"}\n');
+  assert.deepStrictEqual(run(other.dir, 'phase', { phase: 'RED' }).result, { phase: 'RED', previous: 'IDLE' });
+  assert.strictEqual(fs.existsSync(runFilePath(other.dir, '12-csv')), false);
+  assert.strictEqual(fs.existsSync(runFilePath(other.dir, 'other')), false);
+});
