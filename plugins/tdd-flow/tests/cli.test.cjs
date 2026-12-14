@@ -4636,3 +4636,88 @@ test('AC-2 answer-decision closes the open waiting entry, not before its start',
   assert.ok(waiting[0].end && Date.parse(waiting[0].end) >= Date.parse(waiting[0].start), JSON.stringify(waiting[0]));
   assert.ok(!b.runFileJson().phases.some((p) => !p.end && p.phase === 'waiting'));
 });
+
+// ---------- AC-26: spec writing is timed ----------
+const analysisDir = (dir) => path.join(path.resolve(dir, execFileSync('git', ['-C', dir, 'rev-parse', '--git-common-dir']).toString().trim()), 'tdd-flow', 'analysis');
+
+test('AC-26 analysis-time stores a pending start, end appends the run to <slug>.json, an unknown id writes nothing, approve adds approvedAt', () => {
+  const { dir, call } = approveRepo();
+  const dirOf = analysisDir(dir);
+  const started = call('analysis-time', { event: 'start' });
+  assert.strictEqual(started.ok, true, started.error);
+  const id = started.result.id;
+  assert.ok(id);
+  const pending = path.join(dirOf, 'pending', `${id}.json`);
+  const { start } = JSON.parse(fs.readFileSync(pending, 'utf8'));
+  assert.ok(start);
+  const ended = call('analysis-time', { event: 'end', id, slug: 'b', mode: 'new', status: 'done', relayRun: 'abc' });
+  assert.strictEqual(ended.ok, true, ended.error);
+  assert.strictEqual(fs.existsSync(pending), false);
+  const file = path.join(dirOf, 'b.json');
+  const runs = JSON.parse(fs.readFileSync(file, 'utf8')).runs;
+  assert.strictEqual(runs.length, 1);
+  assert.deepStrictEqual([runs[0].mode, runs[0].start, runs[0].status], ['new', start, 'done']);
+  assert.ok(runs[0].end);
+  // An end without a pending file answers an error and writes nothing.
+  const bad = call('analysis-time', { event: 'end', id: 'nope', slug: 'b', mode: 'recheck', status: 'done', relayRun: 'abc' });
+  assert.strictEqual(bad.ok, false);
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).runs.length, 1);
+  assert.strictEqual(fs.existsSync(path.join(dirOf, 'nope.json')), false);
+  // approve writes approvedAt to the same file.
+  assert.strictEqual(call('approve', { slug: 'b' }).ok, true);
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(after.approvedAt);
+  assert.strictEqual(after.runs.length, 1);
+});
+
+/** The `// analysis timing` block of analyze-requirements.js as a function of (cli, body, relayRun). */
+function timedAnalysisFn() {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const block = src.match(/\/\/ analysis timing\n[\s\S]*?\/\/ end analysis timing/)[0];
+  return new Function('log', 'recheck', 'opt', `${block}\nreturn timedAnalysis;`)(() => {}, false, {});
+}
+
+test('AC-26 timedAnalysis sends start first and end last with relayRun and the body status, rethrows body errors and survives a failing analysis-time', async () => {
+  const timed = timedAnalysisFn();
+  const stub = (failTiming) => {
+    const calls = [];
+    const cli = async (cmd, input) => {
+      calls.push({ cmd, input });
+      if (failTiming && cmd === 'analysis-time') throw new Error('timing down');
+      return { ok: true, result: { id: 'p1' } };
+    };
+    return { cli, calls };
+  };
+  const a = stub();
+  assert.deepStrictEqual(await timed(a.cli, async () => ({ status: 'needs_clarification', slug: 's' }), 'rr'), { status: 'needs_clarification', slug: 's' });
+  assert.deepStrictEqual(a.calls.map((c) => [c.cmd, c.input.event]), [['analysis-time', 'start'], ['analysis-time', 'end']]);
+  assert.strictEqual(a.calls[1].input.id, 'p1');
+  assert.strictEqual(a.calls[1].input.relayRun, 'rr');
+  assert.strictEqual(a.calls[1].input.status, 'needs_clarification');
+  const b = stub();
+  const boom = new Error('body broke');
+  await assert.rejects(timed(b.cli, async () => { throw boom; }, 'rr'), (e) => e === boom);
+  assert.strictEqual(b.calls[b.calls.length - 1].input.status, 'failed');
+  const c = stub(true);
+  assert.deepStrictEqual(await timed(c.cli, async () => ({ status: 'done' }), 'rr'), { status: 'done' });
+});
+
+test('AC-26 a refused repeat at context makes analyze-requirements throw with repeatBlocked and sends no analysis-time and no run-failed', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8').replace(/^export const meta/m, 'const meta');
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const sent = [];
+  const agent = async (prompt) => {
+    sent.push(prompt.match(/tdd-flow (\S+) <</)[1]);
+    const out = { ok: false, repeatBlocked: true, shape: '', error: 'tdd-flow: analyze-requirements failed with these args' };
+    return { ...out, shapeHash: hashOf(out.shape) };
+  };
+  await assert.rejects(new AsyncFunction('args', 'agent', 'phase', 'log', src)({ input: 'Export CSV' }, agent, () => {}, () => {}), (e) => e.repeatBlocked === true);
+  assert.deepStrictEqual(sent, ['context']);
+});
+
+test('AC-26 analyze-requirements calls timedAnalysis( after cli(\'context\'', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const ctx = src.indexOf("cli('context'");
+  assert.ok(ctx > 0);
+  assert.ok(src.indexOf('timedAnalysis(', ctx) > ctx, 'timedAnalysis( must be called after cli(\'context\'');
+});

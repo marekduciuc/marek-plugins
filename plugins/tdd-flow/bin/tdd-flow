@@ -3846,7 +3846,45 @@ function approve(inp) {
   const body = `Approves the spec \`${slug}\`${title ? ` (${title})` : ''}: \`Status: approved\` in \`${dir}/spec.md\`. Once merged, the autopilot can start it.`;
   const created = gh('pr', 'create', '--base', base, '--head', branch, '--title', `docs(${slug}): approve spec`, '--body', body);
   if (created.code !== 0) throw new Error(`${branch} is pushed, but ${ghError('gh pr create', created)}`);
+  updateAnalysis(slug, (f) => { f.approvedAt = new Date().toISOString(); });
   return { slug, branch, prUrl: created.out.split('\n').pop() };
+}
+
+const analysisDir = () => path.join(commonDir(), 'tdd-flow', 'analysis');
+/** Changes <slug>.json of the spec-writing times ({runs, approvedAt?}) under the lock, written atomically. */
+function updateAnalysis(slug, change) {
+  const file = path.join(analysisDir(), `${slug}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  withLock(`${file}.lock`, () => {
+    const f = readJSON(file) || {};
+    if (!Array.isArray(f.runs)) f.runs = [];
+    change(f);
+    writeAtomic(file, JSON.stringify(f, null, 2) + '\n');
+  });
+}
+
+/**
+ * analysis-time {event: 'start'} stores the start time in analysis/pending/<id>.json and returns {id}.
+ * {event: 'end', id, slug, mode, status} reads and removes that file and appends {mode, start, end, status} to
+ * analysis/<slug>.json. An id without a pending file is an error and writes nothing. (`relayRun` is only the relay token.)
+ */
+function analysisTime(inp) {
+  const dir = path.join(analysisDir(), 'pending');
+  if (inp.event === 'start') {
+    const id = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    fs.mkdirSync(dir, { recursive: true });
+    writeAtomic(path.join(dir, `${id}.json`), JSON.stringify({ start: new Date().toISOString() }) + '\n');
+    return { id };
+  }
+  if (inp.event !== 'end') throw new Error('analysis-time needs {event: "start"} or {event: "end", id, slug, mode, status}');
+  if (typeof inp.id !== 'string' || !/^[A-Za-z0-9-]+$/.test(inp.id)) throw new Error('analysis-time end needs the id of a start');
+  const pending = path.join(dir, `${inp.id}.json`);
+  const rec = readJSON(pending);
+  if (!rec || !rec.start) throw new Error(`analysis-time: no pending start for ${inp.id}`);
+  fs.rmSync(pending, { force: true });
+  const slug = checkSlug(inp.slug);
+  updateAnalysis(slug, (f) => { f.runs.push({ mode: inp.mode, start: rec.start, end: new Date().toISOString(), status: inp.status }); });
+  return { slug, runs: readJSON(path.join(analysisDir(), `${slug}.json`)).runs.length };
 }
 
 /**
@@ -4812,7 +4850,7 @@ function queueOrder(inp) {
 }
 
 const COMMANDS = {
-  'run-failed': runFailed, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
