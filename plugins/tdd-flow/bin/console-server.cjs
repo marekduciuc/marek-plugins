@@ -56,6 +56,21 @@ function startServer({ port = 0 } = {}) {
       return overview.read().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
         (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
     }
+    if (req.method === 'GET' && url.pathname === '/api/events') {
+      res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
+      res.write(': connected\n\n');
+      let last = '';
+      const write = (text) => { if (!res.writableEnded && !res.destroyed) res.write(text); };
+      const unsubscribe = overview.subscribe((body) => {
+        const data = JSON.stringify(body);
+        if (data === last) return;
+        last = data;
+        write(`event: overview\ndata: ${data}\n\n`);
+      });
+      const beat = setInterval(() => write(':\n\n'), Number(process.env.TDD_FLOW_CONSOLE_HEARTBEAT_MS) > 0 ? Number(process.env.TDD_FLOW_CONSOLE_HEARTBEAT_MS) : 20000);
+      res.on('close', () => { clearInterval(beat); unsubscribe(); });
+      return undefined;
+    }
     if (req.method === 'GET' && url.pathname === '/api/timing') {
       return overview.timing().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
         (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
@@ -80,6 +95,7 @@ function startServer({ port = 0 } = {}) {
     }
     return send(res, 404, 'text/plain; charset=utf-8', 'not found\n');
   });
+  server.on('close', () => overview.close());
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {

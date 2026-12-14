@@ -5592,3 +5592,287 @@ test('AC-40 GET /api/p/<id>/spec/<slug> passes the analysis file of the slug thr
     await stopConsole(c);
   }
 });
+
+// ---- Live push over SSE (AC-13, AC-33) ----
+
+/** Opens GET /api/events; resolves {status, events (parsed overview data), comments, until(pred, ms), close()}. */
+function openEvents(c) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const st = { status: 0, events: [], comments: [], closed: false };
+    const req = http.get({ host: '127.0.0.1', port: c.port, path: `/api/events?token=${c.token}`, headers: { Host: `127.0.0.1:${c.port}` } }, (res) => {
+      st.status = res.statusCode;
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => {
+        buf += d;
+        let k;
+        while ((k = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, k);
+          buf = buf.slice(k + 2);
+          if (block.startsWith(':')) { st.comments.push(block); continue; }
+          const ev = /^event: (.*)$/m.exec(block);
+          const data = /^data: (.*)$/m.exec(block);
+          if (ev && ev[1] === 'overview' && data) st.events.push(JSON.parse(data[1]));
+        }
+      });
+      res.on('close', () => { st.closed = true; });
+      resolve({
+        ...st,
+        get status() { return st.status; }, get events() { return st.events; }, get comments() { return st.comments; },
+        async until(pred, ms) { const end = Date.now() + ms; while (Date.now() < end) { if (pred(st)) return true; await sleep(25); } return pred(st); },
+        close() { req.destroy(); },
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+test('AC-13 GET /api/events pushes one overview event per changed project payload (first on connect, then after a run file change, a registry add and remove), sends heartbeat comments, refreshes gh only while a client is connected and leaves nothing running after the last client closes', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const C = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(log, [A, B, C].map((x) => ({ main: x.main, checks: { 9: 'pass', 12: 'pass' } }))), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '5000', TDD_FLOW_CONSOLE_HEARTBEAT_MS: '300', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.strictEqual(ev.status, 200);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 8000), 'first event after connect');
+    assert.deepStrictEqual(ev.events[0].projects.map((p) => p.path), [A.main, B.main]);
+    // Unchanged payload: gh is read again at the short knob, heartbeats arrive, but no further overview event.
+    fs.writeFileSync(log, '');
+    await sleep(1200);
+    assert.ok(readLog(log).some((l) => l.includes('|pr list')), 'gh refreshed while a client is connected');
+    assert.ok(ev.comments.length >= 2, 'heartbeat comments');
+    assert.strictEqual(ev.events.length, 1, 'same payload sends no event');
+    // A run file change in one project: an event within 2.5 s (poll is 5 s, so the watch did it).
+    assert.strictEqual(run(A.dir, 'run-report', { slug: 'a', status: 'blocked', details: 'watch me' }).ok, true);
+    assert.ok(await ev.until((s) => s.events.length === 2, 2500), 'event after the run file change');
+    const rowA = (e) => e.projects.find((p) => p.path === A.main).rows.find((r) => r.slug === 'a');
+    assert.strictEqual(rowA(ev.events[1]).status, 'blocked');
+    // Registry add: the new project shows up without a restart.
+    writeRegistry(home, [A.main, B.main, C.main]);
+    assert.ok(await ev.until((s) => s.events.length === 3, 2500), 'event after a registry add');
+    assert.deepStrictEqual(ev.events[2].projects.map((p) => p.path), [A.main, B.main, C.main]);
+    // Registry remove.
+    writeRegistry(home, [B.main, C.main]);
+    assert.ok(await ev.until((s) => s.events.length === 4, 2500), 'event after a registry remove');
+    assert.deepStrictEqual(ev.events[3].projects.map((p) => p.path), [B.main, C.main]);
+    // Last client closed: no gh call afterwards.
+    ev.close();
+    await sleep(300);
+    const closedAt = readLog(log).length;
+    await sleep(900);
+    assert.strictEqual(readLog(log).length, closedAt, 'no gh call after the last client closed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-33 with 6 projects and a slow CLI, at most 4 read calls run at once, at most 2 of them gh-reading, no call of the same kind overlaps for one project, and none start after the last client closed', async () => {
+  const mains = [];
+  for (let k = 0; k < 6; k++) {
+    const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `tdd-flow-many${k}-`)));
+    require('child_process').execFileSync('git', ['init', '-q'], { cwd: d });
+    fs.mkdirSync(path.join(d, '.tdd-flow'));
+    mains.push(d);
+  }
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(stub, `const fs = require('fs');
+const input = fs.readFileSync(0, 'utf8'); const start = Date.now(); const cmd = process.argv[2];
+setTimeout(() => {
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: fs.realpathSync(process.cwd()), cmd, view: input ? (JSON.parse(input).view || '') : '', start, end: Date.now() }) + '\\n');
+  const result = cmd === 'status' ? { rows: [] } : cmd === 'pipeline' ? { queue: [], awaiting: [], openPrs: [{ slug: 'x', prNumber: 1 }] } : {};
+  process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n');
+}, 200);
+`);
+  const home = tmpHome();
+  writeRegistry(home, mains);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '700', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.strictEqual(ev.status, 200);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 8000), 'first overview');
+    await sleep(1800); // a few polls
+    const closedAt = Date.now();
+    ev.close();
+    await sleep(900);
+    const calls = readLog(log).map((l) => JSON.parse(l));
+    assert.ok(calls.length >= 6 * 3, `calls: ${calls.length}`);
+    const peak = (list) => Math.max(0, ...list.map((a) => list.filter((b) => b.start <= a.start && b.end > a.start).length));
+    assert.ok(peak(calls) <= 4, `peak concurrency ${peak(calls)}`);
+    const gh = calls.filter((x) => x.cmd === 'pipeline' || (x.cmd === 'console-read' && x.view === 'checks'));
+    assert.ok(peak(gh) <= 2, `peak gh concurrency ${peak(gh)}`);
+    for (const m of mains) {
+      for (const kind of ['status', 'pipeline']) {
+        const own = calls.filter((x) => x.cwd === m && x.cmd === kind).sort((a, b) => a.start - b.start);
+        own.slice(1).forEach((x, k) => assert.ok(x.start >= own[k].end, `${kind} of one project overlaps`));
+      }
+      assert.strictEqual(calls.filter((x) => x.cwd === m && x.cmd === 'pipeline').length, 1, 'gh part once per refresh interval');
+      assert.ok(calls.filter((x) => x.cwd === m && x.cmd === 'status').length >= 2, 'status polled');
+    }
+    assert.ok(!calls.some((x) => x.start > closedAt + 50), 'no call starts after the last client closed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Live push: hung reads, watch paths, coalescing, children, reconnect (AC-13, AC-33) ----
+
+/**
+ * Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd, pid, hang} per call, answers canned status (one row whose slug is the
+ * content of <cwd>/marker), pipeline and console-read results after delayMs. hangs: {<cwd basename>: [commands]} never answer;
+ * a call with a file <cwd>/hang present hangs too.
+ */
+function scriptedCli(log, { delayMs = 0, hangs = {} } = {}) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const path = require('path');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd()); const cmd = process.argv[2];
+const hang = ((${JSON.stringify(hangs)})[path.basename(cwd)] || []).includes(cmd) || fs.existsSync(path.join(cwd, 'hang'));
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd, pid: process.pid, hang }) + '\\n');
+if (hang) setTimeout(() => {}, 3600000);
+else setTimeout(() => {
+  let marker = 'm0'; try { marker = fs.readFileSync(path.join(cwd, 'marker'), 'utf8').trim(); } catch {}
+  const result = cmd === 'status' ? { rows: [{ slug: marker, status: 'queued' }] } : cmd === 'pipeline' ? { queue: [], awaiting: [], openPrs: [] } : {};
+  process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n');
+}, ${delayMs});
+`);
+  return f;
+}
+function plainRepo(withTddFlow = true) {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-live-')));
+  require('child_process').execFileSync('git', ['init', '-q'], { cwd: d });
+  if (withTddFlow) fs.mkdirSync(path.join(d, '.tdd-flow'));
+  return d;
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('AC-33 Must-not: a read that hangs is killed after TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS, its project shows pipelineError or unavailable and the healthy project keeps serving', async () => {
+  const [A, B, C] = [plainRepo(), plainRepo(), plainRepo()];
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log, { hangs: { [path.basename(A)]: ['pipeline'], [path.basename(B)]: ['status'] } });
+  const home = tmpHome();
+  writeRegistry(home, [A, B, C]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS: '400', TDD_FLOW_CONSOLE_POLL_MS: '20000' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event despite hanging reads');
+    const by = (p) => ev.events[0].projects.find((x) => x.path === p);
+    assert.strictEqual(by(C).available, true);
+    assert.strictEqual(by(C).pipelineError, '');
+    assert.strictEqual(by(A).available, true);
+    assert.notStrictEqual(by(A).pipelineError, '', 'hung pipeline shows as pipelineError');
+    assert.strictEqual(by(B).available, false, 'hung status shows as unavailable');
+    assert.notStrictEqual(by(B).reason, '');
+    await sleep(300);
+    const hung = readLog(log).map((l) => JSON.parse(l)).filter((x) => x.hang);
+    assert.ok(hung.length >= 2);
+    assert.ok(hung.every((x) => !alive(x.pid)), 'hung children are killed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-13 a waiting note, an analysis file and a worktree spec.md change push an event through the watchers, a burst of changes is coalesced into one read, and no child is left after the client closes', async () => {
+  const A = plainRepo();
+  const tf = path.join(A, '.git', 'tdd-flow');
+  for (const d of ['runs', 'waiting', 'analysis']) fs.mkdirSync(path.join(tf, d), { recursive: true });
+  const feat = path.join(A, '.claude', 'worktrees', 'w', '.tdd-flow', 'features', 'x');
+  fs.mkdirSync(feat, { recursive: true });
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log);
+  const home = tmpHome();
+  writeRegistry(home, [A]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '20000', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(outside, home));
+  const statusCalls = () => readLog(log).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'status').length;
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event');
+    const slugs = () => ev.events.map((e) => e.projects[0].rows.map((r) => r.slug).join(','));
+    const step = async (marker, touch) => {
+      const n = ev.events.length;
+      fs.writeFileSync(path.join(A, 'marker'), marker);
+      touch();
+      assert.ok(await ev.until((s) => s.events.length === n + 1, 2500), `event after ${marker}`);
+      assert.strictEqual(slugs()[n], marker);
+    };
+    await step('w-waiting', () => fs.writeFileSync(path.join(tf, 'waiting', 'x.json'), '{}'));
+    await step('w-analysis', () => fs.writeFileSync(path.join(tf, 'analysis', 'x.json'), '{}'));
+    await step('w-spec', () => fs.writeFileSync(path.join(feat, 'spec.md'), '# x'));
+    // A burst of changes within the coalescing window is one read.
+    await sleep(500);
+    const before = statusCalls();
+    fs.writeFileSync(path.join(A, 'marker'), 'w-burst');
+    for (let k = 0; k < 5; k++) { fs.writeFileSync(path.join(tf, 'runs', `r${k}.json`), '{}'); await sleep(20); }
+    assert.ok(await ev.until((s) => s.events.length === 4, 2500), 'event after the burst');
+    await sleep(800);
+    assert.strictEqual(statusCalls() - before, 1, 'one coalesced read');
+    // A read still running when the last client closes is killed.
+    fs.writeFileSync(path.join(A, 'hang'), '');
+    fs.writeFileSync(path.join(tf, 'runs', 'again.json'), '{}');
+    const hangingCall = async () => { const end = Date.now() + 2500; while (Date.now() < end) { const h = readLog(log).map((l) => JSON.parse(l)).filter((x) => x.hang); if (h.length) return h[0]; await sleep(25); } return null; };
+    const h = await hangingCall();
+    assert.ok(h, 'a read started and hangs');
+    ev.close();
+    await sleep(500);
+    assert.strictEqual(alive(h.pid), false, 'in-flight child killed after the last client closed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-33 an unavailable project and a project without a .tdd-flow folder get no gh-reading call, a healthy one does', async () => {
+  const D = plainRepo(false);
+  const E = path.join(os.tmpdir(), `tdd-flow-missing-${process.pid}-${Date.now()}`);
+  const F = plainRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log);
+  const home = tmpHome();
+  writeRegistry(home, [D, E, F]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '20000' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event');
+    await sleep(300);
+    const calls = readLog(log).map((l) => JSON.parse(l));
+    const of = (p) => calls.filter((x) => x.cwd === p).map((x) => x.cmd);
+    assert.deepStrictEqual(of(E), [], 'no call at all for a missing path');
+    assert.deepStrictEqual(of(D), ['status'], 'no gh-reading call without .tdd-flow');
+    assert.ok(of(F).includes('pipeline'), 'gh-reading call for a healthy project');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-13 a client that reconnects while the first client read is still running gets its own complete first event, not a stopped one', async () => {
+  const A = plainRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log, { delayMs: 300 });
+  const home = tmpHome();
+  writeRegistry(home, [A]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '20000' }, () => startConsole(outside, home));
+  try {
+    const first = await openEvents(c);
+    await sleep(100);
+    first.close();
+    await sleep(40);
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event after reconnect');
+    const p = ev.events[0].projects[0];
+    assert.strictEqual(p.available, true, `reason: ${p.reason}`);
+    assert.strictEqual(p.pipelineError, '');
+    assert.deepStrictEqual(p.rows.map((r) => r.slug), ['m0']);
+  } finally {
+    await stopConsole(c);
+  }
+});
