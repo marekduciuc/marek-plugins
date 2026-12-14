@@ -56,9 +56,9 @@ function callCli(cwd, command, input, ctx) {
   return schedule(gh, ctx, () => runCli(cwd, command, input, ctx));
 }
 
-async function runCli(cwd, command, input, ctx) {
+async function runCli(cwd, command, input, ctx, options = {}) {
   const cli = process.env.TDD_FLOW_CONSOLE_CLI || path.join(__dirname, 'tdd-flow');
-  const { error, stdout, stderr } = await exec(process.execPath, [cli, command], { cwd }, JSON.stringify(input), ctx);
+  const { error, stdout, stderr } = await exec(process.execPath, [cli, command], { cwd, ...options }, JSON.stringify(input), ctx);
   let answer = null;
   try { answer = JSON.parse(stdout); } catch { /* not JSON */ }
   if (answer && answer.ok) return { ok: true, result: answer.result };
@@ -181,7 +181,7 @@ function createOverview({ registryFile }) {
     } catch { return null; } // missing folder: the poll covers it
   };
 
-  const liveBody = () => ({ ...overviewAll(live.order.map((p) => live.parts.get(p.main)).filter(Boolean)), jobs: [], registryError: live.registryError });
+  const liveBody = () => ({ ...overviewAll(live.order.map((p) => live.parts.get(p.main)).filter(Boolean)), jobs: jobList(), registryError: live.registryError });
 
   const liveEmit = () => {
     if (!live || live.ctx.stopped) return;
@@ -285,6 +285,37 @@ function createOverview({ registryFile }) {
 
   // One action per project and slug at a time; a second one is refused while the first runs.
   const runningActions = new Set(); // "main\0slug"
+  const jobs = new Map(); // id -> job {id, project, slug, kind, state, result, error}
+  let jobSeq = 0;
+  const jobList = () => [...jobs.values()].map((j) => ({ ...j }));
+
+  // The pane's mapping of one merge-pr answer: 'again' repeats, merged is done, anything else is an error.
+  const MERGE_INPUT = (slug) => ({ slug, approvedByPerson: true, callSeconds: 120 });
+  const runMergeJob = async (job, main) => {
+    const ctx = { stopped: false, children: new Set() };
+    const timer = setTimeout(() => {
+      ctx.stopped = true;
+      job.state = 'timeout';
+      for (const child of ctx.children) child.kill('SIGKILL');
+    }, envMs('TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS', 1800000));
+    try {
+      while (!ctx.stopped) {
+        const r = await runCli(main, 'merge-pr', MERGE_INPUT(job.slug), ctx, { timeout: 0 }); // only the job deadline limits a merge call
+        if (ctx.stopped) break;
+        if (!r.ok) { job.state = 'error'; job.error = r.error; break; }
+        if (r.result.again) continue;
+        if (r.result.merged === true) { job.state = 'done'; job.result = r.result; break; }
+        job.state = 'error';
+        job.error = `${r.result.step} - ${firstLine(r.result.reason)}`;
+        break;
+      }
+    } finally {
+      clearTimeout(timer);
+      runningActions.delete(`${main}\0${job.slug}`);
+      ghCache.delete(main);
+      touch(main);
+    }
+  };
 
   return {
     /** Runs a CLI action of one registered project in its main checkout: {status, body}; 404 for an unknown project, 409 for a CLI error, 504 after the action timeout. A finished action drops that project's gh cache and has it read again. */
@@ -301,6 +332,19 @@ function createOverview({ registryFile }) {
       if (r.ok) return { status: 200, body: r.result };
       return { status: r.timedOut ? 504 : 409, body: `${r.error}\n` };
     },
+    /** Starts the merge-pr job of a feature PR in the background: {status, body: {job}}; 404 for an unknown project, 409 while another action of the slug runs. */
+    async startMerge(id, slug) {
+      const project = (await resolved()).find((p) => p.id === id && !p.reason);
+      if (!project) return { status: 404, body: 'not found\n' };
+      const key = `${project.main}\0${slug}`;
+      if (runningActions.has(key)) return { status: 409, body: 'action in progress\n' };
+      runningActions.add(key);
+      const job = { id: `j${++jobSeq}-${Date.now().toString(36)}`, project: id, slug, kind: 'feature', state: 'running', result: null, error: '' };
+      jobs.set(job.id, job);
+      runMergeJob(job, project.main);
+      return { status: 202, body: { job } };
+    },
+    job: (id) => jobs.get(id) || null,
     /** Calls listener(body) with the current overview and after each change of it; returns the unsubscribe function. The first listener starts the watchers and timers, the last one's unsubscribe stops them. */
     subscribe(listener) {
       listeners.add(listener);
@@ -329,8 +373,9 @@ function createOverview({ registryFile }) {
     },
     async read() {
       const registryError = loadRegistry();
+      const jobsNow = jobList(); // the jobs as the request found them, however long the project reads take
       const projects = await Promise.all((await resolveEntries(entries)).map((e) => readProjectOnce(e)));
-      return { ...overviewAll(projects), jobs: [], registryError };
+      return { ...overviewAll(projects), jobs: jobsNow, registryError };
     },
   };
 }

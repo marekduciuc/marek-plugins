@@ -6140,3 +6140,217 @@ test('EC-10 R1-1 a second action on a project and slug that is still running is 
     await stopConsole(c);
   }
 });
+
+// ---- Merge action (AC-16) and its effect on the overview cache (AC-9) ----
+
+const jobIdOf = (j) => (j && typeof j === 'object' ? j.id : j);
+async function waitJob(c, id, ms) {
+  let job = null;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const r = await consoleGet(c, `/api/job/${id}`);
+    job = r.json;
+    if (job && job.state && job.state !== 'running') return job;
+    await sleep(50);
+  }
+  return job;
+}
+const psCommands = () => execFileSync('ps', ['-axo', 'command']).toString();
+
+test('AC-16 POST /api/action/merge validates project, confirm === true, kind, slug and a running action first, runs merge-spec {slug} synchronously and merge-pr {slug, approvedByPerson:true, callSeconds:120} as a job in the main checkout of the project, maps the pane output to error with the step, done or timeout, leaves no child behind, and runs the same slug in two projects at once', async () => {
+  const S = approveRepo({ checks: [{ name: 'ci', state: 'SUCCESS', bucket: 'pass', link: '', workflow: '' }] });
+  assert.strictEqual(S.call('approve', { slug: 'b' }).ok, true);
+  const pend = [{ name: 'test', state: 'PENDING', bucket: 'pending', link: '', workflow: 'ci' }];
+  const red = [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }];
+  const A = mergeRepo({ checks: pend });
+  const B = mergeRepo({ checks: pend });
+  const R = mergeRepo({ checks: red });
+  const [mS, mA, mB, mR] = [S, A, B, R].map((r) => fs.realpathSync(r.dir));
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = loggingCli(cliLog);
+  // One gh per project is needed: route by cwd to each repo's own stub.
+  const route = fakeBin('gh', [S, A, B, R].map((r, i) => `[ "$(pwd -P)" = '${[mS, mA, mB, mR][i]}' ] && exec '${r.gh.env.TDD_FLOW_GH_BIN || 'gh'}' "$@"`).join('\n') + '\nexit 1');
+  const home = tmpHome();
+  writeRegistry(home, [mS, mA, mB, mR]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const env = { ...S.gh.env, TDD_FLOW_GH_BIN: route, ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '1000', TDD_FLOW_CALL_MS: '200' };
+  const c = await withEnvVars(env, () => startConsole(outside, home));
+  const url = '/api/action/merge';
+  const mergeCalls = () => actionCalls(cliLog).filter((x) => x.cmd === 'merge-pr' || x.cmd === 'merge-spec');
+  const good = { project: projectIdOf(mA), slug: '12-csv', kind: 'feature', confirm: true };
+  try {
+    // Rejected before the CLI.
+    for (const bad of [{ ...good, confirm: undefined }, { ...good, confirm: false }, { ...good, confirm: 'true' }, { ...good, confirm: 1 }, { ...good, kind: 'other' }, { ...good, kind: undefined }, { ...good, slug: '../x' }, { ...good, project: undefined }]) {
+      assert.strictEqual((await consolePost(c, url, { body: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, project: 'ffffffffffff' } })).status, 404);
+    assert.strictEqual((await consolePost(c, url, { method: 'GET' })).status, 405);
+    assert.deepStrictEqual(mergeCalls(), [], 'no CLI call for a rejected request');
+    // Spec kind: synchronous, exactly {slug}, main checkout of its project.
+    const spec = await consolePost(c, url, { body: { project: projectIdOf(mS), slug: 'b', kind: 'spec', confirm: true, extra: 'x' } });
+    assert.strictEqual(spec.status, 200, spec.body);
+    assert.strictEqual(spec.json.merged, true);
+    assert.deepStrictEqual(mergeCalls().map((x) => [x.cmd, x.cwd, x.input]), [['merge-spec', mS, { slug: 'b' }]]);
+    // A CLI error (no spec PR for this slug) answers 409 with the first line only.
+    const failed = await consolePost(c, url, { body: { project: projectIdOf(mS), slug: 'no-such-spec', kind: 'spec', confirm: true } });
+    assert.strictEqual(failed.status, 409, failed.body);
+    assert.ok(!failed.body.trim().includes('\n'), 'first line only');
+    // Red checks: error with "checks - ...".
+    const r1 = await consolePost(c, url, { body: { project: projectIdOf(mR), slug: '12-csv', kind: 'feature', confirm: true } });
+    assert.strictEqual(r1.status, 202, r1.body);
+    const jr = await waitJob(c, jobIdOf(r1.json.job), 8000);
+    assert.strictEqual(jr.state, 'error', JSON.stringify(jr));
+    assert.match(jr.error, /^checks - /);
+    assert.ok(!jr.error.includes('\n'), 'first line only');
+    assert.strictEqual(jr.project, projectIdOf(mR));
+    assert.deepStrictEqual([jr.slug, jr.kind], ['12-csv', 'feature']);
+    const callsR = mergeCalls().filter((x) => x.cmd === 'merge-pr' && x.cwd === mR);
+    assert.ok(callsR.length >= 1);
+    assert.deepStrictEqual(callsR[0].input, { slug: '12-csv', approvedByPerson: true, callSeconds: 120 });
+    // Pending checks in two projects, same slug: two jobs, a third request for the same one is 409.
+    const ja = await consolePost(c, url, { body: good });
+    assert.strictEqual(ja.status, 202, ja.body);
+    const jb = await consolePost(c, url, { body: { ...good, project: projectIdOf(mB), extra: 'x' } });
+    assert.strictEqual(jb.status, 202, jb.body);
+    assert.notStrictEqual(jobIdOf(ja.json.job), jobIdOf(jb.json.job));
+    assert.strictEqual((await consolePost(c, url, { body: good })).status, 409, 'same project and slug is running');
+    const ov = (await consoleGet(c, '/api/overview')).json;
+    assert.deepStrictEqual(ov.jobs.filter((j) => j.state === 'running').map((j) => j.project).sort(), [projectIdOf(mA), projectIdOf(mB)].sort());
+    const doneA = await waitJob(c, jobIdOf(ja.json.job), 8000);
+    assert.strictEqual(doneA.state, 'timeout', JSON.stringify(doneA));
+    assert.notStrictEqual(doneA.state, 'done', 'merged:false is never done');
+    await waitJob(c, jobIdOf(jb.json.job), 8000);
+    await sleep(500);
+    assert.ok(!psCommands().includes(stub), 'no child process of the job is left');
+    const n = mergeCalls().length;
+    await sleep(500);
+    assert.strictEqual(mergeCalls().length, n, 'no further call after the timeout');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-9 a merge job that ends drops the gh cache of its project only, a merge rejected with 400 drops none, and the overview jobs carry the project', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '1000', TDD_FLOW_CALL_MS: '200' }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const first = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(first, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    const rejected = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: false } });
+    assert.strictEqual(rejected.status, 400);
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass', 'a rejected merge drops no cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    assert.strictEqual(started.status, 202, started.body);
+    const job = await waitJob(c, jobIdOf(started.json.job), 8000);
+    assert.notStrictEqual(job.state, 'running', JSON.stringify(job));
+    const bBefore = ghCalls(B.main);
+    const after = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(after, A.main, 'c'), 'fail', 'A shows the new checks');
+    assert.strictEqual(rowCi(after, B.main, 'c'), 'pass', 'B keeps its cache');
+    assert.strictEqual(ghCalls(B.main), bBefore, 'B is not read again');
+    assert.ok(after.jobs.length >= 1 && after.jobs.every((j) => j.project === projectIdOf(A.main)), JSON.stringify(after.jobs));
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** Node stub for TDD_FLOW_CONSOLE_CLI: merge-pr answers again:true once, then merged:true; logs {cwd, cmd, input}; everything else runs the real CLI. */
+function mergingCli(log, againDelayMs = 0) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-merge-'));
+  const f = path.join(dir, 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const { spawnSync } = require('child_process');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd());
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd: process.argv[2], input: input ? JSON.parse(input) : null }) + '\\n');
+if (process.argv[2] === 'merge-pr') {
+  const seen = ${JSON.stringify(path.join(dir, 'seen'))};
+  if (!fs.existsSync(seen)) { fs.writeFileSync(seen, '1'); setTimeout(() => { process.stdout.write(JSON.stringify({ ok: true, result: { again: true } }) + '\\n'); process.exit(0); }, ${againDelayMs}); return; }
+  process.stdout.write(JSON.stringify({ ok: true, result: { merged: true, prNumber: 9 } }) + '\\n'); process.exit(0);
+}
+const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, ...process.argv.slice(2)], { input, encoding: 'utf8' });
+process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);
+`);
+  return f;
+}
+
+test('AC-16 R1-1 a merge-pr answer again:true repeats the call with the identical input, merged:true then ends the job as done with the CLI result and no error', async () => {
+  const A = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-mergeok-'));
+  const cliLog = path.join(tmp, 'cli.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const home = tmpHome();
+  writeRegistry(home, [A.main]);
+  const env = { TDD_FLOW_GH_BIN: bucketGh(path.join(tmp, 'gh.log'), bucketFile), ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: mergingCli(cliLog), TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '5000' };
+  const c = await withEnvVars(env, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    assert.strictEqual(started.status, 202, started.body);
+    const job = await waitJob(c, jobIdOf(started.json.job), 8000);
+    assert.strictEqual(job.state, 'done', JSON.stringify(job));
+    assert.strictEqual(job.result.merged, true);
+    assert.strictEqual(job.result.prNumber, 9);
+    assert.ok(!job.error, 'no error on done');
+    const calls = actionCalls(cliLog).filter((x) => x.cmd === 'merge-pr');
+    assert.strictEqual(calls.length, 2, 'again repeats the call exactly once more');
+    assert.deepStrictEqual(calls[0].input, { slug: 'c', approvedByPerson: true, callSeconds: 120 });
+    assert.deepStrictEqual(calls[1].input, calls[0].input);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-16 R2-1 a merge-pr call that outlasts the generic action timeout is not killed: the job repeats on again:true and still ends done', async () => {
+  const A = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-mergelong-'));
+  const cliLog = path.join(tmp, 'cli.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const home = tmpHome();
+  writeRegistry(home, [A.main]);
+  const env = { TDD_FLOW_GH_BIN: bucketGh(path.join(tmp, 'gh.log'), bucketFile), ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: mergingCli(cliLog, 1500), TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS: '300', TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '10000' };
+  const c = await withEnvVars(env, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    assert.strictEqual(started.status, 202, started.body);
+    const job = await waitJob(c, jobIdOf(started.json.job), 9000);
+    assert.strictEqual(job.state, 'done', JSON.stringify(job));
+    assert.strictEqual(job.result.merged, true);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-9 R1-1 a merge job that reaches done drops the gh cache of its project, so the next overview shows the changed checks', async () => {
+  const A = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-mergecache-'));
+  const cliLog = path.join(tmp, 'cli.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const home = tmpHome();
+  writeRegistry(home, [A.main]);
+  const env = { TDD_FLOW_GH_BIN: bucketGh(path.join(tmp, 'gh.log'), bucketFile), ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: mergingCli(cliLog), TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '5000' };
+  const c = await withEnvVars(env, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass', 'cached before the job');
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    const job = await waitJob(c, jobIdOf(started.json.job), 8000);
+    assert.strictEqual(job.state, 'done', JSON.stringify(job));
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'fail', 'cache dropped at done');
+  } finally {
+    await stopConsole(c);
+  }
+});

@@ -29,6 +29,12 @@ const ACTIONS = {
     return { slug: b.slug, id: b.id, answer: b.answer, ...(b.where === undefined ? {} : { where: b.where }) };
   },
   approve: (b) => (typeof b.slug === 'string' && SLUG.test(b.slug) ? { slug: b.slug } : 'invalid slug'),
+  merge: (b) => {
+    if (b.confirm !== true) return 'confirm must be true';
+    if (b.kind !== 'feature' && b.kind !== 'spec') return 'invalid kind';
+    if (typeof b.slug !== 'string' || !SLUG.test(b.slug)) return 'invalid slug';
+    return { slug: b.slug, kind: b.kind };
+  },
 };
 
 /** Reads a JSON body of at most MAX_BODY bytes; resolves {body} or {status, message}. */
@@ -114,6 +120,11 @@ function startServer({ port = 0 } = {}) {
       return overview.timing().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
         (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
     }
+    const jobMatch = req.method === 'GET' && /^\/api\/job\/([^/]*)$/.exec(url.pathname);
+    if (jobMatch) {
+      const job = overview.job(jobMatch[1]);
+      return job ? send(res, 200, 'application/json; charset=utf-8', JSON.stringify(job) + '\n') : send(res, 404, 'text/plain; charset=utf-8', 'not found\n');
+    }
     const action = /^\/api\/action\/([^/]*)$/.exec(url.pathname);
     if (action) {
       const build = Object.hasOwn(ACTIONS, action[1]) ? ACTIONS[action[1]] : null;
@@ -127,7 +138,9 @@ function startServer({ port = 0 } = {}) {
         if (typeof got.body.project !== 'string' || !got.body.project) return text(res, 400, 'missing project\n');
         const input = build(got.body);
         if (typeof input === 'string') return text(res, 400, `${input}\n`);
-        const { status, body } = await overview.action(got.body.project, action[1], input);
+        const { status, body } = action[1] === 'merge'
+          ? await (input.kind === 'spec' ? overview.action(got.body.project, 'merge-spec', { slug: input.slug }) : overview.startMerge(got.body.project, input.slug))
+          : await overview.action(got.body.project, action[1], input);
         return typeof body === 'string' ? text(res, status, body) : send(res, status, 'application/json; charset=utf-8', JSON.stringify(body) + '\n');
       }).catch((e) => text(res, 500, `${e.message}\n`));
     }
