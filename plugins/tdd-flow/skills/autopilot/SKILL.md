@@ -59,6 +59,18 @@ TDD_FLOW_JSON
 
 An error (no such spec, a cycle) is shown and that question asked again; a spec that exists only on `feature/<slug>` is refused (its field is edited on that branch), so report it and leave it out. A skipped question leaves the spec without the field: it is not started. After the last answer, commit the changed `spec.md` files in one commit on the base branch, before any worktree exists: `git add .tdd-flow/features/<slug>/spec.md ...` (each path written out) and `git commit -m "docs: Depends on for <n> specs"`. git-guard asks you to confirm a commit on the default branch; you are present. Then push it (`git push origin <base>`, git-guard asks again): every worktree branches from the local base, and with the commit only there, every PR carries it and the pre-flight warns. If you refuse the push, the run goes on with that warning; with `--merge`, `merge-pr` will then report `base` after the first merge (the local base cannot fast-forward).
 
+## 1a-2. Start order on request
+
+When the user asks to reorder the queue ("move X to the top", "X before Y", "X last"), run `tdd-flow queue-order` and never keep the order in chat:
+
+```bash
+tdd-flow queue-order <<'TDD_FLOW_JSON'
+{"action": "top", "slug": "<slug>"}
+TDD_FLOW_JSON
+```
+
+`action` is `top`, `bottom`, `up`, `down` or `move` (with `position`, from 1); `show` and `reset` need no slug. Moves act inside the wave only. Show the refusal as it is (a spec that is not queued, or waits on a dependency). Then run `queue` again and start from its new `ready`.
+
 ## 1b. Pre-flight
 
 Once, in the main checkout, before any worktree exists. Run it with the Bash tool and `timeout: 600000`: it may run the test suite. While the printed JSON has `"again": true` (the base suite still runs), run the identical command again; it waits for the same run.
