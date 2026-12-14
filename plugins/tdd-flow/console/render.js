@@ -113,8 +113,8 @@
     const kind = d.waitingFor && d.waitingFor.kind;
     const attrs = `data-project="${esc(d.project)}" data-slug="${esc(d.slug)}"`;
     if (kind) out.push(`<p><strong>Waiting:</strong> ${esc(d.waitingFor.reason)}</p>`);
-    if (kind === 'approve-spec') out.push(`<p><button type="button" data-action="approve" ${attrs}>Approve</button></p>`);
-    if (kind === 'merge' || kind === 'merge-spec') out.push(`<p><button type="button" data-action="merge" ${attrs} data-kind="${kind === 'merge' ? 'feature' : 'spec'}">Merge</button></p>`);
+    if (kind === 'approve-spec') out.push(`<p><button type="button" data-action="approve" ${attrs}>Approve</button> <span data-error role="alert"></span></p>`);
+    if (kind === 'merge' || kind === 'merge-spec') out.push(`<p><button type="button" data-action="merge" ${attrs} data-kind="${kind === 'merge' ? 'feature' : 'spec'}">Merge</button> <span data-error role="alert"></span></p>`);
     if (d.attach) out.push(`<p><button type="button" data-copy="${esc(d.attach)}">Copy attach command</button></p>`);
     out.push('<h2>Questions</h2>');
     const open = d.openQuestions || [];
@@ -122,7 +122,7 @@
 <p><strong>${esc(q.id)}</strong> ${esc(q.text)}${q.assumption ? ` <em>assumption: ${esc(q.assumption)}</em>` : ''}</p>
 <label for="answer-${esc(q.id)}">Answer to ${esc(q.id)}</label>
 <textarea id="answer-${esc(q.id)}" name="answer"></textarea>
-<button type="submit">Answer</button>
+<button type="submit">Answer</button> <span data-error role="alert"></span>
 </form>`).join('\n') : '<p>no open questions</p>');
     const resolved = d.resolvedQuestions || [];
     if (resolved.length) out.push('<ul>' + resolved.map((q) => `<li>${esc(q.id)}: ${esc(q.answer)} ${esc(q.date)}</li>`).join('\n') + '</ul>');
@@ -199,7 +199,111 @@
     host.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && button && host.querySelector('[role="dialog"]')) close(); });
   }
 
-  const api = { createMergeDialog, formatDuration,detailUrl, eventsUrl, tokenFromSearch, githubLine, actionState, createApi, connect, renderOverview, renderDetail, renderTiming };
+  // ---- page controller ----
+  const firstLine = (text) => String(text || '').split('\n').find((l) => l.trim()) || '';
+  const JOB_PHASE = { running: 'pending', error: 'error', timeout: 'error' };
+
+  // Wires the page: live overview, filter, detail, actions. View state lives here; the DOM is only written, never read back.
+  function startPage({ root, fetch: fetchFn, EventSource: EventSourceCtor, search }) {
+    const token = tokenFromSearch(search);
+    const headers = (extra) => Object.assign({ 'X-Console-Token': token }, extra);
+    const state = { view: 'overview', project: '', slug: '', filter: 'all', dialogOpen: false };
+    let data = null;
+    let detail = null;
+
+    const send = async (url, body) => {
+      try {
+        const res = await fetchFn(url, { method: 'POST', headers: headers({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+        if (res.ok) return { ok: true };
+        return { ok: false, error: firstLine(await res.text()) || `HTTP ${res.status}` };
+      } catch (err) {
+        return { ok: false, error: String(err && err.message || err) };
+      }
+    };
+    const showState = (button, kind, phase, error) => {
+      const st = actionState(kind, phase, error);
+      button.textContent = st.label;
+      button.disabled = st.disabled;
+      const holder = button.closest('p, form');
+      const line = holder && holder.querySelector('[data-error]');
+      if (line) line.textContent = st.error;
+    };
+    const runAction = async (button, kind, url, body) => {
+      showState(button, kind, 'pending');
+      const res = await send(url, body);
+      showState(button, kind, res.ok ? 'idle' : 'error', res.error);
+    };
+
+    const renderOverviewPage = () => { if (data) root.innerHTML = renderOverview(data, state.filter); };
+    const renderDetailPage = () => { root.innerHTML = `${renderDetail(detail)}<div data-merge-host></div>`; };
+    const updateMergeButtons = () => {
+      const jobs = (data && data.jobs) || [];
+      for (const button of root.querySelectorAll('[data-action="merge"]')) {
+        const mine = jobs.filter((j) => j.project === button.getAttribute('data-project') && j.slug === button.getAttribute('data-slug') && j.kind === button.getAttribute('data-kind'));
+        const job = mine[mine.length - 1];
+        if (job) showState(button, 'merge', JOB_PHASE[job.state] || 'idle', job.error);
+      }
+    };
+
+    const mergeHost = {
+      addEventListener: (type, fn) => root.addEventListener(type, fn),
+      querySelector: (sel) => { const h = root.querySelector('[data-merge-host]'); return h && h.querySelector(sel); },
+      set innerHTML(html) { const h = root.querySelector('[data-merge-host]'); if (h) h.innerHTML = html; },
+    };
+    createMergeDialog({
+      host: mergeHost,
+      describe: () => ({ projectName: detail.projectName, prNumber: detail.prNumber, title: detail.title || detail.slug }),
+      post: async (url, body) => {
+        const res = await send(url, body);
+        const button = root.querySelector('[data-action="merge"]');
+        if (!res.ok && button) showState(button, 'merge', 'error', res.error);
+        return res;
+      },
+    });
+
+    const open = async (project, slug) => {
+      Object.assign(state, { view: 'detail', project, slug });
+      const res = await fetchFn(detailUrl(project, slug), { headers: headers() });
+      const loaded = await res.json();
+      if (state.view !== 'detail' || state.slug !== slug || state.project !== project) return;
+      detail = loaded;
+      renderDetailPage();
+    };
+
+    root.addEventListener('click', (ev) => {
+      const t = ev.target;
+      const openBtn = t.closest('[data-open-slug]');
+      const approve = t.closest('[data-action="approve"]');
+      if (openBtn) open(openBtn.getAttribute('data-open-project'), openBtn.getAttribute('data-open-slug'));
+      else if (t.closest('[data-back]')) { state.view = 'overview'; renderOverviewPage(); }
+      else if (approve) runAction(approve, 'approve', '/api/action/approve', { project: approve.getAttribute('data-project'), slug: approve.getAttribute('data-slug') });
+      state.dialogOpen = !!root.querySelector('[role="dialog"]');
+    });
+    root.addEventListener('keydown', () => { state.dialogOpen = !!root.querySelector('[role="dialog"]'); });
+    root.addEventListener('change', (ev) => {
+      const select = ev.target.closest('select');
+      if (!select) return;
+      state.filter = select.value;
+      if (state.view === 'overview') renderOverviewPage();
+    });
+    root.addEventListener('submit', (ev) => {
+      const form = ev.target.closest('form[data-action="answer"]');
+      if (!form) return;
+      ev.preventDefault();
+      runAction(form.querySelector('button'), 'answer', '/api/action/answer-decision', {
+        project: form.getAttribute('data-project'), slug: form.getAttribute('data-slug'), id: form.getAttribute('data-id'), answer: form.querySelector('textarea').value,
+      });
+    });
+
+    return connect(EventSourceCtor, token, (next) => {
+      if (next.data) {
+        data = next.data;
+        if (state.view === 'overview') renderOverviewPage(); else updateMergeButtons();
+      } else if (next.banner && !data) root.innerHTML = `<p>${esc(next.banner)}</p>`;
+    });
+  }
+
+  const api = { startPage, createMergeDialog, formatDuration,detailUrl, eventsUrl, tokenFromSearch, githubLine, actionState, createApi, connect, renderOverview, renderDetail, renderTiming };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ConsoleRender = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -490,3 +490,250 @@ test('AC-19 merge dialog names project, PR and title and takes focus, Escape and
   assert.strictEqual(button.textContent, 'merging…');
   assert.strictEqual(button.disabled, true, 'button stays disabled until the job ends');
 });
+
+// ---- AC-36 page controller (T-21) ----
+// Mini DOM for the controller: innerHTML of any element is parsed into elements (tag, attributes, text), so elements are found by
+// selector ([data-*], tag, #id), events are dispatched on an element and bubble through the parents to the listeners (delegation),
+// and an element removed by a new innerHTML cannot be dispatched to any more. root.innerHTML reads back the string last assigned.
+function miniDom() {
+  const VOID = new Set(['input', 'br', 'hr', 'img']);
+  const unesc = (s) => s.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const dom = { active: null, rootSets: 0, root: null };
+  const compound = (s) => {
+    const c = { tag: null, id: null, classes: [], attrs: [] };
+    const re = /^(?:([a-zA-Z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w:-]+)(?:=(?:"([^"]*)"|([^\]]*)))?\])/;
+    let rest = s;
+    while (rest) {
+      const m = re.exec(rest);
+      if (!m) throw new Error(`stub: unsupported selector ${s}`);
+      if (m[1]) c.tag = m[1].toLowerCase(); else if (m[2]) c.id = m[2]; else if (m[3]) c.classes.push(m[3]);
+      else c.attrs.push([m[4], m[5] !== undefined ? m[5] : m[6]]);
+      rest = rest.slice(m[0].length);
+    }
+    return c;
+  };
+  const matchesCompound = (el, c) => (!c.tag || el.tag === c.tag) && (!c.id || el.attrs.id === c.id)
+    && c.classes.every((k) => (el.attrs.class || '').split(/\s+/).includes(k))
+    && c.attrs.every(([k, v]) => k in el.attrs && (v === undefined || el.attrs[k] === v));
+  const parts = (sel) => sel.split(',').map((x) => x.trim().split(/\s+(?![^\[]*\])/).filter((p) => p && p !== '>').map(compound));
+  class El {
+    constructor(tag, attrs = {}) { this.tag = tag; this.attrs = attrs; this.children = []; this.parent = null; this.listeners = {}; this._text = null; this._html = ''; this.value = ''; }
+    get disabled() { return 'disabled' in this.attrs; }
+    set disabled(v) { if (v) this.attrs.disabled = ''; else delete this.attrs.disabled; }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    removeAttribute(k) { delete this.attrs[k]; }
+    hasAttribute(k) { return k in this.attrs; }
+    focus() { dom.active = this; }
+    addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); }
+    get textContent() { return this._text !== null ? this._text : this.children.map((c) => (c instanceof El ? c.textContent : c.text)).join(''); }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    get innerHTML() { return this._html; }
+    set innerHTML(v) {
+      if (this === dom.root) dom.rootSets += 1;
+      this._html = String(v); this._text = null; this.children = [];
+      const stack = [this];
+      const re = /<(\/?)([a-zA-Z][\w-]*)([^>]*)>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(this._html))) {
+        const top = stack[stack.length - 1];
+        if (m[4] !== undefined) { top.children.push({ text: unesc(m[4]) }); continue; }
+        const tag = m[2].toLowerCase();
+        if (m[1]) {
+          const at = stack.map((e) => e.tag).lastIndexOf(tag);
+          if (at > 0) {
+            const el = stack[at];
+            if (tag === 'select') { const sel = el.all('option').find((o) => 'selected' in o.attrs) || el.all('option')[0]; el.value = sel ? sel.attrs.value : ''; }
+            stack.length = at;
+          }
+          continue;
+        }
+        const attrs = {};
+        m[3].replace(/([\w:-]+)(?:="([^"]*)")?/g, (_, k, v) => { attrs[k] = v === undefined ? '' : unesc(v); return ''; });
+        const el = new El(tag, attrs); el.parent = top; top.children.push(el);
+        if (!VOID.has(tag) && !/\/\s*$/.test(m[3])) stack.push(el);
+      }
+    }
+    all(sel) {
+      const alts = parts(sel); const out = [];
+      const walk = (el) => { for (const c of el.children) if (c instanceof El) { if (alts.some((chain) => c.chainMatches(chain, this))) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+    chainMatches(chain, scope) {
+      if (!matchesCompound(this, chain[chain.length - 1])) return false;
+      let el = this.parent; let i = chain.length - 2;
+      while (i >= 0 && el && el !== scope.parent) { if (matchesCompound(el, chain[i])) i -= 1; el = el.parent; }
+      return i < 0;
+    }
+    querySelectorAll(sel) { return this.all(sel); }
+    querySelector(sel) { return this.all(sel)[0] || null; }
+    closest(sel) { const alts = parts(sel); for (let el = this; el; el = el.parent) if (alts.some((chain) => el.chainMatches(chain, { parent: null }))) return el; return null; }
+    contains(o) { for (let el = o; el; el = el.parent) if (el === this) return true; return false; }
+  }
+  const root = new El('main'); dom.root = root;
+  dom.El = El;
+  dom.connected = (el) => root.contains(el);
+  dom.dispatch = (el, type, extra = {}) => {
+    if (!dom.connected(el)) throw new Error(`stub: ${type} dispatched to an element that is no longer in the page`);
+    const ev = { type, target: el, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra };
+    for (let n = el; n; n = n.parent) { ev.currentTarget = n; for (const fn of n.listeners[type] || []) fn(ev); }
+    return ev;
+  };
+  dom.$ = (sel) => root.querySelector(sel);
+  dom.within = (el, sel) => !!(el && el.closest(sel));
+  return dom;
+}
+const tick = async () => { for (let i = 0; i < 5; i += 1) await new Promise((res) => setImmediate(res)); };
+
+test('AC-36 page controller: view state, overview render on events, filter, detail with in-place buttons, answer, approve, merge confirm and job end', async () => {
+  const r = page();
+  assert.strictEqual(typeof r.startPage, 'function', 'render.js exports startPage');
+  const OV = (extra = {}) => ({ ...overviewData(), ...extra });
+  const details = {
+    'p1/untitled-spec': detailData({ slug: 'untitled-spec', title: '', waitingFor: null, openQuestions: [{ id: 'Q-3', kind: 'decision', text: 'Which queue?', assumption: '' }] }),
+    'p1/a-spec': detailData(),
+    'p2/c-spec': detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'draft', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, openQuestions: [], prNumber: null, prUrl: '' }),
+  };
+  const session = (postReply = {}) => {
+    const dom = miniDom();
+    const calls = [];
+    const made = [];
+    class FakeES {
+      constructor(url) { this.url = url; this.l = {}; made.push(this); }
+      addEventListener(type, fn) { (this.l[type] = this.l[type] || []).push(fn); }
+      fire(type, ev = {}) { for (const fn of this.l[type] || []) fn(ev); }
+    }
+    const reply = (status, body) => ({ ok: status >= 200 && status < 300, status, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)), json: async () => (typeof body === 'string' ? JSON.parse(body) : body) });
+    const fetchFn = async (url, opts = {}) => {
+      calls.push({ url, method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body === undefined ? undefined : JSON.parse(opts.body) });
+      const m = /^\/api\/p\/([^/]+)\/spec\/([^/]+)$/.exec(url);
+      if (m && !opts.method) return reply(200, details[`${m[1]}/${m[2]}`]);
+      if (postReply[url]) return postReply[url];
+      if (url === '/api/action/merge') return reply(202, { job: { id: 'j1', project: 'p1', slug: 'a-spec', kind: 'feature', state: 'running', result: null, error: '' } });
+      return reply(200, { ok: true });
+    };
+    r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+    const push = async (data) => { made[0].fire('overview', { data: JSON.stringify(data) }); await tick(); };
+    const posts = () => calls.filter((c) => c.method === 'POST');
+    return { dom, calls, made, push, posts };
+  };
+  const click = async (dom, sel) => { const el = dom.$(sel); assert.ok(el, `element ${sel}`); dom.dispatch(el, 'click'); await tick(); return el; };
+  const job = (state, error = '') => ({ id: 'j1', project: 'p1', slug: 'a-spec', kind: 'feature', state, result: null, error });
+
+  // ---- full run ----
+  const s = session();
+  const { dom } = s;
+  assert.strictEqual(s.made.length, 1, 'connect opens exactly one EventSource');
+  assert.strictEqual(s.made[0].url, r.eventsUrl('t'), 'on the token of the search string');
+  const d1 = OV();
+  await s.push(d1);
+  assert.strictEqual(dom.root.innerHTML, r.renderOverview(d1, undefined), 'overview event renders the overview');
+
+  // filter: GET-only, re-render from the last data, kept on the next event
+  const select = dom.$('select');
+  assert.ok(select, 'overview has the project filter');
+  select.value = 'p2';
+  dom.dispatch(select, 'change');
+  await tick();
+  assert.strictEqual(dom.root.innerHTML, r.renderOverview(d1, 'p2'), 'filter re-renders from the last data');
+  assert.ok(dom.root.innerHTML.includes('Beta') && !dom.root.innerHTML.includes('untitled-spec'), 'only the second project');
+  const d2 = OV({ registryError: '' });
+  await s.push(d2);
+  assert.strictEqual(dom.root.innerHTML, r.renderOverview(d2, 'p2'), 'the next event keeps the filter');
+  assert.deepStrictEqual(s.calls, [], 'overview and filter send no request');
+
+  // approve-spec row
+  await click(dom, '[data-open-slug="c-spec"]');
+  assert.deepStrictEqual(s.calls.map((c) => [c.method, c.url]), [['GET', r.detailUrl('p2', 'c-spec')]], 'opening a detail only GETs it');
+  assert.ok(dom.root.innerHTML.includes(r.renderDetail(details['p2/c-spec'])), 'detail rendered');
+  await click(dom, '[data-action="approve"]');
+  assert.deepStrictEqual(s.posts().map((c) => [c.url, c.body]), [['/api/action/approve', { project: 'p2', slug: 'c-spec' }]]);
+  await click(dom, '[data-back]');
+  assert.strictEqual(dom.root.innerHTML, r.renderOverview(d2, 'p2'), 'Back renders the last data with the kept filter');
+  assert.strictEqual(s.posts().length, 1, 'Back sends no POST');
+
+  // decision row: typed answer survives events, submit posts it
+  const sel2 = dom.$('select'); sel2.value = 'all'; dom.dispatch(sel2, 'change'); await tick();
+  assert.strictEqual(dom.root.innerHTML, r.renderOverview(d2, 'all'));
+  await click(dom, '[data-open-slug="untitled-spec"]');
+  const area = dom.$('textarea');
+  assert.ok(area, 'answer textarea');
+  area.value = 'use postgres';
+  dom.dispatch(area, 'input');
+  area.focus();
+  const setsBefore = dom.rootSets;
+  await s.push(OV({ jobs: [] }));
+  assert.strictEqual(dom.rootSets, setsBefore, 'an overview event does not replace root.innerHTML in the detail');
+  assert.strictEqual(dom.$('textarea'), area, 'same textarea element');
+  assert.strictEqual(area.value, 'use postgres', 'typed answer stays');
+  assert.strictEqual(dom.active, area, 'focus stays');
+  assert.ok(dom.root.innerHTML.includes('Back to overview'), 'still in the detail');
+  dom.dispatch(dom.$('form'), 'submit');
+  await tick();
+  assert.deepStrictEqual(s.posts().slice(1).map((c) => [c.url, c.body]), [['/api/action/answer-decision', { project: 'p1', slug: 'untitled-spec', id: 'Q-3', answer: 'use postgres' }]]);
+  await click(dom, '[data-back]');
+
+  // merge row: dialog survives an event, confirm posts, job end resets the button
+  await click(dom, '[data-open-slug="a-spec"]');
+  const mergeBtn = dom.$('[data-action="merge"]');
+  await click(dom, '[data-action="merge"]');
+  const dialog = dom.$('[role="dialog"]');
+  assert.ok(dialog, 'Merge opens the dialog');
+  assert.strictEqual(s.posts().length, 2, 'no merge POST before Confirm');
+  assert.ok(dom.within(dom.active, '[role="dialog"]'), 'focus is in the dialog');
+  const focused = dom.active;
+  const setsMid = dom.rootSets;
+  await s.push(OV({ jobs: [] }));
+  assert.strictEqual(dom.rootSets, setsMid, 'no root re-render');
+  assert.strictEqual(dom.$('[role="dialog"]'), dialog, 'the dialog stays open on an overview event');
+  assert.strictEqual(dom.active, focused, 'focus inside the dialog stays');
+  await click(dom, '[data-merge-confirm]');
+  assert.deepStrictEqual(s.posts()[2], { ...s.posts()[2], url: '/api/action/merge', body: { project: 'p1', slug: 'a-spec', kind: 'feature', confirm: true } });
+  assert.strictEqual(dom.$('[role="dialog"]'), null, 'Confirm closes the dialog');
+  assert.strictEqual(mergeBtn.textContent, 'merging…');
+  assert.strictEqual(mergeBtn.disabled, true);
+  await s.push(OV({ jobs: [job('running')] }));
+  assert.strictEqual(dom.$('[data-action="merge"]'), mergeBtn, 'button updated in place');
+  assert.strictEqual(mergeBtn.textContent, 'merging…');
+  assert.strictEqual(mergeBtn.disabled, true);
+  await s.push(OV({ jobs: [job('done')] }));
+  assert.strictEqual(mergeBtn.textContent, r.actionState('merge', 'done', '').label);
+  assert.strictEqual(mergeBtn.disabled, false);
+  assert.ok(dom.root.innerHTML.includes('Back to overview'), 'the detail stays open');
+
+  // every request carries the token; no job polling; no extra POST
+  for (const c of s.calls) assert.strictEqual(c.headers['X-Console-Token'], 't', `${c.method} ${c.url} carries the token`);
+  assert.ok(!s.calls.some((c) => /\/api\/job\//.test(c.url)), 'job state comes from the live overview, never from /api/job');
+  assert.strictEqual(s.posts().length, 3);
+
+  // ---- merge job ends as error and as timeout ----
+  for (const [state, msg] of [['error', 'merge refused: conflicts'], ['timeout', 'merge timed out after 120 s']]) {
+    const t = session();
+    await t.push(OV());
+    await click(t.dom, '[data-open-slug="a-spec"]');
+    const btn = t.dom.$('[data-action="merge"]');
+    await click(t.dom, '[data-action="merge"]');
+    await click(t.dom, '[data-merge-confirm]');
+    assert.strictEqual(btn.textContent, 'merging…');
+    await t.push(OV({ jobs: [job(state, msg)] }));
+    assert.strictEqual(btn.disabled, false, `${state}: enabled again`);
+    assert.strictEqual(btn.textContent, r.actionState('merge', 'error', msg).label);
+    assert.ok(btn.parent.textContent.includes(msg), `${state}: the error line is next to the button`);
+  }
+
+  // ---- an action answer that is not 2xx shows its first error line next to its button ----
+  const bad = session({ '/api/action/approve': { ok: false, status: 409, text: async () => 'spec changed: reload\nsecond line\n', json: async () => { throw new Error('not json'); } } });
+  await bad.push(OV());
+  await click(bad.dom, '[data-open-slug="c-spec"]');
+  const ab = bad.dom.$('[data-action="approve"]');
+  await click(bad.dom, '[data-action="approve"]');
+  assert.ok(ab.parent.textContent.includes('spec changed: reload'), 'first error line next to Approve');
+  assert.ok(!ab.parent.textContent.includes('second line'), 'only the first line');
+  assert.strictEqual(ab.disabled, false);
+
+  // ---- console.js is a bootstrap, index.html has the mount element ----
+  const boot = fs.readFileSync(path.join(CONSOLE_DIR, 'console.js'), 'utf8').replace(/^\s*(['"])use strict\1;?\s*$/m, '').replace(/\/\/.*$/gm, '').trim();
+  assert.ok(/^(?:\w+\.)?startPage\(\{\s*root:\s*document\.getElementById\('app'\),\s*fetch,\s*EventSource,\s*search:\s*location\.search\s*\}\);?$/.test(boot), `console.js is one startPage call, got: ${boot}`);
+  assert.ok(/id="app"/.test(fs.readFileSync(path.join(CONSOLE_DIR, 'index.html'), 'utf8')), 'index.html has id="app"');
+});
