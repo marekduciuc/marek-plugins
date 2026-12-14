@@ -5106,3 +5106,92 @@ test('AC-5 R1-2 console rejects an unknown flag with one error line and non-zero
   assert.ok(!r.stdout.includes('http://'), 'no server URL: ' + r.stdout);
   assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1, r.stdout + r.stderr);
 });
+
+test('AC-7 console serves only the whitelisted static files, with the token rewritten into the HTML asset URLs and the font URLs of console.css, 403 without the token and 404 for any other path', async () => {
+  const http = require('http');
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const c = await startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home);
+  const dir = path.join(__dirname, '..', 'console');
+  const req = (p) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method: 'GET', headers: { Host: `127.0.0.1:${c.port}` } }, (res) => {
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('latin1') }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+  try {
+    const t = `token=${c.token}`;
+    const page = await req(`/?${t}`);
+    assert.strictEqual(page.status, 200);
+    const assets = [...page.body.matchAll(/(?:src|href)="(\/[^"]+)"/g)].map((m) => m[1]).sort();
+    for (const a of ['console.js', 'console.css']) assert.ok(page.body.includes(`/${a}?${t}`), `index.html carries ${a} with the token`);
+    for (const a of assets) {
+      assert.ok(a.endsWith(`?${t}`), 'asset URL carries the token: ' + a);
+      assert.strictEqual((await req(a.split('?')[0])).status, 403, 'no token: ' + a);
+    }
+    const types = { 'console.js': /^text\/javascript/, 'console.css': /^text\/css/, 'render.js': /^text\/javascript/ };
+    for (const [name, re] of Object.entries(types)) {
+      const r = await req(`/${name}?${t}`);
+      assert.strictEqual(r.status, 200, name);
+      assert.match(r.headers['content-type'], re, name);
+      assert.strictEqual((await req(`/${name}`)).status, 403, name + ' without token');
+      assert.strictEqual((await req(`/${name}?token=wrong`)).status, 403, name + ' wrong token');
+    }
+    const css = await req(`/console.css?${t}`);
+    const fonts = ['IBMPlexSans-Regular', 'IBMPlexSans-Medium', 'IBMPlexSans-SemiBold', 'IBMPlexMono-Medium'];
+    for (const f of fonts) {
+      assert.ok(css.body.includes(`url(/fonts/${f}.woff2?${t})`), 'font url rewritten: ' + f);
+      const r = await req(`/fonts/${f}.woff2?${t}`);
+      assert.strictEqual(r.status, 200, f);
+      assert.match(r.headers['content-type'], /^font\/woff2/);
+      assert.strictEqual(r.body, fs.readFileSync(path.join(dir, 'fonts', `${f}.woff2`)).toString('latin1'));
+      assert.strictEqual((await req(`/fonts/${f}.woff2`)).status, 403);
+    }
+    assert.ok(!/url\(fonts\//.test(css.body), 'no relative font url left');
+    for (const p of ['/console/../bin/tdd-flow', '/%2e%2e/bin/tdd-flow', '/package.json', '/fonts/OFL.txt', '/fonts/other.woff2', '/fonts/../render.js']) {
+      assert.strictEqual((await req(`${p}${p.includes('?') ? '&' : '?'}${t}`)).status, 404, p);
+    }
+    // Must not: the files on disk carry no token.
+    for (const f of ['index.html', 'console.css']) assert.ok(!/token/i.test(fs.readFileSync(path.join(dir, f), 'utf8')), f + ' on disk has no token');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-8 console.json records the one running console (0600, {pid, port, token, startedAt}), a second start prints its URL and starts no server, a stale file is replaced, SIGINT removes it', async () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const file = path.join(home, 'console.json');
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c1 = await startConsole(other, home);
+  let c3;
+  try {
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepStrictEqual(Object.keys(rec).sort(), ['pid', 'port', 'startedAt', 'token']);
+    assert.deepStrictEqual([rec.pid, rec.port, rec.token], [c1.child.pid, c1.port, c1.token]);
+    assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+    // Second start, with and without --port, from another cwd: same URL, exit 0, no server.
+    const cwd2 = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+    for (const extra of [[], ['--port', '0']]) {
+      const r = spawnSync(process.execPath, [CLI, 'console', '--no-open', ...extra], { cwd: cwd2, encoding: 'utf8', env: { ...process.env, TDD_FLOW_HOME: home }, timeout: 8000 });
+      assert.strictEqual(r.status, 0, r.stdout + r.stderr);
+      assert.strictEqual(r.stdout.trim(), c1.line);
+    }
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).pid, c1.child.pid, 'file still names the first console');
+    // kill -9 leaves a stale file; the next start replaces it.
+    c1.child.removeAllListeners('close');
+    await new Promise((res) => { c1.child.on('close', res); c1.child.kill('SIGKILL'); });
+    assert.ok(fs.existsSync(file), 'stale file remains after kill -9');
+    c3 = await startConsole(cwd2, home);
+    const rec3 = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepStrictEqual([rec3.pid, rec3.port, rec3.token], [c3.child.pid, c3.port, c3.token]);
+    const [code] = await stopConsole(c3);
+    c3 = null;
+    assert.strictEqual(code, 0);
+    assert.ok(!fs.existsSync(file), 'removed on SIGINT');
+  } finally {
+    if (c3) await stopConsole(c3);
+    try { c1.child.kill('SIGKILL'); } catch { /* gone */ }
+  }
+});

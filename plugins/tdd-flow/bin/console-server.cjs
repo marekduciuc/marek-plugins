@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const os = require('os');
 const { execFile } = require('child_process');
 
 const WEB_DIR = path.join(__dirname, '..', 'console');
@@ -14,6 +15,15 @@ const HEADERS = {
   'Content-Security-Policy': "default-src 'self'",
 };
 const REFUSED = 'forbidden\n';
+const FONTS = ['IBMPlexSans-Regular', 'IBMPlexSans-Medium', 'IBMPlexSans-SemiBold', 'IBMPlexMono-Medium'];
+// The fixed list of served files: URL path -> [file under console/, content type, rewrite of the token].
+const ASSETS = {
+  '/': ['index.html', 'text/html; charset=utf-8', (t, k) => t.replace(/((?:src|href)=")(\/[^"?]+)"/g, `$1$2?token=${k}"`)],
+  '/console.js': ['console.js', 'text/javascript; charset=utf-8'],
+  '/render.js': ['render.js', 'text/javascript; charset=utf-8'],
+  '/console.css': ['console.css', 'text/css; charset=utf-8', (t, k) => t.replace(/url\(fonts\/([^)]+\.woff2)\)/g, `url(/fonts/$1?token=${k})`)],
+  ...Object.fromEntries(FONTS.map((f) => [`/fonts/${f}.woff2`, [`fonts/${f}.woff2`, 'font/woff2']])),
+};
 
 const sameToken = (given, token) => {
   const a = Buffer.from(String(given || ''));
@@ -35,10 +45,17 @@ function startServer({ port = 0 } = {}) {
     const hostOk = [`127.0.0.1:${own}`, `localhost:${own}`].includes(req.headers.host);
     const origin = req.headers.origin;
     const originOk = req.method === 'GET' || origin === undefined || [`http://127.0.0.1:${own}`, `http://localhost:${own}`].includes(origin);
+    const rawPath = req.url.split('?')[0]; // not normalised: dot segments never match the list
     const given = req.headers['x-console-token'] || url.searchParams.get('token');
     if (!hostOk || !originOk || !sameToken(given, token)) return send(res, 403, 'text/plain; charset=utf-8', REFUSED);
-    if (req.method === 'GET' && url.pathname === '/') {
-      return fs.readFile(path.join(WEB_DIR, 'index.html'), (e, html) => (e ? send(res, 404, 'text/plain; charset=utf-8', 'not found\n') : send(res, 200, 'text/html; charset=utf-8', html)));
+    if (req.method === 'GET' && url.pathname === '/api/ping') return send(res, 200, 'application/json; charset=utf-8', '{"ok":true}\n');
+    const asset = req.method === 'GET' && Object.hasOwn(ASSETS, rawPath) ? ASSETS[rawPath] : null;
+    if (asset) {
+      const [file, type, rewrite] = asset;
+      return fs.readFile(path.join(WEB_DIR, file), (e, data) => {
+        if (e) return send(res, 404, 'text/plain; charset=utf-8', 'not found\n');
+        send(res, 200, type, rewrite ? rewrite(data.toString('utf8'), token) : data);
+      });
     }
     return send(res, 404, 'text/plain; charset=utf-8', 'not found\n');
   });
@@ -57,6 +74,37 @@ function openUrl(url) {
   try { execFile(cmd, args, () => {}); } catch { /* the printed line stays */ }
 }
 
+const homeDir = () => process.env.TDD_FLOW_HOME || path.join(os.homedir(), '.claude', 'tdd-flow');
+const consoleFile = () => path.join(homeDir(), 'console.json');
+
+function readRecord() {
+  try { return JSON.parse(fs.readFileSync(consoleFile(), 'utf8')); } catch { return null; }
+}
+
+const pidAlive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+};
+
+/** True when the recorded console answers /api/ping with its token within 1 s. */
+function pingLive(rec) {
+  if (!rec || !Number.isInteger(rec.pid) || !Number.isInteger(rec.port) || typeof rec.token !== 'string' || !pidAlive(rec.pid)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port: rec.port, path: '/api/ping', headers: { 'X-Console-Token': rec.token }, timeout: 1000 }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+  });
+}
+
+function writeRecord(rec) {
+  const file = consoleFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(rec) + '\n', { mode: 0o600 }); fs.renameSync(tmp, file); } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+}
+
 /** `tdd-flow console [--no-open] [--port n]`: serves until SIGINT/SIGTERM. */
 async function runConsole(args) {
   const usage = 'usage: tdd-flow console [--no-open] [--port <n>]\n';
@@ -69,12 +117,25 @@ async function runConsole(args) {
       if (!(Number.isInteger(port) && port >= 0 && port < 65536)) { process.stderr.write(usage); return 2; }
     } else { process.stderr.write(usage); return 2; }
   }
+  const running = readRecord();
+  if (await pingLive(running)) {
+    const url = `http://127.0.0.1:${running.port}/?token=${running.token}`;
+    process.stdout.write(`${url}\n`);
+    if (open) openUrl(url);
+    return 0;
+  }
   let c;
   try { c = await startServer({ port }); } catch (e) { process.stderr.write(`tdd-flow console: cannot start the server: ${e.message}\n`); return 1; }
+  try { writeRecord({ pid: process.pid, port: c.port, token: c.token, startedAt: new Date().toISOString() }); } catch (e) { process.stderr.write(`tdd-flow console: cannot write ${consoleFile()}: ${e.message}\n`); c.server.close(); return 1; }
   process.stdout.write(`${c.url}\n`);
   if (open) openUrl(c.url);
   return new Promise((resolve) => {
-    const stop = () => { c.server.close(); c.server.closeAllConnections(); resolve(0); };
+    const stop = () => {
+      const rec = readRecord();
+      if (rec && rec.pid === process.pid) fs.rmSync(consoleFile(), { force: true });
+      c.server.close(); c.server.closeAllConnections();
+      resolve(0);
+    };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
   });
