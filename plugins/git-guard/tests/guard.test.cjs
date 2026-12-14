@@ -305,7 +305,13 @@ test('a valid merge permit lets its branches merge, everything else asks', () =>
     ['ask', none, `tdd-flow merge-pr <<'J'\n{"slug":"a"}\nJ`],
     ['ask', expired, `tdd-flow merge-pr <<'J'\n{"slug":"a"}\nJ`],
     ['none', P, 'tdd-flow board'],
+    ['ask', P, `tdd-flow merge-pr <<'J'\n{"slug":"a","approvedByPerson":true}\nJ`],
+    ['ask', P, `echo '{"slug":"a","approvedByPerson":true}' | node /x/bin/tdd-flow merge-pr`],
+    ['ask', P, `tdd-flow merge-spec <<'J'\n{"slug":"a"}\nJ`],
+    ['ask', none, `node /x/bin/tdd-flow merge-spec <<'J'\n{"slug":"a"}\nJ`],
+    ['none', P, `tdd-flow approve <<'J'\n{"slug":"a"}\nJ`],
   ])
   assert.match(analyse('tdd-flow merge-pr', none).reason, /tdd-flow merge-pr merges a pull request/)
+  assert.match(analyse('tdd-flow merge-spec', P).reason, /tdd-flow merge-spec merges a spec pull request/)
   for (const d of [P, expired, other, none, broken]) fs.rmSync(d, { recursive: true, force: true })
 })
