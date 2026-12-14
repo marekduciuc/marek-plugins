@@ -4494,3 +4494,38 @@ test('queue-order refuses a spec that waits on an issue reference and writes no 
   assert.match(String(r.error), /w waits on #12/);
   assert.strictEqual(fs.existsSync(orderFile(dir)), false);
 });
+
+// ---- queue honours the stored order (T-2) ----
+
+/** Writes a stored queue order the way `queue-order` stores it. */
+function storeOrder(dir, order) {
+  fs.mkdirSync(path.dirname(orderFile(dir)), { recursive: true });
+  fs.writeFileSync(orderFile(dir), JSON.stringify({ order }));
+}
+
+test('queue honours the stored order, dependencies still win (AC-5)', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'a' }, d: { depends: 'none' } });
+  storeOrder(dir, ['c', 'd']);
+  const r = queue(dir, {});
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.ready.map((x) => x.slug), ['d', 'a', 'b']);
+  assert.deepStrictEqual(r.result.waiting.map((x) => x.slug), ['c']);
+  const readyText = r.result.text.split('\n').filter((l) => l.startsWith('ready')).join('\n');
+  assert.ok(readyText.indexOf('Spec d') >= 0 && readyText.indexOf('Spec d') < readyText.indexOf('Spec a') && readyText.indexOf('Spec a') < readyText.indexOf('Spec b'), readyText);
+  const parallel = queue(dir, { parallel: 1 }).result;
+  assert.deepStrictEqual(parallel.ready.map((x) => x.slug), ['d']);
+  assert.deepStrictEqual(parallel.waiting.map((x) => x.slug), ['c', 'a', 'b']);
+  const merged = queue(dir, {}, [pr('a', 'MERGED')]).result;
+  assert.strictEqual(merged.ready[0].slug, 'c');
+});
+
+test('pipeline Queue column lists the effective order, wave 1 before wave 2 (AC-6)', () => {
+  const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, d: { depends: 'a' }, e: { depends: 'a' } });
+  storeOrder(dir, ['e', 'b']);
+  const r = pipeline(dir);
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.queue.map((x) => x.slug), ['b', 'a', 'e', 'd']);
+  assert.deepStrictEqual(r.result.queue.map((x) => x.wave), [1, 1, 2, 2]);
+  assert.ok(r.result.queue.every((x) => 'why' in x));
+  assert.deepStrictEqual(r.result.queue.map((x) => x.slug), slugsOf(queueOrder(dir, { action: 'show' })));
+});
