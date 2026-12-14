@@ -4721,3 +4721,103 @@ test('AC-26 analyze-requirements calls timedAnalysis( after cli(\'context\'', ()
   assert.ok(ctx > 0);
   assert.ok(src.indexOf('timedAnalysis(', ctx) > ctx, 'timedAnalysis( must be called after cli(\'context\'');
 });
+
+// ---------- AC-38: what took how long inside an analysis run ----------
+test('AC-38 analysis-time end with an unreadable agent transcript still stores the run and does not throw', () => {
+  const { dir } = approveRepo();
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-projects-'));
+  const keyOf = (p) => p.replace(/[^A-Za-z0-9]/g, '-');
+  const wf = path.join(projects, keyOf(fs.realpathSync(dir)), 'sess1', 'subagents', 'workflows', 'wf_unreadable');
+  const call = (cmd, input) => run(dir, cmd, input, { TDD_FLOW_CLAUDE_PROJECTS: projects });
+  const s = call('analysis-time', { event: 'start' });
+  fs.mkdirSync(wf, { recursive: true });
+  const ts = '2026-01-01T10:00:00.000Z';
+  fs.writeFileSync(path.join(wf, 'agent-c1.jsonl'), JSON.stringify({ type: 'user', timestamp: ts, message: { role: 'user', content: 'context-UNR-1' } }) + '\n');
+  fs.mkdirSync(path.join(wf, 'agent-s1.jsonl')); // a directory: reading it as a transcript fails
+  fs.writeFileSync(path.join(wf, 'journal.jsonl'), [{ type: 'started', agentId: 'c1', label: 'context', phase: 'Context' }, { type: 'started', agentId: 's1', label: 'scope', phase: 'Draft' }].map((l) => JSON.stringify(l)).join('\n') + '\n');
+  const e = call('analysis-time', { event: 'end', id: s.result.id, slug: 'unr', mode: 'new', status: 'done', relayRun: 'UNR' });
+  assert.strictEqual(e.ok, true, e.error);
+  const runs = JSON.parse(fs.readFileSync(path.join(analysisDir(dir), 'unr.json'), 'utf8')).runs;
+  assert.strictEqual(runs[runs.length - 1].status, 'done');
+});
+
+test('AC-38 analysis-time end stores the per phase and per agent breakdown from the workflow journal and transcripts, and degrades to a reason', () => {
+  const { dir, call: _unused } = approveRepo();
+  const dirOf = analysisDir(dir);
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-projects-'));
+  const keyOf = (p) => p.replace(/[^A-Za-z0-9]/g, '-');
+  const mine = path.join(projects, keyOf(fs.realpathSync(dir)), 'sess1', 'subagents', 'workflows');
+  const other = path.join(projects, keyOf(fs.realpathSync(dir)) + '-other', 'sess2', 'subagents', 'workflows');
+  const jl = (lines) => lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n';
+  const asst = (id, ts, u) => ({ type: 'assistant', timestamp: ts, message: { id, usage: { input_tokens: u[0], output_tokens: u[1], cache_read_input_tokens: u[2], cache_creation_input_tokens: u[3] } } });
+  const user = (ts, text) => ({ type: 'user', timestamp: ts, message: { role: 'user', content: text } });
+  const T = (s) => `2026-01-01T10:${s}.000Z`;
+  const agent = (wf, id, label, phase, lines, meta) => {
+    fs.mkdirSync(wf, { recursive: true });
+    fs.writeFileSync(path.join(wf, `agent-${id}.jsonl`), jl(lines));
+    if (meta) fs.writeFileSync(path.join(wf, `agent-${id}.meta.json`), JSON.stringify({ model: meta }));
+    return { type: 'started', agentId: id, label, phase };
+  };
+  const folder = (root, name, relay, { cut = false, huge = false } = {}) => {
+    const wf = path.join(root, name);
+    const k = huge ? 1e6 : 1;
+    const started = [
+      agent(wf, 'c1', 'context', 'Context', [user(T('00:00'), `SECRET-PROMPT context-${relay}-1`), asst('m1', T('00:02'), [10 * k, 2, 100, 1]), asst('m1', T('00:05'), [10 * k, 5, 100, 1]), asst('m2', T('00:10'), [1, 1, 0, 0])], 'haiku'),
+      agent(wf, 's1', 'scope', 'Draft', [user(T('00:20'), 'SECRET-PROMPT'), asst('a', T('00:50'), [500, 500, 0, 0])], 'sonnet'),
+      agent(wf, 'r1', 'risk', 'Draft', [user(T('00:30'), 'x'), asst('b', T('01:00'), [100, 100, 0, 0])], 'opus'),
+      agent(wf, 'y1', 'synthesize', 'Synthesize', [user(T('01:10'), 'x'), asst('d', T('01:20'), [3, 3, 0, 0])]),
+      { type: 'started', agentId: 'ghost', label: 'ghost', phase: 'Draft' },
+    ];
+    fs.writeFileSync(path.join(wf, 'journal.jsonl'), jl([{ type: 'launched' }, 'not json at all', ...started, { type: 'result', agentId: 'c1' }]) + (cut ? '{"type":"res' : ''));
+    return wf;
+  };
+  const past = new Date(Date.now() - 3600e3);
+  const future = new Date(Date.now() + 60e3);
+  const wfOld = folder(mine, 'wf_old', 'RR', { huge: true });
+  fs.utimesSync(wfOld, past, past);
+  const wfOther = folder(other, 'wf_other', 'RR', { huge: true });
+  fs.utimesSync(wfOther, future, future);
+  const env = { TDD_FLOW_CLAUDE_PROJECTS: projects };
+  const call = (cmd, input) => run(dir, cmd, input, env);
+  const end = (relayRun, extra = {}) => {
+    const s = call('analysis-time', { event: 'start' });
+    const e = call('analysis-time', { event: 'end', id: s.result.id, slug: 'b', mode: 'new', status: 'done', ...(relayRun ? { relayRun } : {}), ...extra });
+    assert.strictEqual(e.ok, true, e.error);
+    const runs = JSON.parse(fs.readFileSync(path.join(dirOf, 'b.json'), 'utf8')).runs;
+    return runs[runs.length - 1];
+  };
+  folder(mine, 'wf_a', 'RR');
+  const r = end('RR');
+  assert.deepStrictEqual(r.breakdown.agents, [
+    { label: 'context', phase: 'Context', model: 'haiku', ms: 10000, tokens: 118 },
+    { label: 'scope', phase: 'Draft', model: 'sonnet', ms: 30000, tokens: 1000 },
+    { label: 'risk', phase: 'Draft', model: 'opus', ms: 30000, tokens: 200 },
+    { label: 'synthesize', phase: 'Synthesize', model: '', ms: 10000, tokens: 6 },
+  ]);
+  assert.deepStrictEqual(r.breakdown.phases, [
+    { phase: 'Context', start: T('00:00'), end: T('00:10'), wallMs: 10000, claudeMs: 10000, agents: 1, tokens: 118 },
+    { phase: 'Draft', start: T('00:20'), end: T('01:00'), wallMs: 40000, claudeMs: 60000, agents: 2, tokens: 1200 },
+    { phase: 'Synthesize', start: T('01:10'), end: T('01:20'), wallMs: 10000, claudeMs: 10000, agents: 1, tokens: 6 },
+  ]);
+  assert.deepStrictEqual([r.claudeMs, r.tokens], [80000, 1324]);
+  assert.ok(!JSON.stringify(r).includes('SECRET-PROMPT'));
+  // A cut-off last journal line still gives the breakdown.
+  folder(mine, 'wf_cut', 'CUT', { cut: true });
+  assert.strictEqual(end('CUT').breakdown.agents.length, 4);
+  // No folder with the relayRun, and no relayRun at all.
+  const none = end('NOPE');
+  assert.deepStrictEqual([none.breakdown, none.breakdownReason, none.status], [null, 'workflow journal not found', 'done']);
+  const norelay = end(null);
+  assert.deepStrictEqual([norelay.breakdown, norelay.breakdownReason], [null, 'no relayRun']);
+  // The token counting lives in one module that both bin/tdd-flow and transcript.cjs require.
+  const root = path.join(__dirname, '..');
+  const transcript = path.join(root, 'skills', 'review-run', 'scripts', 'transcript.cjs');
+  const holders = execFileSync('git', ['-C', root, 'grep', '-l', 'cache_read_input_tokens', '--', '.', ':!tests']).toString().trim().split('\n');
+  assert.strictEqual(holders.length, 1, holders.join(','));
+  assert.ok(!['bin/tdd-flow', 'skills/review-run/scripts/transcript.cjs'].includes(holders[0]), holders[0]);
+  // transcript.cjs cost prints the same line as before.
+  const sess = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cost-')), 'session.jsonl');
+  fs.writeFileSync(sess, jl([asst('m', T('00:00'), [10, 5, 100, 1])]));
+  const cost = execFileSync(process.execPath, [transcript, 'cost', sess]).toString().trim();
+  assert.strictEqual(cost, '1 requests in 1 transcript(s), 0.0 M tokens: 86% rereading cached context, 1% writing the cache, 9% fresh input, 4% output; 0 request(s) after a pause of over an hour');
+});

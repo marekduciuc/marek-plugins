@@ -24,6 +24,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { addUsageLine, sumUsage } = require('../lib/usage.cjs');
 
 /** A positive integer from the environment (milliseconds), otherwise the default. */
 const envMs = (name, d) => { const n = Number(process.env[name]); return Number.isInteger(n) && n > 0 ? n : d; };
@@ -3863,6 +3864,84 @@ function updateAnalysis(slug, change) {
   });
 }
 
+const claudeProjects = () => process.env.TDD_FLOW_CLAUDE_PROJECTS || path.join(process.env.HOME || os.homedir(), '.claude', 'projects');
+
+/** Lines of a file that parse as JSON objects; the rest (a cut-off last line, junk) is skipped. */
+function jsonLines(file) {
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return []; }
+  const out = [];
+  for (const l of text.split('\n')) { try { const j = JSON.parse(l); if (j && typeof j === 'object') out.push(j); } catch { /* skipped */ } }
+  return out;
+}
+
+/** The agents of a workflow folder from its journal: [{agentId, label, phase}] in journal order. */
+const journalAgents = (wf) => jsonLines(path.join(wf, 'journal.jsonl')).filter((e) => e.type === 'started' && typeof e.agentId === 'string' && /^[\w-]+$/.test(e.agentId));
+
+/** The workflow folder of an analysis run: the newest `wf_*` of the main checkout's project folder, no older than the run's start, whose context agent's transcript names `context-<relayRun>-1`. */
+function findWorkflowFolder(relayRun, startIso) {
+  const base = path.join(claudeProjects(), realpath(path.dirname(commonDir())).replace(/[^A-Za-z0-9]/g, '-'));
+  const since = Date.parse(startIso) - 60000; // slack for coarse file clocks
+  const needle = `context-${relayRun}-1`;
+  const found = [];
+  let sessions = [];
+  try { sessions = fs.readdirSync(base); } catch { return null; }
+  for (const s of sessions) {
+    const root = path.join(base, s, 'subagents', 'workflows');
+    let names = [];
+    try { names = fs.readdirSync(root); } catch { continue; }
+    for (const n of names.filter((x) => x.startsWith('wf_'))) {
+      const wf = path.join(root, n);
+      let mtime;
+      try { mtime = fs.statSync(wf).mtimeMs; } catch { continue; }
+      if (mtime < since) continue;
+      const ctx = journalAgents(wf).find((a) => a.label === 'context');
+      let text = '';
+      try { text = ctx ? fs.readFileSync(path.join(wf, `agent-${ctx.agentId}.jsonl`), 'utf8') : ''; } catch { /* no transcript */ }
+      if (text.includes(needle)) found.push({ wf, mtime });
+    }
+  }
+  found.sort((a, b) => b.mtime - a.mtime);
+  return found.length ? found[0].wf : null;
+}
+
+/** Per phase and per agent times, models and token counts of the workflow behind an analysis run; only labels, phases, models, times and counts are kept. */
+function analysisBreakdown(relayRun, startIso) {
+  if (!relayRun) return { breakdown: null, breakdownReason: 'no relayRun' };
+  let wf = null;
+  try { wf = findWorkflowFolder(String(relayRun), startIso); } catch { wf = null; }
+  if (!wf) return { breakdown: null, breakdownReason: 'workflow journal not found' };
+  const agents = [];
+  const times = [];
+  for (const a of journalAgents(wf)) {
+    const file = path.join(wf, `agent-${a.agentId}.jsonl`);
+    if (!fs.existsSync(file)) continue;
+    const stamps = [];
+    const byId = new Map();
+    for (const l of (read(file) || '').split('\n')) {
+      addUsageLine(byId, l);
+      const m = l.includes('"timestamp"') && /"timestamp":"([^"]+)"/.exec(l);
+      if (m && Date.parse(m[1])) stamps.push(m[1]);
+    }
+    const u = sumUsage(byId);
+    const model = (readJSON(path.join(wf, `agent-${a.agentId}.meta.json`)) || {}).model;
+    const first = stamps[0] || '';
+    const last = stamps[stamps.length - 1] || '';
+    agents.push({ label: String(a.label), phase: String(a.phase), model: typeof model === 'string' ? model : '', ms: first ? Date.parse(last) - Date.parse(first) : 0, tokens: u.input + u.output + u.cacheRead + u.cacheWrite });
+    times.push([first, last]);
+  }
+  const phases = [];
+  agents.forEach((a, i) => {
+    let p = phases.find((x) => x.phase === a.phase);
+    if (!p) { p = { phase: a.phase, start: times[i][0], end: times[i][1], wallMs: 0, claudeMs: 0, agents: 0, tokens: 0 }; phases.push(p); }
+    if (times[i][0] && (!p.start || times[i][0] < p.start)) p.start = times[i][0];
+    if (times[i][1] && times[i][1] > p.end) p.end = times[i][1];
+    p.claudeMs += a.ms; p.agents++; p.tokens += a.tokens;
+  });
+  for (const p of phases) p.wallMs = p.start && p.end ? Date.parse(p.end) - Date.parse(p.start) : 0;
+  return { breakdown: { phases, agents }, claudeMs: agents.reduce((s, a) => s + a.ms, 0), tokens: agents.reduce((s, a) => s + a.tokens, 0) };
+}
+
 /**
  * analysis-time {event: 'start'} stores the start time in analysis/pending/<id>.json and returns {id}.
  * {event: 'end', id, slug, mode, status} reads and removes that file and appends {mode, start, end, status} to
@@ -3883,7 +3962,8 @@ function analysisTime(inp) {
   if (!rec || !rec.start) throw new Error(`analysis-time: no pending start for ${inp.id}`);
   fs.rmSync(pending, { force: true });
   const slug = checkSlug(inp.slug);
-  updateAnalysis(slug, (f) => { f.runs.push({ mode: inp.mode, start: rec.start, end: new Date().toISOString(), status: inp.status }); });
+  const detail = analysisBreakdown(inp.relayRun, rec.start);
+  updateAnalysis(slug, (f) => { f.runs.push({ mode: inp.mode, start: rec.start, end: new Date().toISOString(), status: inp.status, ...detail }); });
   return { slug, runs: readJSON(path.join(analysisDir(), `${slug}.json`)).runs.length };
 }
 
