@@ -1,9 +1,10 @@
 // Tests of the tdd-flow status pane (hooks/register.tsx), run by `claude plugin test plugins/tdd-flow`:
 // `$.process.run` answers a canned `tdd-flow status`, the clock is mocked.
 import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 import type { On, RenderInput } from 'claude-code'
 
-import type { StatusRow } from '../types'
+import type { PipelineSnapshot, StatusRow } from '../types'
 
 const PLUGIN = 'tdd-flow'
 const ROOT = '/repo'
@@ -35,6 +36,11 @@ function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail
     /** What `tdd-flow restart` prints; it answers only after `release()` while `isRestartHeld`. */
     restartOut: { ok: true, shape: '', result: { slug: '', session: 'new-7', name: 'x', attach: 'claude attach new-7', notes: [] } } as object,
     isRestartHeld: false,
+    /** What `tdd-flow pipeline` returns (its `result`), or an error line. */
+    pipeline: { queue: [], skipped: [], awaiting: [], openPrs: [], autopilotRunning: false } as Omit<PipelineSnapshot, 'error'>,
+    pipelineError: '',
+    /** What `tdd-flow approve` / `merge-spec` / `merge-pr` print, one entry per call (the last one repeats). */
+    actionOuts: {} as Record<string, object[]>,
     /** What `tdd-flow open-session` prints. */
     openOut: { ok: true, shape: '', result: { attach: 'claude attach 75e0d7f4', app: 'iTerm', action: 'opened' } } as object,
     release: () => releaseRestart(),
@@ -61,6 +67,16 @@ function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail
     if (e.argv[1] === 'open-session') {
       return { value: { exitCode: 0, stdout: `${JSON.stringify(w.openOut)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
+    const command = e.argv[1] ?? ''
+    if (command === 'pipeline') {
+      const out = w.pipelineError ? { ok: false, shape: '', error: w.pipelineError } : { ok: true, shape: '', result: w.pipeline }
+      return { value: { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (['approve', 'merge-spec', 'merge-pr'].includes(command)) {
+      const outs = w.actionOuts[command] ?? [{ ok: true, shape: '', result: {} }]
+      const out = outs.length > 1 ? outs.shift() : outs[0]
+      return { value: { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (e.argv[1] === 'restart') {
       if (w.isRestartHeld) await new Promise<void>(resolve => { releaseRestart = resolve })
       return { value: { exitCode: 0, stdout: `${JSON.stringify(w.restartOut)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -73,7 +89,10 @@ function world(on: On, opts: { rows?: StatusRow[]; isSkillListed?: boolean; fail
     return { value: { command: e.name } }
   })
   on('command.list', () => ({
-    value: opts.isSkillListed === false ? [] : [{ name: 'tdd-flow:answer-decision', description: 'Answer a decision', source: 'plugin' as const }],
+    value: opts.isSkillListed === false ? [] : [
+      { name: 'tdd-flow:answer-decision', description: 'Answer a decision', source: 'plugin' as const },
+      { name: 'tdd-flow:autopilot', description: 'Run the approved specs', source: 'plugin' as const },
+    ],
   }))
   on('command.run', ($, e) => {
     w.ran.push({ command: e.command, args: e.args })
@@ -267,10 +286,12 @@ test('a pane the person closed stays closed, with the status line, until /tdd-st
   expect(w.opened).toEqual([])
   expect(w.runs.at(-1)?.stdin).toBe('{}')
   expect(w.statuses.at(-1)).toBe('tdd-flow: 1 running, 0 waiting')
+  expect(w.runs.some(r => r.argv[1] === 'pipeline')).toBe(false) // the pipeline is read only while the pane is open
   const answer = await $.command.run({ command: 'tdd-status', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
   expect(answer.text).toBe('tdd-flow status pane opened.')
   expect(w.opened).toEqual(['tdd-status'])
-  expect(w.runs.at(-1)?.stdin).toBe('{"pane":true}')
+  expect(w.runs.filter(r => r.argv[1] === 'status').at(-1)?.stdin).toBe('{"pane":true}')
+  expect(w.runs.at(-1)?.argv[1]).toBe('pipeline')
 })
 
 test('a failed status call is one dim line in the pane, not a toast per tick', async ($, on) => {
@@ -451,4 +472,158 @@ test('the status line counts starting specs as running', async ($, on) => {
   await $.session.start(SESSION)
   await clock.advance(1)
   expect(w.statuses.at(-1)).toBe('tdd-flow: 2 running, 0 waiting')
+})
+
+// ---------- queue and specs awaiting the person (0.47.0) ----------
+
+const PIPELINE: Omit<PipelineSnapshot, 'error'> = {
+  queue: [
+    { slug: '89-tags', title: 'Tags', wave: 1, why: '' },
+    { slug: '84-export', title: 'CSV export', wave: 2, why: 'depends on 82-ux-fixes-68f-focus (running)' },
+    { slug: '86-audit', title: 'Audit log', wave: 3, why: 'depends on 84-export (not started)' },
+  ],
+  skipped: [{ slug: '87-reports', why: 'no Depends on field' }],
+  awaiting: [
+    { slug: '90-invoices', title: 'Invoices', kind: 'draft', tasks: 12, dependsOn: ['84-export'], openQuestions: 0, prNumber: null, prUrl: '', checks: '' },
+    { slug: '92-sso', title: 'SSO', kind: 'draft', tasks: 3, dependsOn: [], openQuestions: 2, prNumber: null, prUrl: '', checks: '' },
+    { slug: '93-tags-v2', title: 'Tags v2', kind: 'spec-pr', tasks: 4, dependsOn: [], openQuestions: 0, prNumber: 95, prUrl: 'https://github.com/o/r/pull/95', checks: 'pass' },
+    { slug: '94-red', title: 'Red', kind: 'spec-pr', tasks: 1, dependsOn: [], openQuestions: 0, prNumber: 96, prUrl: 'https://github.com/o/r/pull/96', checks: 'fail' },
+  ],
+  openPrs: [{ slug: '83-search', prNumber: 91, prUrl: 'https://github.com/o/r/pull/91' }],
+  autopilotRunning: false,
+}
+const DONE: StatusRow = { ...RUNNING, slug: '83-search', status: 'done', done: 8, total: 8, current: '', prUrl: 'https://github.com/o/r/pull/91', prNumber: 91, attach: '', title: 'Search', phase: '' }
+
+/** Opens the pane through /tdd-status (which reads the status and the pipeline) and mounts it on the terminal. */
+async function openPane($: Engine) {
+  await $.command.run({ command: 'tdd-status', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 180 } })
+  return $.ui.mount({ plugin: PLUGIN, surface: 'terminal', ...PANE })
+}
+
+/** Lets a press's async work run until `isDone`. */
+async function settle(isDone: () => boolean): Promise<void> {
+  for (let i = 0; i < 2000 && !isDone(); i++) await Promise.resolve()
+}
+
+test('the lower part shows the queue by wave and the specs awaiting the person, side by side', async ($, on) => {
+  const w = world(on, { rows: [RUNNING, DONE] })
+  w.pipeline = PIPELINE
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(1)
+  const ui = await openPane($)
+  expect((await ui.find({ type: 'Text', text: /^Queue$/ }))?.text).toBe('Queue')
+  expect((await ui.find({ type: 'Text', text: /^Awaiting you$/ }))?.text).toBe('Awaiting you')
+  const queue = (await ui.findAll({ type: 'Text', text: /○ / })).map(t => t.text)
+  expect(queue).toEqual(['1 ○ 89-tags Tags', '2 ○ 84-export CSV export', '3 ○ 86-audit Audit log'])
+  expect((await ui.find({ type: 'Text', text: /depends on 82-ux/ }))?.text).toBe('    depends on 82-ux-fixes-68f-focus (running)')
+  expect((await ui.find({ type: 'Text', text: /87-reports/ }))?.text).toBe('  87-reports no Depends on field')
+  expect((await ui.find({ type: 'Text', text: /draft · 12 tasks/ }))?.text).toBe('  draft · 12 tasks · after 84-export')
+  expect((await ui.find({ type: 'Text', text: /open questions/ }))?.text).toBe('  2 open questions: resolve them first')
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
+  // approve only for the draft without questions, merge only for the green spec PR, merge PR on the done row.
+  expect(keys.filter(k => /^(approve|merge-spec|merge-pr|autopilot):/.test(k ?? ''))).toEqual(['merge-pr:83-search', 'autopilot:', 'approve:90-invoices', 'merge-spec:93-tags-v2'])
+  expect((await ui.findAll({ type: 'Link' })).map(l => l.text)).toContain('spec PR #95 · CI pass')
+  await ui.unmount()
+})
+
+test('the pipeline is read on /tdd-status and every 60 s while the pane is open, and a failed read is one dim line', async ($, on) => {
+  const w = world(on)
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(60_000)
+  expect(w.runs.filter(r => r.argv[1] === 'pipeline').length).toBe(0)
+  const ui = await openPane($)
+  expect(w.runs.filter(r => r.argv[1] === 'pipeline').length).toBe(1)
+  await clock.advance(60_000)
+  expect(w.runs.filter(r => r.argv[1] === 'pipeline').length).toBe(2)
+  w.pipelineError = 'gh pr list failed: gh: not logged in'
+  await clock.advance(60_000)
+  expect((await ui.find({ type: 'Text', text: /^tdd-flow pipeline:/ }))?.text).toBe('tdd-flow pipeline: gh pr list failed: gh: not logged in')
+  expect((await ui.find({ type: 'Text', text: /^nothing queued$/ }))?.text).toBe('nothing queued')
+  await ui.unmount()
+})
+
+test('approve and merge run their CLI command; the row says approving… and a refusal shows the error line', async ($, on) => {
+  const w = world(on)
+  w.pipeline = PIPELINE
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(1)
+  const ui = await openPane($)
+  w.actionOuts.approve = [{ ok: false, shape: '', error: 'spec/90-invoices already exists on origin: open or merge its PR\nmore' }]
+  await ui.press({ key: 'approve:90-invoices' })
+  await settle(() => w.runs.some(r => r.argv[1] === 'approve'))
+  expect(w.runs.find(r => r.argv[1] === 'approve')?.stdin).toBe('{"slug":"90-invoices"}')
+  expect((await ui.find({ type: 'Text', text: /already exists/ }))?.text).toBe('  tdd-flow approve: spec/90-invoices already exists on origin: open or merge its PR')
+  expect(await ui.find({ type: 'Button', key: 'approve:90-invoices' })).toBeDefined()
+  // A successful approval says approving… until the pipeline shows the spec PR.
+  w.actionOuts.approve = [{ ok: true, shape: '', result: { slug: '90-invoices', branch: 'spec/90-invoices', prUrl: 'https://github.com/o/r/pull/97' } }]
+  await ui.press({ key: 'approve:90-invoices' })
+  expect((await ui.find({ type: 'Text', text: /approving/ }))?.text).toBe('  approving…')
+  w.pipeline = { ...PIPELINE, awaiting: PIPELINE.awaiting.map(a => (a.slug === '90-invoices' ? { ...a, kind: 'spec-pr' as const, prNumber: 97, prUrl: 'https://github.com/o/r/pull/97', checks: 'pending' } : a)) }
+  await clock.advance(60_000)
+  expect(await ui.find({ type: 'Text', text: /approving/ })).toBeUndefined()
+  expect((await ui.findAll({ type: 'Link' })).map(l => l.text)).toContain('spec PR #97 · CI pending')
+  expect(await ui.find({ type: 'Button', key: 'merge-spec:90-invoices' })).toBeUndefined() // CI still runs
+  await ui.press({ key: 'merge-spec:93-tags-v2' })
+  await settle(() => w.runs.some(r => r.argv[1] === 'merge-spec'))
+  expect(w.runs.find(r => r.argv[1] === 'merge-spec')?.stdin).toBe('{"slug":"93-tags-v2"}')
+  await ui.unmount()
+})
+
+test('merge PR asks merge-pr again while it says again, as the person\'s approval, and logs nothing on success', async ($, on) => {
+  const w = world(on, { rows: [DONE] })
+  w.pipeline = PIPELINE
+  w.actionOuts['merge-pr'] = [
+    { ok: true, again: true, shape: '', result: { slug: '83-search', merged: false, step: 'checks', reason: 'CI pending: test' } },
+    { ok: true, shape: '', result: { slug: '83-search', merged: true } },
+  ]
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(1)
+  const ui = await openPane($)
+  await ui.press({ key: 'merge-pr:83-search' })
+  await settle(() => w.runs.filter(r => r.argv[1] === 'merge-pr').length >= 2)
+  const calls = w.runs.filter(r => r.argv[1] === 'merge-pr')
+  expect(calls.length).toBe(2)
+  expect(JSON.parse(calls[0]?.stdin ?? '{}')).toEqual({ slug: '83-search', approvedByPerson: true, callSeconds: 120 })
+  expect(w.logs).toEqual([])
+  // "merging…" stays until the pipeline no longer lists the PR as open.
+  expect((await ui.find({ type: 'Text', text: /merging/ }))?.text).toBe('  merging…')
+  w.pipeline = { ...PIPELINE, openPrs: [] }
+  await clock.advance(60_000)
+  expect(await ui.find({ type: 'Text', text: /merging/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'merge-pr:83-search' })).toBeUndefined()
+  // A merge-pr that stops (red CI) shows its step and reason, and the button comes back.
+  w.actionOuts['merge-pr'] = [{ ok: true, shape: '', result: { slug: '83-search', merged: false, step: 'checks', reason: 'failed checks: test' } }]
+  w.pipeline = PIPELINE
+  await clock.advance(60_000)
+  await ui.press({ key: 'merge-pr:83-search' })
+  await settle(() => w.runs.filter(r => r.argv[1] === 'merge-pr').length >= 3)
+  expect((await ui.find({ type: 'Text', text: /failed checks/ }))?.text).toBe('  tdd-flow merge-pr: checks - failed checks: test')
+  expect(await ui.find({ type: 'Button', key: 'merge-pr:83-search' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('start autopilot runs the autopilot skill with --merge, and is not offered while one runs', async ($, on) => {
+  const w = world(on, { rows: [] })
+  w.pipeline = PIPELINE
+  const clock = mock.clock(on)
+  await $.session.start(SESSION)
+  await clock.advance(1)
+  const ui = await openPane($)
+  await ui.press({ key: 'autopilot:' })
+  await settle(() => w.ran.length > 0)
+  expect(w.ran).toEqual([{ command: 'tdd-flow:autopilot', args: '--merge' }])
+  expect((await ui.find({ type: 'Text', text: /starting autopilot/ }))?.text).toBe('starting autopilot…')
+  w.pipeline = { ...PIPELINE, autopilotRunning: true }
+  await clock.advance(60_000)
+  expect(await ui.find({ type: 'Button', key: 'autopilot:' })).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /^autopilot running$/ }))?.text).toBe('autopilot running')
+  // Nothing in wave 1 can start: no button either.
+  w.pipeline = { ...PIPELINE, queue: PIPELINE.queue.filter(q => q.why !== '') }
+  await clock.advance(60_000)
+  expect(await ui.find({ type: 'Button', key: 'autopilot:' })).toBeUndefined()
+  await ui.unmount()
 })
