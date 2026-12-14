@@ -6,6 +6,7 @@ const http = require('http');
 const path = require('path');
 const os = require('os');
 const { execFile } = require('child_process');
+const { createOverview } = require('./console-overview.cjs');
 
 const WEB_DIR = path.join(__dirname, '..', 'console');
 const HEADERS = {
@@ -39,6 +40,7 @@ function send(res, status, type, body) {
 /** Starts the server on 127.0.0.1; resolves {server, port, token, url}. */
 function startServer({ port = 0 } = {}) {
   const token = crypto.randomBytes(24).toString('hex');
+  const overview = createOverview({ registryFile: () => path.join(homeDir(), 'projects.json') });
   const server = http.createServer((req, res) => {
     const own = server.address().port;
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -49,6 +51,10 @@ function startServer({ port = 0 } = {}) {
     const given = req.headers['x-console-token'] || url.searchParams.get('token');
     if (!hostOk || !originOk || !sameToken(given, token)) return send(res, 403, 'text/plain; charset=utf-8', REFUSED);
     if (req.method === 'GET' && url.pathname === '/api/ping') return send(res, 200, 'application/json; charset=utf-8', '{"ok":true}\n');
+    if (req.method === 'GET' && url.pathname === '/api/overview') {
+      return overview.read().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
+        (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
+    }
     const asset = req.method === 'GET' && Object.hasOwn(ASSETS, rawPath) ? ASSETS[rawPath] : null;
     if (asset) {
       const [file, type, rewrite] = asset;

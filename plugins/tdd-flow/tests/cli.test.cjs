@@ -5195,3 +5195,249 @@ test('AC-8 console.json records the one running console (0600, {pid, port, token
     try { c1.child.kill('SIGKILL'); } catch { /* gone */ }
   }
 });
+
+// ---- Overview API (AC-9, AC-10, AC-27, AC-30) ----
+
+/** Runs fn with extra process.env entries (a console child inherits them), then restores the environment. */
+async function withEnvVars(vars, fn) {
+  const old = {};
+  for (const k of Object.keys(vars)) { old[k] = process.env[k]; process.env[k] = vars[k]; }
+  try { return await fn(); } finally { for (const k of Object.keys(vars)) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function consoleGet(c, p) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method: 'GET', headers: { Host: `127.0.0.1:${c.port}`, 'X-Console-Token': c.token } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => { let json = null; try { json = JSON.parse(body); } catch { /* not json */ } resolve({ status: res.statusCode, body, json }); });
+    });
+    r.on('error', reject);
+    r.end();
+  });
+}
+/** A repo for the overview: queue a -> b (wave 1, 2), c with a feature PR and a done run, d a draft with a spec PR. */
+function overviewRepo() {
+  const r = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: { depends: 'none' }, d: { depends: 'none', status: 'draft' } });
+  assert.strictEqual(run(r.dir, 'worktree', { slug: 'c' }).ok, true);
+  assert.strictEqual(run(r.dir, 'run-report', { slug: 'c', status: 'done', prUrl: 'https://github.com/o/r/pull/9' }).ok, true);
+  return { ...r, main: fs.realpathSync(r.dir) };
+}
+/**
+ * Logging `gh`: appends `<cwd>|<args>` to log. Per repo (by directory name): {fail} exits 1 with "gh: offline", else
+ * `pr list` prints the open feature PR 9 of c and the spec PR 12 of d, `pr checks <n>` prints the bucket given in checks.
+ */
+function overviewGh(log, repos) {
+  const cases = repos.map(({ main, fail, checks }) => {
+    const prs = [{ number: 9, state: 'OPEN', url: 'https://example.test/pr/9', headRefName: 'feature/c' }, { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/d' }];
+    const body = fail ? 'echo "gh: offline" >&2; exit 1'
+      : `case "$1 $2" in\n"pr list") echo '${JSON.stringify(prs)}';;\n"pr checks") case "$3" in\n9) echo '[{"name":"ci","state":"X","bucket":"${checks[9]}","workflow":"CI"}]';;\n12) echo '[{"name":"ci","state":"X","bucket":"${checks[12]}","workflow":"CI"}]';;\n*) echo "no checks reported" >&2; exit 1;;\nesac;;\n*) echo '[]';;\nesac`;
+    return `${path.basename(main)}) ${body};;`;
+  }).join('\n');
+  return fakeBin('gh', `echo "$(pwd -P)|$*" >> '${log}'\ncase "$(basename "$(pwd -P)")" in\n${cases}\n*) echo "gh: unknown repo" >&2; exit 1;;\nesac`);
+}
+/** Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd, input} as JSON lines, fails for the cwd names in failFor, else runs the real CLI. */
+function loggingCli(log, failFor = []) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const { spawnSync } = require('child_process');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd());
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd: process.argv[2], input: input ? JSON.parse(input) : null }) + '\\n');
+if (${JSON.stringify(failFor)}.includes(require('path').basename(cwd)) && process.argv[2] === 'status') { process.stderr.write('status exploded\\n'); process.stdout.write(JSON.stringify({ ok: false, error: 'status exploded\\nsecond line' }) + '\\n'); process.exit(1); }
+const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, ...process.argv.slice(2)], { input, encoding: 'utf8' });
+process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);
+`);
+  return f;
+}
+const readLog = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+const writeRegistry = (home, entries) => { fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'projects.json'), JSON.stringify({ projects: entries.map((p) => ({ path: p, name: path.basename(p) })) })); };
+const tmpHome = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+
+/** What the CLI answers in a project, put together the way the console must. */
+function expectedProject(p, env) {
+  const { overviewRows } = require('../bin/console.cjs');
+  const statusRows = run(p.main, 'status', {}, env).result.rows;
+  const pip = run(p.main, 'pipeline', {}, env);
+  const raw = pip.ok && pip.result.openPrs.length ? run(p.main, 'console-read', { view: 'checks', prs: pip.result.openPrs.map((x) => x.prNumber) }, env).result : {};
+  const checks = pip.ok ? Object.fromEntries(pip.result.openPrs.map((x) => [x.slug, raw[x.prNumber]])) : {};
+  return { statusRows, pip, rows: overviewRows(statusRows, pip.ok ? pip.result : null, checks) };
+}
+
+test('AC-9 GET /api/overview answers projects, waiting, jobs and registryError from the spawned reads of every project, refreshes pipeline and checks once per knob interval per project, and keeps an unreadable registry from emptying the list', async () => {
+  const { overviewAll } = require('../bin/console.cjs');
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(log, [{ main: A.main, checks: { 9: 'pass', 12: 'pass' } }, { main: B.main, checks: { 9: 'pass', 12: 'fail' } }]), ...fakeClaude([]) };
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const expA = expectedProject(A, env);
+  const expB = expectedProject(B, env);
+  fs.writeFileSync(log, '');
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(outside, home));
+  try {
+    const r1 = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r1.status, 200, r1.body);
+    const body = r1.json;
+    const byPath = (m) => body.projects.find((p) => p.path === m);
+    const pA = byPath(A.main);
+    const pB = byPath(B.main);
+    assert.ok(pA && pB, r1.body);
+    assert.deepStrictEqual(body.projects.map((p) => p.path), [A.main, B.main]);
+    for (const [p, main, exp] of [[pA, A.main, expA], [pB, B.main, expB]]) {
+      assert.strictEqual(p.id, projectIdOf(main));
+      assert.strictEqual(p.name, path.basename(main));
+      assert.strictEqual(p.available, true);
+      assert.strictEqual(p.reason, '');
+      assert.deepStrictEqual(p.rows, exp.rows.map((row) => ({ ...row, project: p.id, projectName: p.name })));
+      assert.strictEqual(p.pipelineError, '');
+      assert.deepStrictEqual(p.queue.map((q) => q.slug), exp.pip.result.queue.map((q) => q.slug));
+      assert.ok(p.queue.length >= 2);
+      p.queue.forEach((q, k) => {
+        const e = exp.pip.result.queue[k];
+        assert.deepStrictEqual([q.slug, q.title, q.wave, q.why, q.project], [e.slug, e.title, e.wave, e.why, p.id]);
+      });
+    }
+    assert.notDeepStrictEqual(pA.rows.map((r) => r.ci), pB.rows.map((r) => r.ci), 'the two projects have different CI');
+    assert.deepStrictEqual(body.waiting, overviewAll(body.projects.map(({ id, name, path: pth, available, reason, rows, queue, pipelineError }) => ({ id, name, path: pth, available, reason, rows: rows.map(({ project, projectName, ...row }) => row), queue: queue.map(({ project, ...q }) => q), pipelineError }))).waiting);
+    assert.deepStrictEqual(body.jobs, []);
+    assert.strictEqual(body.registryError, '');
+    // Within the interval, per project: one gh read each.
+    await sleep(100);
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    // Must not: status writes the pane heartbeat.
+    for (const m of [A.main, B.main]) assert.ok(!fs.existsSync(path.join(m, '.git', 'tdd-flow', 'pane.json')) && !fs.existsSync(path.join(m, '.tdd-flow', 'pane.json')));
+    // An unreadable registry: the last good list stays, the first error line is shown.
+    fs.writeFileSync(path.join(home, 'projects.json'), '{not json');
+    const bad = (await consoleGet(c, '/api/overview')).json;
+    assert.ok(bad.registryError.length > 0 && !bad.registryError.includes('\n'), JSON.stringify(bad.registryError));
+    assert.deepStrictEqual(bad.projects.map((p) => p.path), [A.main, B.main]);
+  } finally {
+    await stopConsole(c);
+  }
+  // A short knob: a read after the interval runs gh again in each project.
+  fs.writeFileSync(log, '');
+  const home2 = tmpHome();
+  writeRegistry(home2, [A.main, B.main]);
+  const c2 = await withEnvVars({ ...env, TDD_FLOW_HOME: home2, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home2));
+  try {
+    assert.strictEqual((await consoleGet(c2, '/api/overview')).status, 200);
+    await sleep(300);
+    assert.strictEqual((await consoleGet(c2, '/api/overview')).status, 200);
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 2]);
+  } finally {
+    await stopConsole(c2);
+  }
+});
+
+test('AC-10 GET /api/overview answers 200 when gh fails in one project: its status rows stay with ci unknown, queue [] and the error line, the other project is unaffected', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(log, [{ main: A.main, checks: { 9: 'pass', 12: 'pass' } }, { main: B.main, fail: true }]), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const expA = expectedProject(A, env);
+  const expB = expectedProject(B, env);
+  assert.strictEqual(expB.pip.ok, false);
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const r = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r.status, 200, r.body);
+    const pA = r.json.projects.find((p) => p.path === A.main);
+    const pB = r.json.projects.find((p) => p.path === B.main);
+    assert.strictEqual(pB.available, true);
+    assert.deepStrictEqual(pB.rows.map((x) => x.slug), expB.statusRows.map((x) => x.slug));
+    assert.ok(pB.rows.length > 0 && pB.rows.filter((x) => x.prUrl).length > 0);
+    assert.ok(pB.rows.filter((x) => x.prUrl).every((x) => x.ci === 'unknown'), JSON.stringify(pB.rows));
+    assert.deepStrictEqual(pB.queue, []);
+    assert.strictEqual(pB.pipelineError, expB.pip.error.split('\n')[0]);
+    assert.ok(pB.pipelineError.length > 0);
+    assert.strictEqual(pA.pipelineError, '');
+    assert.deepStrictEqual(pA.rows.map((x) => [x.slug, x.ci]), expA.rows.map((x) => [x.slug, x.ci]));
+    assert.ok(pA.queue.length >= 2);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-27 every overview read is a child process of the CLI with the project main checkout as cwd, the console module has no process.chdir and no in-process require of bin/tdd-flow', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'bin', 'console.cjs'), 'utf8');
+  assert.ok(!/process\.chdir/.test(src), 'no process.chdir in console.cjs');
+  assert.ok(!/require\([^)]*tdd-flow['"`]\s*\)/.test(src), 'no require of bin/tdd-flow in console.cjs');
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const ghLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const cliLog = path.join(path.dirname(ghLog), 'cli.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(ghLog, [{ main: A.main, checks: { 9: 'pass', 12: 'pass' } }, { main: B.main, checks: { 9: 'fail', 12: 'pending' } }]), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const expA = expectedProject(A, env);
+  const expB = expectedProject(B, env);
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const r = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r.status, 200, r.body);
+    const calls = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd !== 'project-register');
+    for (const [main, exp] of [[A.main, expA], [B.main, expB]]) {
+      const mine = calls.filter((x) => x.cwd === main);
+      assert.deepStrictEqual([...new Set(mine.map((x) => x.cmd))].sort(), ['console-read', 'pipeline', 'status']);
+      assert.deepStrictEqual(mine.find((x) => x.cmd === 'status').input, {});
+      assert.deepStrictEqual(mine.find((x) => x.cmd === 'pipeline').input, {});
+      assert.deepStrictEqual(mine.find((x) => x.cmd === 'console-read').input, { view: 'checks', prs: exp.pip.result.openPrs.map((x) => x.prNumber) });
+      const p = r.json.projects.find((q) => q.path === main);
+      assert.strictEqual(p.pipelineError, '');
+      assert.deepStrictEqual(p.rows.map((x) => x.slug), exp.rows.map((x) => x.slug));
+      assert.deepStrictEqual(p.rows.map((x) => x.ci), exp.rows.map((x) => x.ci));
+    }
+    assert.ok(calls.every((x) => x.cwd === A.main || x.cwd === B.main), 'no read outside the two projects');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-30 GET /api/overview shows a missing, a non-git and a failing project as unavailable without gh or pipeline calls, keeps the healthy rows, reads a worktree entry at its main checkout and shows duplicates once', async () => {
+  const H = overviewRepo();
+  const W = overviewRepo();
+  const wt = fs.realpathSync(run(W.dir, 'worktree', { slug: 'a' }).result.path);
+  const broken = overviewRepo();
+  const plain = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')));
+  const gone = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-'))), 'deleted');
+  const ghLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const cliLog = path.join(path.dirname(ghLog), 'cli.log');
+  const ok = { checks: { 9: 'pass', 12: 'pass' } };
+  const env = { TDD_FLOW_GH_BIN: overviewGh(ghLog, [{ main: H.main, ...ok }, { main: W.main, ...ok }, { main: broken.main, ...ok }]), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [H.main, gone, plain, broken.main, wt, W.main]);
+  const expH = expectedProject(H, env);
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog, [path.basename(broken.main)]) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const r = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r.status, 200, r.body);
+    const at = (m) => r.json.projects.filter((p) => p.path === m);
+    assert.strictEqual(at(H.main).length, 1);
+    assert.deepStrictEqual(at(H.main)[0].rows.map((x) => [x.slug, x.ci]), expH.rows.map((x) => [x.slug, x.ci]));
+    assert.ok(at(H.main)[0].rows.length > 0);
+    for (const [m, reason] of [[gone, 'path missing'], [plain, 'not a git repository'], [broken.main, 'status exploded']]) {
+      assert.strictEqual(at(m).length, 1, m);
+      assert.deepStrictEqual([at(m)[0].available, at(m)[0].reason, at(m)[0].rows], [false, reason, []], m);
+    }
+    // The worktree entry and the main entry of W are one project, read at the main checkout.
+    assert.strictEqual(at(W.main).length, 1);
+    assert.strictEqual(at(wt).length, 0);
+    assert.strictEqual(at(W.main)[0].available, true);
+    assert.strictEqual(r.json.projects.length, 5); // H, gone, plain, broken and W (wt and W.main are one)
+    // Must not: pipeline, checks or gh for an unavailable project.
+    const calls = readLog(cliLog).map((l) => JSON.parse(l));
+    for (const m of [gone, plain, broken.main]) {
+      assert.deepStrictEqual(calls.filter((x) => x.cwd === m && x.cmd !== 'status'), [], m);
+      assert.deepStrictEqual(readLog(ghLog).filter((l) => l.startsWith(`${m}|`)), [], m);
+    }
+    assert.ok(calls.filter((x) => x.cwd === W.main).length > 0 && calls.every((x) => x.cwd !== wt));
+  } finally {
+    await stopConsole(c);
+  }
+});
