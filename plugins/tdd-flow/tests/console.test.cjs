@@ -217,11 +217,14 @@ const overviewData = () => ({
   ],
 });
 
+// The fields of consoleSpec in bin/tdd-flow plus those the page takes from the overview row (waitingFor, ci).
 const detailData = (over = {}) => ({
-  project: 'p1', projectName: 'Alpha', slug: 'a-spec', title: 'A spec', status: 'done', reason: 'run stopped: waiting for merge',
+  project: 'p1', projectName: 'Alpha', slug: 'a-spec', title: 'A spec', status: 'done', details: 'run stopped: waiting for merge',
+  issueUrl: 'https://github.com/o/r/issues/7', issueNumber: 7, ci: 'pass',
   waitingFor: { kind: 'merge', reason: 'PR #12 green, merge approval' },
-  openQuestions: [{ id: 'Q-1', kind: 'decision', text: 'Which database?', assumption: 'sqlite' }],
-  resolvedQuestions: [{ id: 'Q-2', answer: 'yes please', date: '14.12.2026' }],
+  decision: { id: 'Q-1', question: 'Which database?', recommendation: 'sqlite', options: [], tasks: [] },
+  openQuestions: [{ id: 'Q-1', kind: 'user', question: 'Which database?', assumption: 'sqlite' }],
+  resolvedQuestions: [{ id: 'Q-2', question: 'Is it fast?', answer: 'yes please', date: '14.12.2026', where: 'no change' }],
   tasks: [{ id: 'T-1', title: 'First task', done: true, kind: 'tdd' }, { id: 'T-2', title: 'Second task', done: false, kind: 'tdd' }],
   findings: [{ heading: 'T-1 round 1', text: 'looks fine' }],
   prNumber: 12, prUrl: 'https://github.com/o/r/pull/12', checks: 'pass', attach: 'claude attach abc',
@@ -291,7 +294,7 @@ test('AC-18 render functions and API client: overview, detail, timing, escaping 
   // escaping + no inline style + no external asset
   const evilOv = overviewData(); evilOv.projects[0].name = EVIL; evilOv.projects[0].rows[0].title = EVIL; evilOv.projects[0].rows[0].projectName = EVIL;
   evilOv.waiting[0].title = EVIL; evilOv.waiting[0].projectName = EVIL;
-  const evilDet = r.renderDetail(detailData({ projectName: EVIL, title: EVIL, openQuestions: [{ id: 'Q-1', kind: 'decision', text: EVIL, assumption: EVIL }], resolvedQuestions: [{ id: 'Q-2', answer: EVIL, date: '' }], findings: [{ heading: EVIL, text: EVIL }] }));
+  const evilDet = r.renderDetail(detailData({ projectName: EVIL, title: EVIL, decision: { id: 'Q-1', question: EVIL, recommendation: EVIL }, openQuestions: [{ id: 'Q-4', kind: 'user', question: EVIL, assumption: EVIL }], resolvedQuestions: [{ id: 'Q-2', question: EVIL, answer: EVIL, date: '' }], findings: [{ heading: EVIL, text: EVIL }] }));
   const evilTm = r.renderTiming({ projects: [{ id: 'p1', name: EVIL, timing: tm.projects[0].timing }], total: tm.total });
   for (const out of [r.renderOverview(evilOv, 'all'), evilDet, evilTm]) { assert.ok(!out.includes('<img'), 'markup escaped'); assert.ok(out.includes('&lt;img')); }
   for (const out of [html, only2, det, approve, th, evilDet]) { noStyle(out); assert.ok(!/(src|href)="https?:\/\/(?!github\.com)/.test(out)); assert.ok(!/<(script|link)[^>]*(src|href)="https?:/.test(out)); }
@@ -591,9 +594,9 @@ test('AC-36 page controller: view state, overview render on events, filter, deta
   assert.strictEqual(typeof r.startPage, 'function', 'render.js exports startPage');
   const OV = (extra = {}) => ({ ...overviewData(), ...extra });
   const details = {
-    'p1/untitled-spec': detailData({ slug: 'untitled-spec', title: '', waitingFor: null, openQuestions: [{ id: 'Q-3', kind: 'decision', text: 'Which queue?', assumption: '' }] }),
+    'p1/untitled-spec': detailData({ slug: 'untitled-spec', title: '', status: 'running', waitingFor: null, ci: 'none', prNumber: null, prUrl: '', decision: { id: 'Q-3', question: 'Which queue?', recommendation: 'one' }, openQuestions: [] }),
     'p1/a-spec': detailData(),
-    'p2/c-spec': detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'draft', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, openQuestions: [], prNumber: null, prUrl: '' }),
+    'p2/c-spec': detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'draft', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, ci: 'none', decision: '', openQuestions: [], prNumber: null, prUrl: '' }),
   };
   const session = (postReply = {}) => {
     const dom = miniDom();
@@ -781,4 +784,277 @@ test('AC-25 queue list per project in its order with wave and why, buttons on wa
   release();
   await tick();
   assert.strictEqual(down.disabled, false, 'enabled again after the answer');
+});
+
+test('page tabs: a click shows a tab without a root re-render, an event keeps it, Timing loads /api/timing, and the detail takes what it waits for from its overview row', async () => {
+  const r = page();
+  const dom = miniDom();
+  const calls = [];
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  // As bin/tdd-flow answers it: without waitingFor and ci, and with the details of a spec that never ran.
+  const { waitingFor, ci, ...fromCli } = detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'stalled', details: 'no session found', decision: '', prNumber: null, prUrl: '',
+    openQuestions: [{ id: 'Q-5', kind: 'user', question: 'Use `sqlite`?', assumption: 'yes' }] });
+  const answers = { '/api/timing': { projects: [{ id: 'p1', name: 'Alpha', timing: { specs: { 'a-spec': { groups: { ci: 180000 } } }, total: { groups: { ci: 180000 } } } }], total: { groups: { ci: 180000 } } }, '/api/p/p2/spec/c-spec': fromCli };
+  const fetchFn = async (url) => { calls.push(url); return { ok: url in answers, status: url in answers ? 200 : 404, json: async () => answers[url], text: async () => 'no spec "gone"\n' }; };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async (data) => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) }); await tick(); };
+  const click = async (sel) => { const el = dom.$(sel); assert.ok(el, `element ${sel}`); dom.dispatch(el, 'click'); await tick(); };
+  const selected = () => dom.root.querySelectorAll('[role="tab"]').filter((b) => b.getAttribute('aria-selected') === 'true').map((b) => b.getAttribute('data-tab'));
+  await push(overviewData());
+  assert.deepStrictEqual(selected(), ['waiting'], 'something waits: its tab is first');
+  const sets = dom.rootSets;
+  await click('[data-tab="queue"]');
+  assert.deepStrictEqual([selected(), dom.rootSets], [['queue'], sets]);
+  await push(overviewData());
+  assert.deepStrictEqual(selected(), ['queue'], 'the tab stays on an event');
+  assert.deepStrictEqual(calls, []);
+  await click('[data-tab="timing"]');
+  assert.deepStrictEqual(calls, ['/api/timing']);
+  assert.ok(dom.$('[data-panel="timing"]').textContent.includes('3 min'));
+  // detail of a draft: questions readable, not answerable here, Approve from the row, no run line
+  await click('[data-open-slug="c-spec"]');
+  const text = dom.root.textContent;
+  for (const part of ['Use sqlite?', 'If unanswered: yes', '/tdd-flow:resolve-questions c-spec', 'draft awaiting approval']) assert.ok(text.includes(part), `detail shows ${part}`);
+  assert.ok(dom.$('[data-action="approve"]') && !dom.$('form') && !text.includes('no session found'));
+  // an approved spec loses its button on the next event, the panels stay
+  const before = dom.rootSets;
+  const next = overviewData();
+  Object.assign(next.projects[1].rows[0], { status: 'approved', waitingFor: null });
+  await push(next);
+  assert.deepStrictEqual([dom.$('[data-action="approve"]'), dom.rootSets], [null, before]);
+  // a detail that cannot be read says so
+  await click('[data-back]');
+  await click('[data-open-slug="a-spec"]');
+  assert.ok(dom.root.textContent.includes('no spec "gone"') && dom.$('[data-back]'));
+});
+
+test('issue links: every list row and the detail link the issue, a spec without one shows a dash', () => {
+  const r = page();
+  const data = overviewData();
+  const issue = { issueUrl: 'https://github.com/o/r/issues/7', issueNumber: 7 };
+  Object.assign(data.waiting[0], issue);
+  Object.assign(data.projects[0].rows[0], issue);
+  data.projects[0].queue = [{ slug: 'q-one', title: 'One', wave: 1, why: '', ...issue }, { slug: 'q-two', title: 'Two', wave: 1, why: '', issueUrl: '', issueNumber: null }];
+  const link = /<a[^>]*href="https:\/\/github\.com\/o\/r\/issues\/7"[^>]*>#7/g;
+  assert.strictEqual((r.renderOverview(data, 'all').match(link) || []).length, 3);
+  assert.ok(/<td class="c-issue">-<\/td>/.test(rowOf(r.renderOverview(data, 'all'), 'q-two')));
+  assert.strictEqual((r.renderDetail(detailData()).match(link) || []).length, 1);
+  assert.ok(!/javascript:/.test(r.renderDetail(detailData({ issueUrl: 'javascript:alert(1)' }))), 'only https links');
+});
+
+test('AC-7 tab Issues sits between Specs and Queue, loads /api/issues only when opened, shows both groups with counts, links, reasons and empty texts, follows the filter and reloads on an event, escaped', async () => {
+  const r = page();
+  const dom = miniDom();
+  const calls = [];
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const issues = { projects: [
+    { id: 'p1', name: 'Alpha', labels: ['later'], issues: [
+      { number: 5, title: `Now ${EVIL}`, url: 'https://github.com/o/r/issues/5', labels: [EVIL, 'bug'], group: 'now', waitsOn: [] },
+      { number: 6, title: 'Waits', url: 'https://github.com/o/r/issues/6', labels: [], group: 'later', waitsOn: [{ ref: '#5', url: 'https://github.com/o/r/issues/5' }, { ref: 'some-spec', url: '' }] },
+    ] },
+    { id: 'p2', name: 'Beta', reason: 'origin is not on GitHub' },
+  ] };
+  const fetchFn = async (url) => { calls.push(url); return { ok: true, status: 200, json: async () => issues, text: async () => '' }; };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async (data) => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) }); await tick(); };
+  await push(overviewData());
+  const tabs = dom.root.querySelectorAll('[role="tab"]').map((b) => b.getAttribute('data-tab'));
+  const at = tabs.indexOf('issues');
+  assert.ok(at > 0 && tabs[at - 1] === 'specs' && tabs[at + 1] === 'queue', `Issues between Specs and Queue: ${tabs}`);
+  assert.ok(!calls.includes('/api/issues'), 'not requested before the tab opens');
+  dom.dispatch(dom.$('[data-tab="issues"]'), 'click');
+  await tick();
+  assert.deepStrictEqual(calls.filter((c) => c === '/api/issues').length, 1);
+  const panel = dom.$('[data-panel="issues"]');
+  const text = panel.textContent;
+  for (const part of ['Can be analyzed now', 'Later', 'Now <img src=x onerror=alert(1)>', 'Waits', 'bug', 'origin is not on GitHub', 'Beta', 'some-spec']) assert.ok(text.includes(part), `shows ${part}`);
+  assert.ok(/Can be analyzed now[^]*\b1\b[^]*Later[^]*\b1\b/.test(text), 'counts');
+  const hrefs = panel.querySelectorAll('a').map((a) => [a.getAttribute('href'), a.textContent]);
+  assert.ok(hrefs.some(([h, t]) => h === 'https://github.com/o/r/issues/6' && t.includes('6')), 'number links to GitHub');
+  assert.strictEqual(hrefs.filter(([h, t]) => h === 'https://github.com/o/r/issues/5' && t.includes('5')).length, 2, 'row number and dependency link');
+  assert.ok(!hrefs.some(([, t]) => t.includes('some-spec')), 'dependency without url is plain text');
+  assert.ok(!panel.innerHTML.includes(EVIL) && !dom.root.innerHTML.includes(EVIL), 'titles and labels escaped');
+  assert.ok(!dom.root.querySelector('img'), 'no injected element');
+  // filter applies
+  const select = dom.$('select');
+  select.value = 'p2';
+  dom.dispatch(select, 'change');
+  await tick();
+  const filtered = dom.$('[data-panel="issues"]').textContent;
+  assert.ok(filtered.includes('origin is not on GitHub') && !filtered.includes('Waits'), 'only the filtered project');
+  // empty group text: the readable project with no issues of one group
+  select.value = 'all';
+  dom.dispatch(select, 'change');
+  await tick();
+  // a live event reads the issues again while the tab is open
+  await push(overviewData());
+  assert.strictEqual(calls.filter((c) => c === '/api/issues').length, 2, 'event reloads issues');
+  issues.projects[0].issues = [issues.projects[0].issues[1]];
+  await push(overviewData());
+  assert.ok(/no issues|nothing/i.test(dom.$('[data-panel="issues"]').textContent), 'an empty group has its text');
+});
+
+test('AC-7 / EC-10 two overlapping issue reads: an older answer arriving late does not overwrite the newer one', async () => {
+  const r = page();
+  const dom = miniDom();
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const answer = (title) => ({ projects: [{ id: 'p1', name: 'Alpha', labels: [], issues: [{ number: 5, title, url: 'https://github.com/o/r/issues/5', labels: [], group: 'now', waitsOn: [] }] }] });
+  const gates = [];
+  const fetchFn = (url) => {
+    if (url !== '/api/issues') return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+    return new Promise((resolve) => gates.push((data) => resolve({ ok: true, status: 200, json: async () => data, text: async () => '' })));
+  };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async (data) => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) }); await tick(); };
+  await push(overviewData());
+  dom.dispatch(dom.$('[data-tab="issues"]'), 'click');
+  await tick();
+  await push(overviewData());
+  assert.strictEqual(gates.length, 2, 'two issue reads are in flight');
+  gates[1](answer('Newer answer'));
+  await tick();
+  gates[0](answer('Older answer'));
+  await tick();
+  const text = dom.$('[data-panel="issues"]').textContent;
+  assert.ok(text.includes('Newer answer'), 'newer data is shown');
+  assert.ok(!text.includes('Older answer'), 'older data did not overwrite it');
+});
+
+// ---- Issues tab: row actions and the label dialog (AC-8, AC-9) ----
+// Assumed page contract: a row (<li>) per issue holds icon buttons found by accessible name (aria-label): /later/ (aria-pressed), /copy/, /edit labels/;
+// the dialog is [role="dialog"] with a <label> per repository label wrapping a checkbox, a text field labelled "New label", buttons "Save" and "Cancel".
+// A change posts {project, number, add, remove} to /api/action/issue-labels.
+function issuesFixture({ labels, issues, failWith }) {
+  const r = page();
+  const dom = miniDom();
+  const posts = [];
+  const gets = { issues: 0 };
+  const state = { failWith };
+  const data = { projects: [{ id: 'p1', name: 'Alpha', labels, issues }] };
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const fetchFn = async (url, opts = {}) => {
+    if (opts.method === 'POST') {
+      posts.push({ url, body: JSON.parse(opts.body) });
+      if (state.failWith) return { ok: false, status: 409, json: async () => ({}), text: async () => `${state.failWith}\n` };
+      return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+    }
+    if (url === '/api/issues') gets.issues += 1;
+    return { ok: true, status: 200, json: async () => (url === '/api/issues' ? JSON.parse(JSON.stringify(data)) : {}), text: async () => '' };
+  };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async () => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(overviewData()) }); await tick(); };
+  const open = async () => { await push(); dom.dispatch(dom.$('[data-tab="issues"]'), 'click'); await tick(); };
+  const row = (n) => dom.root.querySelectorAll('li').find((li) => li.textContent.includes(`#${n}`));
+  const button = (n, re) => row(n).querySelectorAll('button').find((b) => re.test(b.getAttribute('aria-label') || ''));
+  return { dom, posts, gets, state, data, push, open, row, button };
+}
+const LATER_BTN = /^(?!.*edit).*later/i;
+
+test('AC-8 row actions: later posts add or remove in the stored spelling and reads again, pressed state follows, a refusal shows in its row, copy writes the analyze command, a double click posts once', async () => {
+  const f = issuesFixture({ labels: ['Later', 'bug'], issues: [
+    { number: 5, title: 'Plain', url: 'https://github.com/o/r/issues/5', labels: ['bug'], group: 'now', waitsOn: [] },
+    { number: 6, title: 'Parked', url: 'https://github.com/o/r/issues/6', labels: ['Later'], group: 'later', waitsOn: [] },
+  ] });
+  await f.open();
+  assert.strictEqual(f.button(5, LATER_BTN).getAttribute('aria-pressed'), 'false');
+  assert.strictEqual(f.button(6, LATER_BTN).getAttribute('aria-pressed'), 'true');
+  assert.ok(f.button(5, LATER_BTN).getAttribute('title'), 'tooltip');
+  // add, double click: one post
+  const before = f.gets.issues;
+  const b5 = f.button(5, LATER_BTN);
+  f.dom.dispatch(b5, 'click');
+  f.dom.dispatch(b5, 'click');
+  await tick();
+  assert.strictEqual(f.posts.length, 1, 'a double click posts once');
+  assert.strictEqual(f.posts[0].url, '/api/action/issue-labels');
+  assert.deepStrictEqual([f.posts[0].body.project, f.posts[0].body.number, f.posts[0].body.add, f.posts[0].body.remove || []], ['p1', 5, ['later'], []]);
+  assert.ok(f.gets.issues > before, 'issues are read again after success');
+  // remove uses the stored spelling
+  f.dom.dispatch(f.button(6, LATER_BTN), 'click');
+  await tick();
+  assert.strictEqual(f.posts.length, 2);
+  assert.deepStrictEqual([f.posts[1].body.number, f.posts[1].body.add || [], f.posts[1].body.remove], [6, [], ['Later']]);
+  // pressed state follows the data read again
+  f.data.projects[0].issues[0].labels = ['bug', 'later'];
+  f.state.failWith = 'gh said no';
+  f.dom.dispatch(f.button(6, LATER_BTN), 'click');
+  await tick();
+  assert.ok(f.row(6).textContent.includes('gh said no'), 'a refusal shows in its row');
+  assert.ok(!f.row(5).textContent.includes('gh said no'), 'not in another row');
+  // copy
+  const written = [];
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async (t) => { written.push(t); } } }, configurable: true, writable: true });
+  try {
+    const copyBtn = f.button(5, /copy/i);
+    f.dom.dispatch(copyBtn, 'click');
+    await tick();
+    assert.deepStrictEqual(written, ['/tdd-flow:analyze-requirements 5']);
+    const shown = (f.button(5, /cop/i) || copyBtn);
+    assert.ok(/copied/i.test(`${shown.textContent} ${shown.getAttribute('aria-label')} ${shown.getAttribute('title')}`), 'copy is confirmed on the button');
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved); else delete globalThis.navigator;
+  }
+});
+
+test('AC-9 label dialog: ticks of every repository label, one request with only the differences and the new name, error keeps it open with its input, unchanged save, Escape and Cancel send nothing, focus returns, a live event keeps the ticks', async () => {
+  const f = issuesFixture({ labels: ['Later', 'bug', 'wip'], issues: [
+    { number: 5, title: 'Plain', url: 'https://github.com/o/r/issues/5', labels: ['bug'], group: 'now', waitsOn: [] },
+  ] });
+  await f.open();
+  const dlg = () => f.dom.$('[role="dialog"]');
+  const box = (name) => dlg().querySelectorAll('label').find((l) => l.textContent.trim() === name).querySelector('input');
+  const checked = (el) => el.checked === true || el.hasAttribute('checked');
+  const tick1 = (name) => { const el = box(name); const on = !checked(el); el.checked = on; if (on) el.setAttribute('checked', ''); else el.removeAttribute('checked'); f.dom.dispatch(el, 'change'); };
+  const nameField = () => dlg().querySelectorAll('input').find((i) => /new label/i.test(i.getAttribute('aria-label') || '') || /new label/i.test((i.parent && i.parent.textContent) || ''));
+  const press = (text) => f.dom.dispatch(dlg().querySelectorAll('button').find((b) => b.textContent.trim() === text), 'click');
+  const opener = () => f.button(5, /edit labels/i);
+  const openDialog = async () => { opener().focus(); f.dom.dispatch(opener(), 'click'); await tick(); };
+
+  await openDialog();
+  assert.deepStrictEqual(['Later', 'bug', 'wip'].map((n) => checked(box(n))), [false, true, false], 'every label, the issue own ticked');
+  press('Save');
+  await tick();
+  assert.strictEqual(f.posts.length, 0, 'nothing changed: no request');
+  // change ticks, type a new name, a live event arrives
+  tick1('wip'); tick1('bug');
+  const field = nameField();
+  field.value = 'Brand New';
+  f.dom.dispatch(field, 'input');
+  await f.push();
+  assert.ok(dlg(), 'dialog survives a live event');
+  assert.deepStrictEqual(['bug', 'wip'].map((n) => checked(box(n))), [false, true], 'ticks survive a live event');
+  assert.strictEqual(nameField().value, 'Brand New', 'typed name survives');
+  // error keeps it open
+  f.state.failWith = 'edit failed';
+  press('Save');
+  await tick();
+  assert.strictEqual(f.posts.length, 1);
+  assert.ok(dlg() && dlg().textContent.includes('edit failed'), 'error shown in the open dialog');
+  assert.deepStrictEqual(['bug', 'wip'].map((n) => checked(box(n))), [false, true], 'ticks kept after an error');
+  assert.strictEqual(nameField().value, 'Brand New', 'name kept after an error');
+  // success: only differences, closes, reads again, focus back
+  f.state.failWith = '';
+  const before = f.gets.issues;
+  press('Save');
+  await tick();
+  const body = f.posts[1].body;
+  assert.deepStrictEqual([body.project, body.number, [...body.add].sort(), body.remove], ['p1', 5, ['Brand New', 'wip'], ['bug']]);
+  assert.ok(!dlg(), 'dialog closed on success');
+  assert.ok(f.gets.issues > before, 'issues read again');
+  assert.strictEqual(f.dom.active, opener(), 'focus on the opening button');
+  // Escape and Cancel: nothing sent, focus back
+  await openDialog();
+  tick1('wip');
+  f.dom.dispatch(dlg(), 'keydown', { key: 'Escape' });
+  await tick();
+  assert.ok(!dlg(), 'Escape closes');
+  assert.strictEqual(f.dom.active, opener(), 'focus back after Escape');
+  await openDialog();
+  tick1('wip');
+  press('Cancel');
+  await tick();
+  assert.ok(!dlg(), 'Cancel closes');
+  assert.strictEqual(f.dom.active, opener(), 'focus back after Cancel');
+  assert.strictEqual(f.posts.length, 2, 'Escape and Cancel sent nothing');
 });

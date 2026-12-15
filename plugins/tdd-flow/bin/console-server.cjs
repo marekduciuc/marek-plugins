@@ -36,6 +36,15 @@ const ACTIONS = {
     if (!QUEUE_MOVES.includes(b.action)) return 'invalid action';
     return { action: b.action, slug: b.slug };
   },
+  'issue-labels': (b) => {
+    if (!Number.isInteger(b.number) || b.number < 1) return 'invalid number';
+    const list = (v) => v === undefined || (Array.isArray(v) && v.every((x) => typeof x === 'string' && x.trim()));
+    if (!list(b.add) || !list(b.remove)) return 'invalid labels';
+    const add = b.add || [];
+    const remove = b.remove || [];
+    if (!add.length && !remove.length) return 'nothing to change';
+    return { number: b.number, add, remove };
+  },
   merge: (b) => {
     if (b.confirm !== true) return 'confirm must be true';
     if (b.kind !== 'feature' && b.kind !== 'spec') return 'invalid kind';
@@ -108,6 +117,10 @@ function startServer({ port = 0 } = {}) {
       return overview.read().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
         (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
     }
+    if (req.method === 'GET' && url.pathname === '/api/issues') {
+      return overview.issues().then((body) => send(res, 200, 'application/json; charset=utf-8', JSON.stringify(body) + '\n'),
+        (e) => send(res, 500, 'text/plain; charset=utf-8', `${e.message}\n`));
+    }
     if (req.method === 'GET' && url.pathname === '/api/events') {
       res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive' });
       res.write(': connected\n\n');
@@ -145,7 +158,7 @@ function startServer({ port = 0 } = {}) {
         if (typeof got.body.project !== 'string' || !got.body.project) return text(res, 400, 'missing project\n');
         const input = build(got.body);
         if (typeof input === 'string') return text(res, 400, `${input}\n`);
-        const { status, body } = action[1] === 'merge'
+        const { status, body } = action[1] === 'issue-labels' ? await overview.issueLabels(got.body.project, input) : action[1] === 'merge'
           ? await (input.kind === 'spec' ? overview.action(got.body.project, 'merge-spec', { slug: input.slug }) : overview.startMerge(got.body.project, input.slug))
           : await overview.action(got.body.project, action[1] === 'queue' ? 'queue-order' : action[1], input);
         return typeof body === 'string' ? text(res, status, body) : send(res, status, 'application/json; charset=utf-8', JSON.stringify(body) + '\n');

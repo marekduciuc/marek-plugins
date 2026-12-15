@@ -2009,7 +2009,7 @@ function pipeline() {
   const plan = startPlan({});
   const { sel, prs } = plan;
   const merged = new Set(plan.merged);
-  const queue = queueEntries(plan);
+  const queue = queueEntries(plan).map((x) => ({ ...x, ...specIssue(sel.entry(x.slug).specText) }));
   const skipped = plan.skipped.filter((x) => sel.entry(x.slug).status === 'approved');
   const openPr = (branch) => prs.find((p) => p.headRefName === branch && p.state === 'OPEN');
   const awaiting = [];
@@ -2023,7 +2023,7 @@ function pipeline() {
     if (!specPr && parsed.status !== 'draft') continue;
     awaiting.push({
       slug, title: specTitle(spec), kind: specPr ? 'spec-pr' : 'draft', tasks: parseTasks(tasks).length, dependsOn: parsed.dependsOn || [],
-      openQuestions: openQuestionCount(spec), prNumber: specPr ? specPr.number : null, prUrl: specPr ? specPr.url : '', checks: specPr ? checksWord(specPr.number) : '',
+      openQuestions: openQuestionCount(spec), prNumber: specPr ? specPr.number : null, prUrl: specPr ? specPr.url : '', checks: specPr ? checksWord(specPr.number) : '', ...specIssue(spec),
     });
   }
   const openPrs = sel.all.map((slug) => ({ slug, pr: openPr(`feature/${slug}`) })).filter((x) => x.pr).map((x) => ({ slug: x.slug, prNumber: x.pr.number, prUrl: x.pr.url }));
@@ -2618,7 +2618,8 @@ function runReport(inp) {
 
 // ---------- answer-decision: apply the user's answer to a blocked spec and start it again ----------
 const SESSION_NAME = /^[a-z0-9][a-z0-9-]*$/;
-const ASSUMPTION = /\s+-\s+\*?assumption if unanswered:?\*?:?/i;
+// ` - assumption if unanswered: ...`; without the dash only in emphasis (`? *Assumption if unanswered:* ...`), so plain prose is never cut.
+const ASSUMPTION = /\s+-\s+\*?assumption if unanswered:?\*?:?|\s+\*assumption if unanswered(?::\*|\*:)/i;
 const ddMMyyyy = (d = new Date()) => `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`;
 
 /**
@@ -3210,7 +3211,7 @@ function boardRows(slugs, queued, root, sessions) {
     // Every task ticked while the session still runs: implement-spec is in its simplify / review / PR steps.
     const current = !p ? '' : p.open || (st.status === 'running' ? 'simplify / review / PR' : '');
     const row = { slug, status: st.status, done: p ? p.done : null, total: p ? p.total : null, current,
-      prUrl: st.prUrl || '', details: st.details || '', attach: st.attach || '', conflicts: withWhom[slug] || [], ...(st.waiting ? { waiting: st.waiting } : {}), ...(st.decision ? { decision: st.decision } : {}) };
+      prUrl: st.prUrl || '', details: st.details || '', attach: st.attach || '', conflicts: withWhom[slug] || [], ...(st.waiting ? { waiting: st.waiting, waitingDetail: st.waitingDetail || '' } : {}), ...(st.decision ? { decision: st.decision } : {}) };
     return { row, progress: p, base };
   });
 }
@@ -3240,14 +3241,19 @@ function status(inp) {
     const phase = !own ? '' : state.phase === 'REVIEW' ? 'review' : PHASES.includes(state.phase) && state.phase !== 'IDLE' ? state.phase
       : state.phase === 'IDLE' && row.status === 'running' && progress && progress.open ? 'review' : '';
     const spec = featureFile(row.slug, 'spec.md', root, base) || '';
-    const source = spec ? parseSpec(spec).source : '';
     const s = runSession(sessions, run, wt);
-    const issueUrl = /^https?:\/\/\S+$/.test(source) ? source : '';
-    return { ...row, task: own && state.task ? String(state.task) : '', phase, issueUrl,
+    return { ...row, task: own && state.task ? String(state.task) : '', phase, ...specIssue(spec),
       title: spec ? specTitle(spec) : '', session: s ? s.name || s.id || '' : '', sessionState: s ? s.state || s.status || '' : '', at: run.at || '',
-      position: progress ? progress.position : null, issueNumber: urlNumber(issueUrl, 'issues'), prNumber: urlNumber(row.prUrl, 'pull') };
+      position: progress ? progress.position : null, prNumber: urlNumber(row.prUrl, 'pull') };
   });
   return { rows, paneSeen };
+}
+
+/** {issueUrl, issueNumber} of a spec text: its Source when that is a URL, else the first issue URL the Source names (the epic of a prompt). */
+function specIssue(spec) {
+  const source = spec ? parseSpec(spec).source || '' : '';
+  const issueUrl = /^https?:\/\/\S+$/.test(source) ? source : (source.match(/https?:\/\/[^\s()]+\/issues\/\d+/) || [''])[0];
+  return { issueUrl, issueNumber: urlNumber(issueUrl, 'issues') };
 }
 
 /** The number after `/<part>/` of a GitHub URL (`/issues/25`, `/pull/24`); null when the URL has none. */
@@ -5019,7 +5025,7 @@ function consoleSpec(slug, root) {
   const pr = urlNumber(row.prUrl, 'pull');
   const analysis = readJSON(path.join(analysisDir(), `${slug}.json`)) || { runs: [] };
   return {
-    slug, title: spec ? specTitle(spec) : '',
+    slug, title: spec ? specTitle(spec) : '', ...specIssue(spec),
     openQuestions: spec ? parseOpenQuestions(spec) : [],
     resolvedQuestions: spec ? parseDecisions(spec).decisions : [],
     tasks: tasksMd ? parseTasks(tasksMd) : [],
@@ -5029,6 +5035,110 @@ function consoleSpec(slug, root) {
     findings: reviewSections(featureFile(slug, 'review.md', root, base)),
     attach: row.attach,
   };
+}
+
+// ---------- GitHub issues of the console: which can be analyzed now ----------
+const LATER_LABEL = 'later';
+const sameLabel = (a, b) => a.toLowerCase() === b.toLowerCase();
+const labelNames = () => JSON.parse(ghOk('gh label list', 'label', 'list', '--limit', '1000', '--json', 'name').out || '[]').map((l) => l.name);
+
+/** What an issue body says it depends on: the text after "Depends on" up to the end of the sentence or the next bold field, or the lines of a "## Depends on" section. Table rows and bracketed text do not count. */
+function issueDependsText(body) {
+  const out = [];
+  let inSection = false;
+  for (const line of String(body || '').split(/\r?\n/)) {
+    const heading = line.match(/^#+\s+(.*)$/);
+    if (heading) { inSection = /^depends on\b/i.test(heading[1]); continue; }
+    if (/^\s*\|/.test(line)) continue;
+    const m = line.match(/\bdepends on\b[:*\s]*(.*)$/i);
+    const text = inSection ? line : m && m[1];
+    if (text != null) out.push(text.split('**')[0].split(/\.(?:\s|$)/)[0].replace(/\([^)]*\)/g, ' '));
+  }
+  return out.join('\n');
+}
+
+/**
+ * Open GitHub issues without a spec, for the console. Output: {issues: [{number, title, url, labels, group, waitsOn}], labels: [name]}.
+ * Epics, the roadmap and issues a spec covers (its Source, or a `#<n>` in the title of a spec whose Source names no single issue) are left out.
+ */
+function issuesWithoutSpec() {
+  if (tracker() !== 'github') throw new Error('issues are read from GitHub only, and origin is not on GitHub');
+  const open = JSON.parse(ghOk('gh issue list', 'issue', 'list', '--state', 'open', '--limit', '1000', '--json', 'number,title,url,labels,body').out || '[]');
+  const { sel, stateOf } = startPlan({});
+  const byNumber = new Map(open.map((i) => [i.number, i]));
+  const isEpic = (i) => /^(epic|roadmap)\b/i.test(i.title) || /^## Children\b/m.test(i.body || '');
+  const isMerged = (slug) => stateOf(slug).kind === 'merged';
+  const covered = new Set();
+  const specsOf = new Map(); // issue number -> slugs whose Source it is
+  const sourceUrl = new Map(); // slug -> url of its Source issue
+  for (const slug of sel.all) {
+    const text = sel.entry(slug).specText;
+    const issue = specIssue(text);
+    sourceUrl.set(slug, issue.issueUrl);
+    const own = byNumber.get(issue.issueNumber);
+    if (issue.issueNumber && !(own && isEpic(own))) {
+      covered.add(issue.issueNumber);
+      specsOf.set(issue.issueNumber, [...(specsOf.get(issue.issueNumber) || []), slug]);
+    } else for (const m of specTitle(text).matchAll(/#(\d+)(?!\w)/g)) covered.add(Number(m[1]));
+  }
+  // The dependencies of a body that are not done: an open issue whose spec (if any) is not merged, a spec that is not merged.
+  const waits = (body, self) => {
+    const text = issueDependsText(body);
+    const numbers = [...new Set([...text.matchAll(/#(\d+)(?!\w)/g)].map((m) => Number(m[1])))]
+      .filter((n) => n !== self && byNumber.has(n) && !(specsOf.has(n) && specsOf.get(n).every(isMerged)));
+    const words = new Set(text.split(/[^\w.-]+/).map((w) => w.replace(/\.+$/, '')));
+    return [...numbers.map((n) => ({ ref: `#${n}`, url: byNumber.get(n).url })),
+      ...sel.all.filter((slug) => words.has(slug) && !isMerged(slug)).map((slug) => ({ ref: slug, url: sourceUrl.get(slug) }))];
+  };
+  const issues = open.filter((i) => !isEpic(i) && !covered.has(i.number)).sort((a, b) => a.number - b.number).map((i) => {
+    const labels = i.labels.map((l) => l.name);
+    const waitsOn = waits(i.body, i.number);
+    return { number: i.number, title: i.title, url: i.url, labels, group: waitsOn.length || labels.some((l) => sameLabel(l, LATER_LABEL)) ? 'later' : 'now', waitsOn };
+  });
+  return { issues, labels: labelNames() };
+}
+
+/** The label names of an `issue-labels` input: trimmed, 1-50 characters, no leading dash, no comma, quote or control character. */
+function labelInput(list, field) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new Error(`${field} must be a list of label names`);
+  return list.map((name) => {
+    const n = typeof name === 'string' ? name.trim() : '';
+    if (!n || n.length > 50 || n.startsWith('-') || /[,"\u0000-\u001f]/.test(n)) throw new Error(`invalid label name ${JSON.stringify(name)}`);
+    return n;
+  });
+}
+
+/** Changes the labels of one issue: missing labels are created first (a failed create is checked against a second read), one `gh issue edit` sets all. Input: {number, add, remove}. Output: {number, added, removed, created}. */
+function issueLabels(inp) {
+  const number = inp.number;
+  if (!Number.isInteger(number) || number < 1) throw new Error('number must be a positive integer');
+  const add = labelInput(inp.add, 'add');
+  const remove = labelInput(inp.remove, 'remove');
+  if (!add.length && !remove.length) throw new Error('give at least one label to add or remove');
+  let stored = labelNames();
+  const find = (name) => stored.find((s) => sameLabel(s, name));
+  const created = [];
+  const added = [];
+  for (const name of add) {
+    let label = find(name);
+    if (!label) {
+      const r = gh('label', 'create', name);
+      if (r.code === 0) { created.push(name); label = name; }
+      else {
+        stored = labelNames();
+        label = find(name);
+        if (!label) throw new Error(ghError('gh label create', r));
+      }
+    }
+    if (!added.includes(label)) added.push(label);
+  }
+  const removed = [...new Set(remove.map((name) => find(name) || name))];
+  const args = ['issue', 'edit', String(number)];
+  for (const l of added) args.push('--add-label', l);
+  for (const l of removed) args.push('--remove-label', l);
+  ghOk('gh issue edit', ...args);
+  return { number, added, removed, created };
 }
 
 /** Read-only views for the console (one project per call): paths, checks, spec, timing. */
@@ -5044,7 +5154,7 @@ function consoleRead(inp) {
 }
 
 const COMMANDS = {
-  'console-read': consoleRead, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'console-read': consoleRead, issues: issuesWithoutSpec, 'issue-labels': issueLabels, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };

@@ -18,9 +18,12 @@ export type StatusRow = {
   conflicts?: string[]
   /** Why a stalled session waits, when a hook saw it: permission, question, idle, limit, error or ended. */
   waiting?: string
+  /** What it waits for, e.g. the command that needs permission. */
+  waitingDetail?: string
   decision?: Decision
   task: string
   phase: string
+  /** The Source of the spec when it is a URL, else the first issue URL it names; empty when there is none. */
   issueUrl: string
   title: string
   session: string

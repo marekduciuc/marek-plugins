@@ -52,7 +52,7 @@ const exec = (file, args, options, input, ctx) => new Promise((resolve) => {
 
 /** Runs `tdd-flow <command>` with JSON on stdin in cwd; resolves {ok, result} or {ok: false, error: <first line>}. */
 function callCli(cwd, command, input, ctx) {
-  const gh = command === 'pipeline' || (command === 'console-read' && input.view === 'checks');
+  const gh = command === 'pipeline' || command === 'issues' || (command === 'console-read' && input.view === 'checks');
   return schedule(gh, ctx, () => runCli(cwd, command, input, ctx));
 }
 
@@ -109,6 +109,21 @@ async function readPipeline(main, ctx) {
 function createOverview({ registryFile }) {
   let entries = [];
   const ghCache = new Map(); // main -> {at, value}
+  const issuesCache = new Map(); // main -> {at, value, promise}; read lazily, dropped only by an issue-labels change
+
+  const issuesFor = (main) => {
+    const cached = issuesCache.get(main);
+    if (cached && cached.promise) return cached.promise;
+    if (cached && Date.now() - cached.at < ghRefreshMs()) return Promise.resolve(cached.value);
+    const entry = { at: 0, value: null, promise: null };
+    entry.promise = callCli(main, 'issues', {}).then((r) => {
+      const value = r.ok ? { issues: r.result.issues, labels: r.result.labels } : { reason: r.error };
+      if (issuesCache.get(main) === entry) { entry.value = value; entry.at = Date.now(); entry.promise = null; }
+      return value;
+    });
+    issuesCache.set(main, entry);
+    return entry.promise;
+  };
 
   const ghFor = (main, ctx) => {
     const cached = ghCache.get(main);
@@ -329,6 +344,27 @@ function createOverview({ registryFile }) {
       try { r = await runCli(project.main, command, input, null); } finally { runningActions.delete(key); }
       ghCache.delete(project.main);
       touch(project.main);
+      if (r.ok) return { status: 200, body: r.result };
+      return { status: r.timedOut ? 504 : 409, body: `${r.error}\n` };
+    },
+    /** Issues and labels of every project: {projects: [{id, name, issues, labels} | {id, name, reason}]}, cached per project for the gh refresh time. */
+    async issues() {
+      const projects = await Promise.all((await resolved()).map(async (p) => {
+        if (p.reason) return { id: p.id, name: p.name, reason: p.reason };
+        return { id: p.id, name: p.name, ...(await issuesFor(p.main)) };
+      }));
+      return { projects };
+    },
+    /** Changes the labels of one issue: {status, body}; 404 for an unknown project, 409 for a CLI error or while the issue is being changed. Drops only the issues cache. */
+    async issueLabels(id, input) {
+      const project = (await resolved()).find((p) => p.id === id && !p.reason);
+      if (!project) return { status: 404, body: 'not found\n' };
+      const key = `${project.main}\0issue#${input.number}`;
+      if (runningActions.has(key)) return { status: 409, body: 'action in progress\n' };
+      runningActions.add(key);
+      let r;
+      try { r = await runCli(project.main, 'issue-labels', input, null); } finally { runningActions.delete(key); }
+      issuesCache.delete(project.main);
       if (r.ok) return { status: 200, body: r.result };
       return { status: r.timedOut ? 504 : 409, body: `${r.error}\n` };
     },

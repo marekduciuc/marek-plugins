@@ -661,15 +661,37 @@ function pipelineGh(prs, checks = []) {
 }
 const pipeline = (dir, prs = [], sessions = [], checks = []) => run(dir, 'pipeline', {}, { ...pipelineGh(prs, checks), ...fakeClaude(sessions) });
 
+const NO_ISSUE = { issueUrl: '', issueNumber: null };
+test('pipeline gives queued specs and drafts the issue of their Source: its URL, or the first issue URL a prompt names', () => {
+  const { dir, write, read, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none', status: 'draft' } });
+  const source = (slug, text) => write(`.tdd-flow/features/${slug}/spec.md`, read(`.tdd-flow/features/${slug}/spec.md`).replace('- Slug:', `- Source: ${text}\n- Slug:`));
+  source('a', 'https://github.com/o/r/issues/12');
+  source('b', 'prompt (epic: https://github.com/o/r/issues/35, read via gh)');
+  source('c', 'https://dev.azure.com/o/p/_workitems/edit/25');
+  g('commit', '-qam', 'sources');
+  const r = pipeline(dir).result;
+  assert.deepStrictEqual(r.queue.map((x) => [x.slug, x.issueUrl, x.issueNumber]), [['a', 'https://github.com/o/r/issues/12', 12], ['b', 'https://github.com/o/r/issues/35', 35]]);
+  assert.deepStrictEqual(r.awaiting.map((x) => [x.slug, x.issueUrl, x.issueNumber]), [['c', 'https://dev.azure.com/o/p/_workitems/edit/25', null]]);
+});
+
+test('console-read spec splits an assumption without a dash only when it is emphasised, and carries the issue', () => {
+  const { dir, write, g } = queueRepo({ c: { depends: 'none', status: 'draft' } });
+  write('.tdd-flow/features/c/spec.md', '# Spec c\n\n- Source: https://github.com/o/r/issues/9\n- Slug: c\n- Status: draft\n\n## Open questions\n\n- Q-1 [user] Which one? *Assumption if unanswered:* the first\n- Q-2 [user] Keep the assumption if unanswered: or drop it?\n');
+  g('commit', '-qam', 'questions');
+  const spec = run(dir, 'console-read', { view: 'spec', slug: 'c' }, fakeClaude([])).result;
+  assert.deepStrictEqual(spec.openQuestions.map((q) => [q.id, q.question, q.assumption]), [['Q-1', 'Which one?', 'the first'], ['Q-2', 'Keep the assumption if unanswered: or drop it?', '']]);
+  assert.deepStrictEqual([spec.issueUrl, spec.issueNumber], ['https://github.com/o/r/issues/9', 9]);
+});
+
 test('pipeline puts approved specs that have not started into waves by Depends on', () => {
   const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: { depends: 'b' }, d: { depends: 'none' }, e: {} });
   const r = pipeline(dir);
   assert.strictEqual(r.ok, true, r.error);
   assert.deepStrictEqual(r.result.queue, [
-    { slug: 'a', title: 'Spec a', wave: 1, why: '' },
-    { slug: 'd', title: 'Spec d', wave: 1, why: '' },
-    { slug: 'b', title: 'Spec b', wave: 2, why: 'depends on a (not started)' },
-    { slug: 'c', title: 'Spec c', wave: 3, why: 'depends on b (not started)' },
+    { slug: 'a', title: 'Spec a', wave: 1, why: '', ...NO_ISSUE },
+    { slug: 'd', title: 'Spec d', wave: 1, why: '', ...NO_ISSUE },
+    { slug: 'b', title: 'Spec b', wave: 2, why: 'depends on a (not started)', ...NO_ISSUE },
+    { slug: 'c', title: 'Spec c', wave: 3, why: 'depends on b (not started)', ...NO_ISSUE },
   ]);
   assert.deepStrictEqual(r.result.skipped, [{ slug: 'e', why: 'no Depends on field' }]);
   assert.deepStrictEqual(r.result.awaiting, []);
@@ -703,8 +725,8 @@ test('pipeline lists drafts awaiting approval with tasks, dependencies and open 
   write('.tdd-flow/features/c/spec.md', '# Spec c\n\n- Status: draft\n- Depends on: none\n\n## Open questions\n\n- Q-1 [user] Which one? - *assumption if unanswered:* x\n- Q-2 [tech] Name? - *assumption if unanswered:* y\n\n## Resolved questions\n\n- Q-3 Old - **Answer:** z\n');
   const r = pipeline(dir).result;
   assert.deepStrictEqual(r.awaiting, [
-    { slug: 'b', title: 'Spec b', kind: 'draft', tasks: 2, dependsOn: ['a'], openQuestions: 0, prNumber: null, prUrl: '', checks: '' },
-    { slug: 'c', title: 'Spec c', kind: 'draft', tasks: 0, dependsOn: [], openQuestions: 2, prNumber: null, prUrl: '', checks: '' },
+    { slug: 'b', title: 'Spec b', kind: 'draft', tasks: 2, dependsOn: ['a'], openQuestions: 0, prNumber: null, prUrl: '', checks: '', ...NO_ISSUE },
+    { slug: 'c', title: 'Spec c', kind: 'draft', tasks: 0, dependsOn: [], openQuestions: 2, prNumber: null, prUrl: '', checks: '', ...NO_ISSUE },
   ]);
   // A draft is not in the queue and not among the skipped specs.
   assert.deepStrictEqual(r.queue.map((x) => x.slug), ['a']);
@@ -715,7 +737,7 @@ test('pipeline shows a draft with an open spec PR as spec-pr with its checks', (
   const { dir } = queueRepo({ b: { depends: 'none', status: 'draft' } });
   const specPr = { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/b' };
   const green = pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'pass' }]).result.awaiting;
-  assert.deepStrictEqual(green, [{ slug: 'b', title: 'Spec b', kind: 'spec-pr', tasks: 1, dependsOn: [], openQuestions: 0, prNumber: 12, prUrl: 'https://example.test/pr/12', checks: 'pass' }]);
+  assert.deepStrictEqual(green, [{ slug: 'b', title: 'Spec b', kind: 'spec-pr', tasks: 1, dependsOn: [], openQuestions: 0, prNumber: 12, prUrl: 'https://example.test/pr/12', checks: 'pass', ...NO_ISSUE }]);
   assert.strictEqual(pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'pass' }, { name: 'e2e', bucket: 'pending' }]).result.awaiting[0].checks, 'pending');
   assert.strictEqual(pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'fail' }]).result.awaiting[0].checks, 'fail');
   assert.strictEqual(pipeline(dir, [specPr], [], []).result.awaiting[0].checks, 'none');
@@ -3377,7 +3399,7 @@ test('board shows the reason a stalled session waits, from its own session and n
   const hook = (fields) => runStateHook.record({ cwd: w.wt, session_id: 's-1abc-uuid', ...fields });
   assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting], ['stalled', 'session is blocked without a report', undefined]);
   hook({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
-  assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting], ['stalled', 'needs permission: Bash(npm ci)', 'permission']);
+  assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting, row(idle).waitingDetail], ['stalled', 'needs permission: Bash(npm ci)', 'permission', 'Bash(npm ci)']);
   assert.match(run(w.dir, 'board', { slugs: ['12-csv'] }, fakeClaude(idle)).result.table, /\| 12-csv \| stalled \| 0\/3 · T-1 Docker compose \| needs permission: Bash\(npm ci\) · `claude attach s-1abc` \|/);
   // A working session is running whatever the note says; a gone session is not explained by a permission note.
   assert.deepStrictEqual([row([{ ...idle[0], state: 'working' }]).status, row([{ ...idle[0], state: 'working' }]).waiting], ['running', undefined]);
@@ -5679,7 +5701,7 @@ test('AC-13 GET /api/events pushes one overview event per changed project payloa
   const home = tmpHome();
   writeRegistry(home, [A.main, B.main]);
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
-  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '5000', TDD_FLOW_CONSOLE_HEARTBEAT_MS: '300', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home));
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '60000', TDD_FLOW_CONSOLE_HEARTBEAT_MS: '300', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home));
   try {
     const ev = await openEvents(c);
     assert.strictEqual(ev.status, 200);
@@ -5691,19 +5713,20 @@ test('AC-13 GET /api/events pushes one overview event per changed project payloa
     assert.ok(readLog(log).some((l) => l.includes('|pr list')), 'gh refreshed while a client is connected');
     assert.ok(ev.comments.length >= 2, 'heartbeat comments');
     assert.strictEqual(ev.events.length, 1, 'same payload sends no event');
-    // A run file change in one project: an event within 2.5 s (poll is 5 s, so the watch did it).
+    // The queue follows a run change with the next gh read, in an event of its own: wait for the content, not for a count.
+    const paths = (e) => e.projects.map((p) => p.path);
+    const shows = (list) => ev.until((s) => JSON.stringify(paths(s.events[s.events.length - 1])) === JSON.stringify(list), 8000);
+    // A run file change in one project: an event long before the poll (60 s).
     assert.strictEqual(run(A.dir, 'run-report', { slug: 'a', status: 'blocked', details: 'watch me' }).ok, true);
-    assert.ok(await ev.until((s) => s.events.length === 2, 2500), 'event after the run file change');
+    assert.ok(await ev.until((s) => s.events.length >= 2, 8000), 'event after the run file change');
     const rowA = (e) => e.projects.find((p) => p.path === A.main).rows.find((r) => r.slug === 'a');
     assert.strictEqual(rowA(ev.events[1]).status, 'blocked');
     // Registry add: the new project shows up without a restart.
     writeRegistry(home, [A.main, B.main, C.main]);
-    assert.ok(await ev.until((s) => s.events.length === 3, 2500), 'event after a registry add');
-    assert.deepStrictEqual(ev.events[2].projects.map((p) => p.path), [A.main, B.main, C.main]);
+    assert.ok(await shows([A.main, B.main, C.main]), 'event after a registry add');
     // Registry remove.
     writeRegistry(home, [B.main, C.main]);
-    assert.ok(await ev.until((s) => s.events.length === 4, 2500), 'event after a registry remove');
-    assert.deepStrictEqual(ev.events[3].projects.map((p) => p.path), [B.main, C.main]);
+    assert.ok(await shows([B.main, C.main]), 'event after a registry remove');
     // Last client closed: no gh call afterwards.
     ev.close();
     await sleep(300);
@@ -6481,6 +6504,243 @@ test('AC-9 a finished queue-order action (success or CLI error) drops the gh cac
     assert.strictEqual((await post(A.main, { slug: 'a', action: 'top' })).status, 200);
     assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
     assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [3, 1]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** Fake gh for `issues`: open issues, repository labels and PRs; logs every call. */
+function issuesGh(log, { issues = [], labels = [], prs = [] } = {}) {
+  return { TDD_FLOW_GH_BIN: fakeBin('gh', `printf '%s\\n' "$*" >> '${log}'
+case "$1 $2" in
+  "issue list") cat <<'J'\n${JSON.stringify(issues)}\nJ\n;;
+  "label list") echo '${JSON.stringify(labels.map((name) => ({ name })))}' ;;
+  "pr list") echo '${JSON.stringify(prs)}' ;;
+  *) echo "unexpected: gh $*" >&2; exit 1 ;;
+esac`), ...fakeClaude([]) };
+}
+const issuesLog = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gh-log-')), 'gh.log');
+const ghIssue = (number, body = '', labels = [], title = `Issue ${number}`) => ({ number, title, url: `https://github.com/o/r/issues/${number}`, labels: labels.map((name) => ({ name })), body });
+const issueUrl = (n) => `https://github.com/o/r/issues/${n}`;
+/** A queue repo on GitHub whose specs have the given Source and title: {slug: [source, title]}. */
+function issuesRepo(sources) {
+  const r = queueRepo(Object.fromEntries(Object.keys(sources).map((s) => [s, { depends: 'none' }])));
+  r.g('remote', 'add', 'origin', 'https://github.com/o/r.git');
+  for (const [slug, [source, title]] of Object.entries(sources)) {
+    r.write(`.tdd-flow/features/${slug}/spec.md`, r.read(`.tdd-flow/features/${slug}/spec.md`).replace(/^# .*/, `# ${title}`).replace('- Slug:', `- Source: ${source}\n- Slug:`));
+  }
+  r.g('commit', '-qam', 'sources');
+  return r;
+}
+
+test('AC-1 issues lists open issues without a spec, in ascending number, with the repository labels, and reads only', () => {
+  const { dir } = issuesRepo({ a: [issueUrl(10), 'A'], followups: ['prompt', 'Fixes from #12 and #13'] });
+  const issues = [ghIssue(30, '', ['bug']), ghIssue(1, '## Children\n| #2 |', [], 'Web'), ghIssue(2, '', [], 'EPIC: Backend'), ghIssue(3, '', [], 'Roadmap 2026'),
+    ghIssue(10), ghIssue(12), ghIssue(13), ghIssue(20), ghIssue(4, '', [], 'epic web')];
+  const log = issuesLog();
+  const r = run(dir, 'issues', {}, issuesGh(log, { issues, labels: ['bug', 'Later'] }));
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.issues, [
+    { number: 20, title: 'Issue 20', url: issueUrl(20), labels: [], group: 'now', waitsOn: [] },
+    { number: 30, title: 'Issue 30', url: issueUrl(30), labels: ['bug'], group: 'now', waitsOn: [] },
+  ]);
+  assert.deepStrictEqual(r.result.labels, ['bug', 'Later']);
+  assert.ok(!readLog(log).some((l) => /^(issue (edit|create|comment|close)|label (create|edit|delete))/.test(l)), 'reads only');
+});
+
+test('AC-2 issues takes as dependencies exactly the references after Depends on, inline, in a sentence or in a section', () => {
+  const { dir } = issuesRepo({ a: [issueUrl(10), 'A'] });
+  const issues = [ghIssue(1, '## Children\n#21', [], 'Web'), ghIssue(20), ghIssue(31), ghIssue(60),
+    ghIssue(21, '**Epic:** #1 · **Depends on:** #20 (16a) · **Blocks:** #60. See #31.'),
+    ghIssue(22, 'Depends on #20 and a. Also #31.'),
+    ghIssue(23, '## Depends on\n\n- #20\n- a\n\n## Scope\n#31'),
+    ghIssue(24, '| D1 | depends on #20 |'),
+    ghIssue(25, 'Depends on #25 and #20.')];
+  const r = run(dir, 'issues', {}, issuesGh(issuesLog(), { issues }));
+  assert.strictEqual(r.ok, true, r.error);
+  const refs = Object.fromEntries(r.result.issues.map((i) => [i.number, i.waitsOn.map((w) => w.ref)]));
+  assert.deepStrictEqual(refs, { 20: [], 21: ['#20'], 22: ['#20', 'a'], 23: ['#20', 'a'], 24: [], 25: ['#20'], 31: [], 60: [] });
+});
+
+test('AC-3 issues puts issues with an undone dependency or the label later in later, listing only the undone dependencies', () => {
+  const { dir } = issuesRepo({ a: [issueUrl(10), 'A'], done: [issueUrl(11), 'Done'], b: ['prompt', 'B'] });
+  const issues = [ghIssue(10), ghIssue(11), ghIssue(20),
+    ghIssue(30, 'Depends on #98.'), ghIssue(31, 'Depends on done.'), ghIssue(32, 'Depends on #20, #98, a, done.'),
+    ghIssue(33, '', ['LATER']), ghIssue(34, '', ['later']), ghIssue(35, '', ['Later', 'bug']),
+    ghIssue(36, 'Depends on b.'), ghIssue(37, 'Depends on #11.'), ghIssue(38, 'Depends on #10.')];
+  const r = run(dir, 'issues', {}, issuesGh(issuesLog(), { issues, prs: [pr('done', 'MERGED', 4)] }));
+  assert.strictEqual(r.ok, true, r.error);
+  const by = Object.fromEntries(r.result.issues.map((i) => [i.number, [i.group, i.waitsOn]]));
+  assert.deepStrictEqual(by, {
+    20: ['now', []], 30: ['now', []], 31: ['now', []],
+    32: ['later', [{ ref: '#20', url: issueUrl(20) }, { ref: 'a', url: issueUrl(10) }]],
+    33: ['later', []], 34: ['later', []], 35: ['later', []],
+    36: ['later', [{ ref: 'b', url: '' }]], 37: ['now', []], 38: ['later', [{ ref: '#10', url: issueUrl(10) }]],
+  });
+});
+
+/** Fake `gh` for issue-labels: `label list` prints `first`, then `later` (after a failed create); `label create` succeeds or fails; every call is logged. */
+function labelsGh(log, { first, later = first, createFails = false }) {
+  const n = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gh-n-')), 'n');
+  const names = (l) => JSON.stringify(l.map((name) => ({ name })));
+  return { TDD_FLOW_GH_BIN: fakeBin('gh', `printf '%s\\n' "$*" >> '${log}'
+case "$1 $2" in
+  "label list") echo x >> '${n}'; if [ "$(wc -l < '${n}')" -gt 1 ]; then echo '${names(later)}'; else echo '${names(first)}'; fi ;;
+  "label create") ${createFails ? 'echo "gh: could not create" >&2; exit 1' : 'exit 0'} ;;
+  "issue edit") exit 0 ;;
+  *) echo "unexpected: gh $*" >&2; exit 1 ;;
+esac`) };
+}
+
+test('AC-4 issue-labels creates a missing label, uses the stored spelling, edits once, and never edits or calls gh on a failure', () => {
+  const { dir } = repo();
+  const lines = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []);
+  const calls = (log, sub) => lines(log).filter((l) => l.startsWith(sub));
+
+  // happy path: "Brand New" is created, "bug" is used as stored ("Bug"), one edit sets everything
+  let log = issuesLog();
+  let r = run(dir, 'issue-labels', { number: 7, add: ['Brand New', 'bug'], remove: ['old'] }, labelsGh(log, { first: ['Bug', 'old'] }));
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result, { number: 7, added: ['Brand New', 'Bug'], removed: ['old'], created: ['Brand New'] });
+  assert.strictEqual(calls(log, 'label create').length, 1);
+  assert.match(calls(log, 'label create')[0], /Brand New/);
+  assert.strictEqual(calls(log, 'issue edit').length, 1);
+  assert.ok(lines(log).findIndex((l) => l.startsWith('label create')) < lines(log).findIndex((l) => l.startsWith('issue edit')));
+
+  // the create fails but the second read finds the label (other letter case): used as stored, not created, issue edited
+  log = issuesLog();
+  r = run(dir, 'issue-labels', { number: 7, add: ['fresh'], remove: [] }, labelsGh(log, { first: [], later: ['Fresh'], createFails: true }));
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result, { number: 7, added: ['Fresh'], removed: [], created: [] });
+  assert.strictEqual(calls(log, 'issue edit').length, 1);
+
+  // the create fails and the label is still missing: gh's error, no edit
+  log = issuesLog();
+  r = run(dir, 'issue-labels', { number: 7, add: ['fresh'], remove: [] }, labelsGh(log, { first: [], createFails: true }));
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /could not create/);
+  assert.strictEqual(calls(log, 'issue edit').length, 0);
+
+  // invalid input: refused without any gh call
+  for (const input of [{ number: 0, add: ['a'] }, { number: 1.5, add: ['a'] }, { number: 7, add: [], remove: [] }, { number: 7, add: [' '] },
+    { number: 7, add: ['x'.repeat(51)] }, { number: 7, add: ['-a'] }, { number: 7, add: ['a,b'] }, { number: 7, remove: ['a"b'] }, { number: 7, add: ['a\nb'] }]) {
+    log = issuesLog();
+    r = run(dir, 'issue-labels', input, labelsGh(log, { first: [] }));
+    assert.strictEqual(r.ok, false, JSON.stringify(input));
+    assert.deepStrictEqual(lines(log), [], JSON.stringify(input));
+  }
+});
+
+// ---- Issues API (AC-5, AC-6) ----
+
+/** Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd, input}; `issues` fails in the cwd names of failFor, else answers canned issues; `issue-labels` fails for number 13 and takes 700 ms for number 5; any other command runs the real CLI. */
+function issuesCli(log, failFor = []) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const { spawnSync } = require('child_process');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd()); const cmd = process.argv[2];
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd, input: input ? JSON.parse(input) : null }) + '\\n');
+const out = (o, code) => { process.stdout.write(JSON.stringify(o) + '\\n'); process.exit(code); };
+if (cmd === 'issues') {
+  if (${JSON.stringify(failFor)}.includes(require('path').basename(cwd))) out({ ok: false, error: 'issues exploded\\nsecond line' }, 1);
+  out({ ok: true, result: { issues: [{ number: 7, title: 'Seven', url: 'u', labels: [], group: 'now', waitsOn: [] }], labels: ['later'] } }, 0);
+}
+if (cmd === 'issue-labels') {
+  const n = JSON.parse(input).number;
+  if (n === 13) out({ ok: false, error: 'label exploded\\nsecond line' }, 1);
+  setTimeout(() => out({ ok: true, result: { number: n, added: ['later'], removed: [], created: [] } }, 0), n === 5 ? 700 : 0);
+} else {
+  const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, ...process.argv.slice(2)], { input, encoding: 'utf8' });
+  process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);
+}
+`);
+  return f;
+}
+const countCmd = (log, cmd, cwd) => readLog(log).map((l) => JSON.parse(l)).filter((x) => x.cmd === cmd && (!cwd || x.cwd === cwd)).length;
+/** A raw GET with explicit headers (no token by default), resolves the status. */
+function rawGet(c, p, headers) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method: 'GET', headers }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    r.on('error', reject);
+    r.end();
+  });
+}
+
+test('AC-5 GET /api/issues answers {projects} with issues and labels of a readable project and the reason of a missing or failing one, runs issues once per readable project for two requests within the refresh time, and never for overview, live events or a 403', async () => {
+  const A = queueRepo({ a: { depends: 'none' } });
+  const B = queueRepo({ b: { depends: 'none' } });
+  const mainA = fs.realpathSync(A.dir);
+  const mainB = fs.realpathSync(B.dir);
+  const missing = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-')), 'gone');
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA, mainB, missing]);
+  const env = { TDD_FLOW_GH_BIN: fakeBin('gh', 'echo "[]"'), ...fakeClaude([]) };
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: issuesCli(log, [path.basename(mainB)]) }, home);
+  try {
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.strictEqual(await rawGet(c, '/api/issues', { Host: `127.0.0.1:${c.port}` }), 403, 'no token');
+    assert.strictEqual(await rawGet(c, '/api/issues', { Host: 'evil.test', 'X-Console-Token': c.token }), 403, 'foreign Host');
+    assert.strictEqual(countCmd(log, 'issues'), 0, 'overview and refused requests run no issues');
+    const first = await consoleGet(c, '/api/issues');
+    const second = await consoleGet(c, '/api/issues');
+    assert.strictEqual(first.status, 200, first.body);
+    assert.deepStrictEqual(second.json, first.json);
+    const byName = Object.fromEntries(first.json.projects.map((p) => [p.name, p]));
+    assert.deepStrictEqual(byName[path.basename(mainA)], { id: projectIdOf(mainA), name: path.basename(mainA), issues: [{ number: 7, title: 'Seven', url: 'u', labels: [], group: 'now', waitsOn: [] }], labels: ['later'] });
+    assert.deepStrictEqual(Object.keys(byName[path.basename(mainB)]).sort(), ['id', 'name', 'reason']);
+    assert.match(byName[path.basename(mainB)].reason, /issues exploded/);
+    assert.strictEqual(typeof byName.gone.reason, 'string');
+    assert.ok(byName.gone.reason);
+    assert.deepStrictEqual([countCmd(log, 'issues', mainA), countCmd(log, 'issues', mainB), countCmd(log, 'issues', missing)], [1, 1, 0]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-6 POST /api/action/issue-labels runs issue-labels in the project and answers 200 with its result, drops only the issues cache, answers 409 with the CLI first line, 400/404/403 without the CLI, and 409 for a second change of the same issue while one runs', async () => {
+  const A = queueRepo({ a: { depends: 'none' } });
+  const mainA = fs.realpathSync(A.dir);
+  const id = projectIdOf(mainA);
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA]);
+  const env = { TDD_FLOW_GH_BIN: fakeBin('gh', 'echo "[]"'), ...fakeClaude([]) };
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: issuesCli(log) }, home);
+  const url = '/api/action/issue-labels';
+  const good = { project: id, number: 7, add: ['later'], remove: [] };
+  try {
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.strictEqual((await consoleGet(c, '/api/issues')).status, 200);
+    const pipelines = countCmd(log, 'pipeline');
+    assert.ok(pipelines > 0, 'pipeline cached by the overview');
+    // Rejected before the CLI.
+    for (const bad of [{ ...good, number: 0 }, { ...good, number: 1.5 }, { ...good, number: '7' }, { ...good, add: 'later' }, { ...good, add: [' '] }, { ...good, remove: [3] }, { ...good, add: [], remove: [] }, { ...good, add: undefined, remove: undefined }]) {
+      assert.strictEqual((await consolePost(c, url, { body: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, project: 'ffffffffffff' } })).status, 404);
+    assert.strictEqual((await consolePost(c, url, { body: good, origin: 'http://evil.test' })).status, 403);
+    assert.strictEqual(await rawGet(c, url, { Host: `127.0.0.1:${c.port}` }), 403, 'no token');
+    assert.strictEqual(countCmd(log, 'issue-labels'), 0, 'no CLI call for a rejected request');
+    // A valid request.
+    const ok = await consolePost(c, url, { body: good });
+    assert.strictEqual(ok.status, 200, ok.body);
+    assert.deepStrictEqual(ok.json, { number: 7, added: ['later'], removed: [], created: [] });
+    assert.deepStrictEqual(readLog(log).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'issue-labels').map((x) => [x.cwd, x.input]), [[mainA, { number: 7, add: ['later'], remove: [] }]]);
+    assert.strictEqual((await consoleGet(c, '/api/issues')).status, 200);
+    assert.strictEqual(countCmd(log, 'issues'), 2, 'issues read again');
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.strictEqual(countCmd(log, 'pipeline'), pipelines, 'no new pipeline read');
+    // A CLI error.
+    const failed = await consolePost(c, url, { body: { ...good, number: 13 } });
+    assert.strictEqual(failed.status, 409);
+    assert.match(failed.body, /label exploded/);
+    assert.ok(!failed.body.trim().includes('\n'), 'first line only');
+    // The same issue twice at once.
+    const slow = consolePost(c, url, { body: { ...good, number: 5 } });
+    await sleep(250);
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, number: 5 } })).status, 409);
+    assert.strictEqual((await slow).status, 200);
   } finally {
     await stopConsole(c);
   }
