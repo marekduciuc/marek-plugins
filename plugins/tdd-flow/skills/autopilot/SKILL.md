@@ -16,6 +16,16 @@ Each spec runs in its own background session (`claude --bg`) in `.claude/worktre
 
 ## 0. Clean up merged specs
 
+First register this project in the user's project list, from the main checkout:
+
+```bash
+tdd-flow project-register <<'TDD_FLOW_JSON'
+{}
+TDD_FLOW_JSON
+```
+
+If it fails, show one warning line and go on with the autopilot. Then clean up:
+
 ```bash
 tdd-flow cleanup <<'TDD_FLOW_JSON'
 {}
