@@ -5701,7 +5701,7 @@ test('AC-13 GET /api/events pushes one overview event per changed project payloa
   const home = tmpHome();
   writeRegistry(home, [A.main, B.main]);
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
-  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '5000', TDD_FLOW_CONSOLE_HEARTBEAT_MS: '300', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home));
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '60000', TDD_FLOW_CONSOLE_HEARTBEAT_MS: '300', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home));
   try {
     const ev = await openEvents(c);
     assert.strictEqual(ev.status, 200);
@@ -5713,19 +5713,20 @@ test('AC-13 GET /api/events pushes one overview event per changed project payloa
     assert.ok(readLog(log).some((l) => l.includes('|pr list')), 'gh refreshed while a client is connected');
     assert.ok(ev.comments.length >= 2, 'heartbeat comments');
     assert.strictEqual(ev.events.length, 1, 'same payload sends no event');
-    // A run file change in one project: an event within 2.5 s (poll is 5 s, so the watch did it).
+    // The queue follows a run change with the next gh read, in an event of its own: wait for the content, not for a count.
+    const paths = (e) => e.projects.map((p) => p.path);
+    const shows = (list) => ev.until((s) => JSON.stringify(paths(s.events[s.events.length - 1])) === JSON.stringify(list), 8000);
+    // A run file change in one project: an event long before the poll (60 s).
     assert.strictEqual(run(A.dir, 'run-report', { slug: 'a', status: 'blocked', details: 'watch me' }).ok, true);
-    assert.ok(await ev.until((s) => s.events.length === 2, 2500), 'event after the run file change');
+    assert.ok(await ev.until((s) => s.events.length >= 2, 8000), 'event after the run file change');
     const rowA = (e) => e.projects.find((p) => p.path === A.main).rows.find((r) => r.slug === 'a');
     assert.strictEqual(rowA(ev.events[1]).status, 'blocked');
     // Registry add: the new project shows up without a restart.
     writeRegistry(home, [A.main, B.main, C.main]);
-    assert.ok(await ev.until((s) => s.events.length === 3, 2500), 'event after a registry add');
-    assert.deepStrictEqual(ev.events[2].projects.map((p) => p.path), [A.main, B.main, C.main]);
+    assert.ok(await shows([A.main, B.main, C.main]), 'event after a registry add');
     // Registry remove.
     writeRegistry(home, [B.main, C.main]);
-    assert.ok(await ev.until((s) => s.events.length === 4, 2500), 'event after a registry remove');
-    assert.deepStrictEqual(ev.events[3].projects.map((p) => p.path), [B.main, C.main]);
+    assert.ok(await shows([B.main, C.main]), 'event after a registry remove');
     // Last client closed: no gh call afterwards.
     ev.close();
     await sleep(300);
