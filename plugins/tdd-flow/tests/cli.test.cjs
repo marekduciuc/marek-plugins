@@ -6961,3 +6961,128 @@ test('AC-3 with only two areas a declared input change runs test command (all)',
   assert.deepStrictEqual([res.command, res.areas, res.pass], ['node -e 0', undefined, true]);
   assert.deepStrictEqual([r.runs('a'), r.runs('b')], [1, 0]);
 });
+
+// ---------- per-area passes (T-2) ----------
+test('AC-4 each area keeps its own result: a passing area is not run again after a failing one, the repeat runs only the failing area', () => {
+  const r = passRepo({ withC: true });
+  const bFail = `${r.cmd('b')} && ! grep -q bad b/y.ts`;
+  r.stack(r.cmd('a'), bFail);
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'bad\n');
+  const first = r.suite();
+  assert.deepStrictEqual([first.pass, first.command], [false, `(${r.cmd('a')}) && (${bFail})`]);
+  assert.deepStrictEqual([r.runs('a'), r.runs('b'), r.runs('c')], [1, 2, 0]);
+  r.write('b/y.ts', 'good\n');
+  const second = r.suite();
+  assert.deepStrictEqual([second.pass, second.command], [true, bFail]);
+  assert.deepStrictEqual([r.runs('a'), r.runs('b'), r.runs('c')], [1, 3, 0]);
+  // Must not: with the cache off, no pass can be recorded; the passing area still starts once in a suite run.
+  const off = passRepo({ withC: true });
+  off.stack(off.cmd('a'), `${off.cmd('b')} && ! grep -q bad b/y.ts`);
+  off.write('a/x.ts', 'x2\n');
+  off.write('b/y.ts', 'bad\n');
+  const res = run(off.dir, 'suite', {}, { TDD_FLOW_TEST_CACHE: 'off' }).result;
+  assert.strictEqual(res.pass, false);
+  assert.deepStrictEqual([off.runs('a'), off.runs('b')], [1, 2]);
+});
+
+test('AC-5 a pass of test command (all) counts for every area; passes of areas never stand in for it', () => {
+  const r = passRepo();
+  const all = r.cmd('all');
+  r.write('.tdd-flow/stack.md', `test command (all): \`${all}\`\n- test area (a/): \`${r.cmd('a')}\`\n- test area (b/): \`${r.cmd('b')}\`\ndefault branch: main\n`);
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  const t = (cmd) => spawnSync(process.execPath, [CLI, 'test', '--', cmd], { cwd: r.dir, encoding: 'utf8' }).stdout;
+  assert.match(t(all), /^PASS \(exit 0\)/);
+  const res = r.suite();
+  assert.deepStrictEqual([res.pass, res.cached, r.runs('all'), r.runs('a'), r.runs('b')], [true, true, 1, 0, 0]);
+  // Must not: area passes do not answer for the full suite.
+  const o = passRepo();
+  o.write('.tdd-flow/stack.md', `test command (all): \`${o.cmd('all')}\`\n- test area (a/): \`${o.cmd('a')}\`\n- test area (b/): \`${o.cmd('b')}\`\ndefault branch: main\n`);
+  o.write('a/x.ts', 'x2\n');
+  assert.strictEqual(o.suite().command, o.cmd('a'));
+  assert.strictEqual(run(o.dir, 'test-cached', {}).result.cached, false);
+  const full = spawnSync(process.execPath, [CLI, 'test', '--', o.cmd('all')], { cwd: o.dir, encoding: 'utf8' }).stdout;
+  assert.match(full, /^PASS \(exit 0\)/);
+  assert.strictEqual(o.runs('all'), 1);
+});
+
+test('EC-2 with the cache off, or in a repo with submodules, no area pass is read or recorded: the gates run the areas every time', () => {
+  const off = passRepo({ withC: true });
+  off.write('a/x.ts', 'x2\n');
+  off.write('b/y.ts', 'y2\n');
+  const env = { TDD_FLOW_TEST_CACHE: 'off' };
+  run(off.dir, 'suite', {}, env);
+  const second = run(off.dir, 'suite', {}, env).result;
+  assert.deepStrictEqual([second.cached, second.command, off.runs('a'), off.runs('b')], [false, `(${off.cmd('a')}) && (${off.cmd('b')})`, 2, 2]);
+  const sub = passRepo({ withC: true });
+  fs.appendFileSync(path.join(sub.dir, '.git/info/exclude'), '.gitmodules\n');
+  sub.write('.gitmodules', '');
+  sub.write('a/x.ts', 'x2\n');
+  sub.write('b/y.ts', 'y2\n');
+  sub.suite();
+  const again = sub.suite();
+  assert.deepStrictEqual([again.cached, again.command, sub.runs('a'), sub.runs('b')], [false, `(${sub.cmd('a')}) && (${sub.cmd('b')})`, 2, 2]);
+});
+
+test('EC-3 an area run that fails or changes a file outside .tdd-flow/ records no pass for it', () => {
+  const w = passRepo({ withC: true });
+  const writer = `${w.cmd('a')} && node -e "require('fs').appendFileSync('a/gen.txt','x')"`;
+  w.stack(writer, w.cmd('b'));
+  w.write('a/x.ts', 'x2\n');
+  assert.strictEqual(w.suite().pass, true);
+  const second = w.suite();
+  assert.deepStrictEqual([second.cached, second.command, w.runs('a')], [false, writer, 2]);
+  const f = passRepo({ withC: true });
+  const bad = `${f.cmd('b')} && exit 1`;
+  f.stack(f.cmd('a'), bad);
+  f.write('b/y.ts', 'y2\n');
+  assert.strictEqual(f.suite().pass, false);
+  assert.strictEqual(f.suite().pass, false);
+  assert.strictEqual(f.runs('b'), 4);
+});
+
+// ---------- chains of areas over several calls (T-2) ----------
+function chainCalls(r, env) {
+  const res = [];
+  let cur = run(r.dir, 'suite', {}, { TDD_FLOW_CALL_MS: '300', ...env }).result;
+  res.push(cur);
+  for (let i = 0; i < 40 && cur.running; i++) {
+    cur = run(r.dir, 'suite', {}, { TDD_FLOW_CALL_MS: '300', ...env }).result;
+    res.push(cur);
+  }
+  return res;
+}
+const SLOW = `node -e "setTimeout(() => {}, 1500)"`;
+
+test('AC-4 Must not: with the cache off, a chain of areas over several calls starts a passed area only once', () => {
+  const r = passRepo({ withC: true });
+  r.stack(r.cmd('a'), `${r.cmd('b')} && ${SLOW}`);
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  const calls = chainCalls(r, { TDD_FLOW_TEST_CACHE: 'off' });
+  assert.ok(calls.length > 1, 'the chain spans several calls');
+  assert.deepStrictEqual([calls[calls.length - 1].pass, r.runs('a'), r.runs('b')], [true, 1, 1]);
+});
+
+test('R1-1 an area that rewrites a file records no pass, yet the chain over several calls does not start it again', () => {
+  const r = passRepo({ withC: true });
+  const writer = `${r.cmd('a')} && node -e "require('fs').appendFileSync('a/gen.txt','x')"`;
+  r.stack(writer, `${r.cmd('b')} && ${SLOW}`);
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  const calls = chainCalls(r, {});
+  assert.ok(calls.length > 1, 'the chain spans several calls');
+  assert.deepStrictEqual([calls[calls.length - 1].pass, r.runs('a'), r.runs('b')], [true, 1, 1]);
+});
+
+test('R1-2 with the cache off and three areas of which two changed, a slow last area does not make the first area start again on the continuing call', () => {
+  const r = passRepo({ withC: true });
+  r.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\n' +
+    `- test area (a/): \`${r.cmd('a')}\`\n- test area (b/): \`${r.cmd('b')}\`\n- test area (c/): \`${r.cmd('c')} && ${SLOW}\`\ndefault branch: main\n`);
+  r.write('a/x.ts', 'x2\n');
+  r.write('c/z.ts', 'z2\n');
+  const calls = chainCalls(r, { TDD_FLOW_TEST_CACHE: 'off' });
+  assert.ok(calls.length > 1, 'the chain spans several calls');
+  assert.deepStrictEqual([calls[calls.length - 1].pass, r.runs('a'), r.runs('b'), r.runs('c')], [true, 1, 0, 1]);
+});

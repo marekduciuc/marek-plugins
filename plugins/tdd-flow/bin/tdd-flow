@@ -464,7 +464,7 @@ function suiteCommand(stack) {
   const cachedAreas = hit.filter((a) => !need.includes(a)).map((a) => a.prefix);
   const scope = hit.map((a) => a.prefix);
   const record = ap && need.length ? { ap, keys: need.map((a) => ap.keyOf(a)), areas: need } : null;
-  return { command: joinCommands(need.length ? need : hit), areas: scope, cachedAreas, allCached: !need.length, record,
+  return { command: joinCommands(need.length ? need : hit), areas: scope, cachedAreas, allCached: !need.length, record, need,
     reason: `changed: ${scope.join(', ')}` };
 }
 
@@ -479,9 +479,32 @@ function recordAreaPasses(scoped) {
 /** Runs the command of a suiteCommand result: nothing when every area in scope has a pass on the same inputs. */
 async function runScoped(scoped) {
   if (scoped.allCached) return { command: scoped.command, pass: true, exitCode: 0, timedOut: false, cached: true, summary: `passed earlier on the same inputs: ${scoped.areas.join(', ')}` };
-  const t = await runTestsTwice(scoped.command);
-  if (!t.running && t.pass) recordAreaPasses(scoped);
-  return t;
+  // One area after the other, each with its own repeat of a red run and its own pass: a failing area stops the chain
+  // and the next run starts at it.
+  const need = scoped.need || [];
+  if (need.length < 2) {
+    const t = await runTestsTwice(scoped.command);
+    if (!t.running && t.pass) recordAreaPasses(scoped);
+    return t;
+  }
+  // Areas passed in this chain whose pass cannot be recorded (cache off, an area rewrites a file) are kept in the git
+  // dir with the tree hash after the last one; a continuing call skips them while the tree is the same. It ends with the chain.
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const chainFile = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-chain-passes'));
+  const saved = readJSON(chainFile) || {};
+  let passed = top && saved.tree && saved.tree === worktreeHash(top) ? saved.passed || [] : [];
+  let t;
+  for (const [i, a] of need.entries()) {
+    if (passed.includes(a.command)) continue;
+    t = await runTestsTwice(a.command);
+      if (t.running || !t.pass) break;
+    recordAreaPasses({ record: scoped.record && { ap: scoped.record.ap, keys: [scoped.record.keys[i]], areas: [a] } });
+    passed = [...passed, a.command];
+    if (top) { try { writeJSON(chainFile, { tree: worktreeHash(top), passed }); } catch { /* optional */ } }
+  }
+  if (!(t && t.running)) { try { fs.rmSync(chainFile, { force: true }); } catch { /* optional */ } }
+  if (!t) t = { command: scoped.command, pass: true, exitCode: 0, timedOut: false, summary: `passed earlier in this run: ${scoped.areas.join(', ')}` };
+  return { ...t, command: scoped.command };
 }
 
 function baseBranch() {
@@ -777,8 +800,8 @@ async function watchJob(cmd, tree, treeNow) {
       removeJob(file);
       return r;
     }
-    if (Date.now() + wait > deadline) break;
-    await sleep(wait);
+    if (Date.now() >= deadline) break;
+    await sleep(Math.min(wait, deadline - Date.now()));
   }
   if (treeNow) { try { fs.writeFileSync(jobPaths(file).seen, treeNow()); } catch { /* attaching then needs the same tree */ } }
   const now = Date.now();
