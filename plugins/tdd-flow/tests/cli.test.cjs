@@ -6578,3 +6578,55 @@ test('AC-3 issues puts issues with an undone dependency or the label later in la
     36: ['later', [{ ref: 'b', url: '' }]], 37: ['now', []], 38: ['later', [{ ref: '#10', url: issueUrl(10) }]],
   });
 });
+
+/** Fake `gh` for issue-labels: `label list` prints `first`, then `later` (after a failed create); `label create` succeeds or fails; every call is logged. */
+function labelsGh(log, { first, later = first, createFails = false }) {
+  const n = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gh-n-')), 'n');
+  const names = (l) => JSON.stringify(l.map((name) => ({ name })));
+  return { TDD_FLOW_GH_BIN: fakeBin('gh', `printf '%s\\n' "$*" >> '${log}'
+case "$1 $2" in
+  "label list") echo x >> '${n}'; if [ "$(wc -l < '${n}')" -gt 1 ]; then echo '${names(later)}'; else echo '${names(first)}'; fi ;;
+  "label create") ${createFails ? 'echo "gh: could not create" >&2; exit 1' : 'exit 0'} ;;
+  "issue edit") exit 0 ;;
+  *) echo "unexpected: gh $*" >&2; exit 1 ;;
+esac`) };
+}
+
+test('AC-4 issue-labels creates a missing label, uses the stored spelling, edits once, and never edits or calls gh on a failure', () => {
+  const { dir } = repo();
+  const lines = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : []);
+  const calls = (log, sub) => lines(log).filter((l) => l.startsWith(sub));
+
+  // happy path: "Brand New" is created, "bug" is used as stored ("Bug"), one edit sets everything
+  let log = issuesLog();
+  let r = run(dir, 'issue-labels', { number: 7, add: ['Brand New', 'bug'], remove: ['old'] }, labelsGh(log, { first: ['Bug', 'old'] }));
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result, { number: 7, added: ['Brand New', 'Bug'], removed: ['old'], created: ['Brand New'] });
+  assert.strictEqual(calls(log, 'label create').length, 1);
+  assert.match(calls(log, 'label create')[0], /Brand New/);
+  assert.strictEqual(calls(log, 'issue edit').length, 1);
+  assert.ok(lines(log).findIndex((l) => l.startsWith('label create')) < lines(log).findIndex((l) => l.startsWith('issue edit')));
+
+  // the create fails but the second read finds the label (other letter case): used as stored, not created, issue edited
+  log = issuesLog();
+  r = run(dir, 'issue-labels', { number: 7, add: ['fresh'], remove: [] }, labelsGh(log, { first: [], later: ['Fresh'], createFails: true }));
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result, { number: 7, added: ['Fresh'], removed: [], created: [] });
+  assert.strictEqual(calls(log, 'issue edit').length, 1);
+
+  // the create fails and the label is still missing: gh's error, no edit
+  log = issuesLog();
+  r = run(dir, 'issue-labels', { number: 7, add: ['fresh'], remove: [] }, labelsGh(log, { first: [], createFails: true }));
+  assert.strictEqual(r.ok, false);
+  assert.match(r.error, /could not create/);
+  assert.strictEqual(calls(log, 'issue edit').length, 0);
+
+  // invalid input: refused without any gh call
+  for (const input of [{ number: 0, add: ['a'] }, { number: 1.5, add: ['a'] }, { number: 7, add: [], remove: [] }, { number: 7, add: [' '] },
+    { number: 7, add: ['x'.repeat(51)] }, { number: 7, add: ['-a'] }, { number: 7, add: ['a,b'] }, { number: 7, remove: ['a"b'] }, { number: 7, add: ['a\nb'] }]) {
+    log = issuesLog();
+    r = run(dir, 'issue-labels', input, labelsGh(log, { first: [] }));
+    assert.strictEqual(r.ok, false, JSON.stringify(input));
+    assert.deepStrictEqual(lines(log), [], JSON.stringify(input));
+  }
+});

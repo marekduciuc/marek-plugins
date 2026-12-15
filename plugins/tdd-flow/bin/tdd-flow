@@ -5098,6 +5098,49 @@ function issuesWithoutSpec() {
   return { issues, labels: labelNames() };
 }
 
+/** The label names of an `issue-labels` input: trimmed, 1-50 characters, no leading dash, no comma, quote or control character. */
+function labelInput(list, field) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new Error(`${field} must be a list of label names`);
+  return list.map((name) => {
+    const n = typeof name === 'string' ? name.trim() : '';
+    if (!n || n.length > 50 || n.startsWith('-') || /[,"\u0000-\u001f]/.test(n)) throw new Error(`invalid label name ${JSON.stringify(name)}`);
+    return n;
+  });
+}
+
+/** Changes the labels of one issue: missing labels are created first (a failed create is checked against a second read), one `gh issue edit` sets all. Input: {number, add, remove}. Output: {number, added, removed, created}. */
+function issueLabels(inp) {
+  const number = inp.number;
+  if (!Number.isInteger(number) || number < 1) throw new Error('number must be a positive integer');
+  const add = labelInput(inp.add, 'add');
+  const remove = labelInput(inp.remove, 'remove');
+  if (!add.length && !remove.length) throw new Error('give at least one label to add or remove');
+  let stored = labelNames();
+  const find = (name) => stored.find((s) => sameLabel(s, name));
+  const created = [];
+  const added = [];
+  for (const name of add) {
+    let label = find(name);
+    if (!label) {
+      const r = gh('label', 'create', name);
+      if (r.code === 0) { created.push(name); label = name; }
+      else {
+        stored = labelNames();
+        label = find(name);
+        if (!label) throw new Error(ghError('gh label create', r));
+      }
+    }
+    if (!added.includes(label)) added.push(label);
+  }
+  const removed = [...new Set(remove.map((name) => find(name) || name))];
+  const args = ['issue', 'edit', String(number)];
+  for (const l of added) args.push('--add-label', l);
+  for (const l of removed) args.push('--remove-label', l);
+  ghOk('gh issue edit', ...args);
+  return { number, added, removed, created };
+}
+
 /** Read-only views for the console (one project per call): paths, checks, spec, timing. */
 function consoleRead(inp) {
   const root = mainCheckout();
@@ -5111,7 +5154,7 @@ function consoleRead(inp) {
 }
 
 const COMMANDS = {
-  'console-read': consoleRead, issues: issuesWithoutSpec, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'console-read': consoleRead, issues: issuesWithoutSpec, 'issue-labels': issueLabels, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
