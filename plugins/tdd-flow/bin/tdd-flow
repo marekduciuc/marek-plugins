@@ -5037,6 +5037,67 @@ function consoleSpec(slug, root) {
   };
 }
 
+// ---------- GitHub issues of the console: which can be analyzed now ----------
+const LATER_LABEL = 'later';
+const sameLabel = (a, b) => a.toLowerCase() === b.toLowerCase();
+const labelNames = () => JSON.parse(ghOk('gh label list', 'label', 'list', '--limit', '1000', '--json', 'name').out || '[]').map((l) => l.name);
+
+/** What an issue body says it depends on: the text after "Depends on" up to the end of the sentence or the next bold field, or the lines of a "## Depends on" section. Table rows and bracketed text do not count. */
+function issueDependsText(body) {
+  const out = [];
+  let inSection = false;
+  for (const line of String(body || '').split(/\r?\n/)) {
+    const heading = line.match(/^#+\s+(.*)$/);
+    if (heading) { inSection = /^depends on\b/i.test(heading[1]); continue; }
+    if (/^\s*\|/.test(line)) continue;
+    const m = line.match(/\bdepends on\b[:*\s]*(.*)$/i);
+    const text = inSection ? line : m && m[1];
+    if (text != null) out.push(text.split('**')[0].split(/\.(?:\s|$)/)[0].replace(/\([^)]*\)/g, ' '));
+  }
+  return out.join('\n');
+}
+
+/**
+ * Open GitHub issues without a spec, for the console. Output: {issues: [{number, title, url, labels, group, waitsOn}], labels: [name]}.
+ * Epics, the roadmap and issues a spec covers (its Source, or a `#<n>` in the title of a spec whose Source names no single issue) are left out.
+ */
+function issuesWithoutSpec() {
+  if (tracker() !== 'github') throw new Error('issues are read from GitHub only, and origin is not on GitHub');
+  const open = JSON.parse(ghOk('gh issue list', 'issue', 'list', '--state', 'open', '--limit', '1000', '--json', 'number,title,url,labels,body').out || '[]');
+  const { sel, stateOf } = startPlan({});
+  const byNumber = new Map(open.map((i) => [i.number, i]));
+  const isEpic = (i) => /^(epic|roadmap)\b/i.test(i.title) || /^## Children\b/m.test(i.body || '');
+  const isMerged = (slug) => stateOf(slug).kind === 'merged';
+  const covered = new Set();
+  const specsOf = new Map(); // issue number -> slugs whose Source it is
+  const sourceUrl = new Map(); // slug -> url of its Source issue
+  for (const slug of sel.all) {
+    const text = sel.entry(slug).specText;
+    const issue = specIssue(text);
+    sourceUrl.set(slug, issue.issueUrl);
+    const own = byNumber.get(issue.issueNumber);
+    if (issue.issueNumber && !(own && isEpic(own))) {
+      covered.add(issue.issueNumber);
+      specsOf.set(issue.issueNumber, [...(specsOf.get(issue.issueNumber) || []), slug]);
+    } else for (const m of specTitle(text).matchAll(/#(\d+)(?!\w)/g)) covered.add(Number(m[1]));
+  }
+  // The dependencies of a body that are not done: an open issue whose spec (if any) is not merged, a spec that is not merged.
+  const waits = (body, self) => {
+    const text = issueDependsText(body);
+    const numbers = [...new Set([...text.matchAll(/#(\d+)(?!\w)/g)].map((m) => Number(m[1])))]
+      .filter((n) => n !== self && byNumber.has(n) && !(specsOf.has(n) && specsOf.get(n).every(isMerged)));
+    const words = new Set(text.split(/[^\w.-]+/).map((w) => w.replace(/\.+$/, '')));
+    return [...numbers.map((n) => ({ ref: `#${n}`, url: byNumber.get(n).url })),
+      ...sel.all.filter((slug) => words.has(slug) && !isMerged(slug)).map((slug) => ({ ref: slug, url: sourceUrl.get(slug) }))];
+  };
+  const issues = open.filter((i) => !isEpic(i) && !covered.has(i.number)).sort((a, b) => a.number - b.number).map((i) => {
+    const labels = i.labels.map((l) => l.name);
+    const waitsOn = waits(i.body, i.number);
+    return { number: i.number, title: i.title, url: i.url, labels, group: waitsOn.length || labels.some((l) => sameLabel(l, LATER_LABEL)) ? 'later' : 'now', waitsOn };
+  });
+  return { issues, labels: labelNames() };
+}
+
 /** Read-only views for the console (one project per call): paths, checks, spec, timing. */
 function consoleRead(inp) {
   const root = mainCheckout();
@@ -5050,7 +5111,7 @@ function consoleRead(inp) {
 }
 
 const COMMANDS = {
-  'console-read': consoleRead, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'console-read': consoleRead, issues: issuesWithoutSpec, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };

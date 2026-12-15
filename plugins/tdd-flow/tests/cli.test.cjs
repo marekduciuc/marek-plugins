@@ -6508,3 +6508,73 @@ test('AC-9 a finished queue-order action (success or CLI error) drops the gh cac
     await stopConsole(c);
   }
 });
+
+/** Fake gh for `issues`: open issues, repository labels and PRs; logs every call. */
+function issuesGh(log, { issues = [], labels = [], prs = [] } = {}) {
+  return { TDD_FLOW_GH_BIN: fakeBin('gh', `printf '%s\\n' "$*" >> '${log}'
+case "$1 $2" in
+  "issue list") cat <<'J'\n${JSON.stringify(issues)}\nJ\n;;
+  "label list") echo '${JSON.stringify(labels.map((name) => ({ name })))}' ;;
+  "pr list") echo '${JSON.stringify(prs)}' ;;
+  *) echo "unexpected: gh $*" >&2; exit 1 ;;
+esac`), ...fakeClaude([]) };
+}
+const issuesLog = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gh-log-')), 'gh.log');
+const ghIssue = (number, body = '', labels = [], title = `Issue ${number}`) => ({ number, title, url: `https://github.com/o/r/issues/${number}`, labels: labels.map((name) => ({ name })), body });
+const issueUrl = (n) => `https://github.com/o/r/issues/${n}`;
+/** A queue repo on GitHub whose specs have the given Source and title: {slug: [source, title]}. */
+function issuesRepo(sources) {
+  const r = queueRepo(Object.fromEntries(Object.keys(sources).map((s) => [s, { depends: 'none' }])));
+  r.g('remote', 'add', 'origin', 'https://github.com/o/r.git');
+  for (const [slug, [source, title]] of Object.entries(sources)) {
+    r.write(`.tdd-flow/features/${slug}/spec.md`, r.read(`.tdd-flow/features/${slug}/spec.md`).replace(/^# .*/, `# ${title}`).replace('- Slug:', `- Source: ${source}\n- Slug:`));
+  }
+  r.g('commit', '-qam', 'sources');
+  return r;
+}
+
+test('AC-1 issues lists open issues without a spec, in ascending number, with the repository labels, and reads only', () => {
+  const { dir } = issuesRepo({ a: [issueUrl(10), 'A'], followups: ['prompt', 'Fixes from #12 and #13'] });
+  const issues = [ghIssue(30, '', ['bug']), ghIssue(1, '## Children\n| #2 |', [], 'Web'), ghIssue(2, '', [], 'EPIC: Backend'), ghIssue(3, '', [], 'Roadmap 2026'),
+    ghIssue(10), ghIssue(12), ghIssue(13), ghIssue(20), ghIssue(4, '', [], 'epic web')];
+  const log = issuesLog();
+  const r = run(dir, 'issues', {}, issuesGh(log, { issues, labels: ['bug', 'Later'] }));
+  assert.strictEqual(r.ok, true, r.error);
+  assert.deepStrictEqual(r.result.issues, [
+    { number: 20, title: 'Issue 20', url: issueUrl(20), labels: [], group: 'now', waitsOn: [] },
+    { number: 30, title: 'Issue 30', url: issueUrl(30), labels: ['bug'], group: 'now', waitsOn: [] },
+  ]);
+  assert.deepStrictEqual(r.result.labels, ['bug', 'Later']);
+  assert.ok(!readLog(log).some((l) => /^(issue (edit|create|comment|close)|label (create|edit|delete))/.test(l)), 'reads only');
+});
+
+test('AC-2 issues takes as dependencies exactly the references after Depends on, inline, in a sentence or in a section', () => {
+  const { dir } = issuesRepo({ a: [issueUrl(10), 'A'] });
+  const issues = [ghIssue(1, '## Children\n#21', [], 'Web'), ghIssue(20), ghIssue(31), ghIssue(60),
+    ghIssue(21, '**Epic:** #1 · **Depends on:** #20 (16a) · **Blocks:** #60. See #31.'),
+    ghIssue(22, 'Depends on #20 and a. Also #31.'),
+    ghIssue(23, '## Depends on\n\n- #20\n- a\n\n## Scope\n#31'),
+    ghIssue(24, '| D1 | depends on #20 |'),
+    ghIssue(25, 'Depends on #25 and #20.')];
+  const r = run(dir, 'issues', {}, issuesGh(issuesLog(), { issues }));
+  assert.strictEqual(r.ok, true, r.error);
+  const refs = Object.fromEntries(r.result.issues.map((i) => [i.number, i.waitsOn.map((w) => w.ref)]));
+  assert.deepStrictEqual(refs, { 20: [], 21: ['#20'], 22: ['#20', 'a'], 23: ['#20', 'a'], 24: [], 25: ['#20'], 31: [], 60: [] });
+});
+
+test('AC-3 issues puts issues with an undone dependency or the label later in later, listing only the undone dependencies', () => {
+  const { dir } = issuesRepo({ a: [issueUrl(10), 'A'], done: [issueUrl(11), 'Done'], b: ['prompt', 'B'] });
+  const issues = [ghIssue(10), ghIssue(11), ghIssue(20),
+    ghIssue(30, 'Depends on #98.'), ghIssue(31, 'Depends on done.'), ghIssue(32, 'Depends on #20, #98, a, done.'),
+    ghIssue(33, '', ['LATER']), ghIssue(34, '', ['later']), ghIssue(35, '', ['Later', 'bug']),
+    ghIssue(36, 'Depends on b.'), ghIssue(37, 'Depends on #11.'), ghIssue(38, 'Depends on #10.')];
+  const r = run(dir, 'issues', {}, issuesGh(issuesLog(), { issues, prs: [pr('done', 'MERGED', 4)] }));
+  assert.strictEqual(r.ok, true, r.error);
+  const by = Object.fromEntries(r.result.issues.map((i) => [i.number, [i.group, i.waitsOn]]));
+  assert.deepStrictEqual(by, {
+    20: ['now', []], 30: ['now', []], 31: ['now', []],
+    32: ['later', [{ ref: '#20', url: issueUrl(20) }, { ref: 'a', url: issueUrl(10) }]],
+    33: ['later', []], 34: ['later', []], 35: ['later', []],
+    36: ['later', [{ ref: 'b', url: '' }]], 37: ['now', []], 38: ['later', [{ ref: '#10', url: issueUrl(10) }]],
+  });
+});
