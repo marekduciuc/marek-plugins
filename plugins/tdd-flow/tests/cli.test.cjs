@@ -4723,6 +4723,47 @@ test('AC-26 analyze-requirements calls timedAnalysis( after cli(\'context\'', ()
   assert.ok(src.indexOf('timedAnalysis(', ctx) > ctx, 'timedAnalysis( must be called after cli(\'context\'');
 });
 
+// ---------- AC-37: analyze-requirements registers its project after the spec is written ----------
+test('AC-37 registerProject calls project-register once, never rejects, logs one line per failure; the workflow awaits it once after the synthesize agent call', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const m = src.match(/\/\/ project registration\n[\s\S]*?\/\/ end project registration/);
+  assert.ok(m, 'analyze-requirements.js needs a block between "// project registration" and "// end project registration"');
+  const registerProject = new Function(`${m[0]}\nreturn registerProject;`)();
+  const attempt = async (reply) => {
+    const calls = [];
+    const lines = [];
+    const cli = async (cmd, input, ...rest) => {
+      calls.push({ cmd, input, rest });
+      if (reply instanceof Error) throw reply;
+      return reply;
+    };
+    await registerProject(cli, (line) => lines.push(String(line)));
+    return { calls, lines };
+  };
+  const ok = await attempt({ ok: true, result: { added: true } });
+  assert.strictEqual(ok.calls.length, 1);
+  assert.strictEqual(ok.calls[0].cmd, 'project-register');
+  assert.deepStrictEqual(ok.calls[0].input, {});
+  assert.deepStrictEqual(ok.lines, []);
+  const bad = await attempt({ ok: false, error: 'not inside a git repository' });
+  assert.strictEqual(bad.calls.length, 1);
+  assert.strictEqual(bad.calls[0].cmd, 'project-register');
+  assert.strictEqual(bad.lines.length, 1);
+  assert.ok(bad.lines[0].includes('project-register') && bad.lines[0].includes('not inside a git repository'), bad.lines[0]);
+  const thrown = await attempt(new Error('relay exploded'));
+  assert.strictEqual(thrown.calls.length, 1);
+  assert.strictEqual(thrown.lines.length, 1);
+  assert.ok(thrown.lines[0].includes('project-register') && thrown.lines[0].includes('relay exploded'), thrown.lines[0]);
+
+  const outside = src.replace(m[0], '');
+  assert.strictEqual(outside.split('await registerProject(cli, log)').length - 1, 1);
+  const at = src.indexOf('await registerProject(cli, log)', src.indexOf(m[0]) + m[0].length);
+  const synth = src.indexOf("label: 'synthesize'");
+  assert.ok(synth > 0);
+  assert.ok(at > synth, 'registerProject must be awaited after the synthesize agent call');
+  assert.ok(at < src.indexOf('return {', synth), 'registerProject must be awaited before the first return { after synthesize');
+});
+
 // ---------- AC-38: what took how long inside an analysis run ----------
 test('AC-38 analysis-time end with an unreadable agent transcript still stores the run and does not throw', () => {
   const { dir } = approveRepo();

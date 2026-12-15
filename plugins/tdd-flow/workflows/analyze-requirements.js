@@ -188,6 +188,16 @@ async function timedAnalysis(cli, body, relayRun) {
 }
 // end analysis timing
 
+// project registration
+// Adds this project to the console's list once the spec is written. A failure is only logged, never fails the run.
+async function registerProject(cli, log) {
+  try {
+    const r = await cli('project-register', {})
+    if (!r || r.ok === false) log(`project-register: ${(r && r.error) || 'no reply'}`)
+  } catch (e) { log(`project-register: ${(e && e.message) || e}`) }
+}
+// end project registration
+
 // Everything below runs inside this try: a run that throws is recorded, so the same run is not started again unchanged.
 try {
 
@@ -437,6 +447,7 @@ try {
   spec = await run(synthPrompt(), { agentType: A('requirements-analyst'), model: M.strong, schema: SPEC, label: 'synthesize' })
   if (!spec) throw new Error('tdd-flow: synthesis failed.')
   }
+  await registerProject(cli, log)
 
   // ---------- Critique ----------
   phase('Critique')
