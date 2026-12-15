@@ -210,3 +210,13 @@ button[data-merge-confirm], button[data-merge-confirm]:hover { background: var(-
   .icon { width: 44px; height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) { [role="dialog"] { animation: none; } * { transition: none !important; } }
+
+/* Issues tab: row actions and the label dialog */
+.row-actions { display: inline-flex; gap: var(--space-1); margin-left: var(--space-2); vertical-align: middle; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; background: var(--background); color: var(--foreground); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
+.icon-btn:hover { background: var(--muted); }
+.icon-btn[aria-pressed="true"] { background: var(--primary); color: var(--background); }
+.icon-btn svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.icon-btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.issues .error, [role="dialog"] .error { color: var(--destructive); }
+[data-panel="issues"] [role="dialog"] { position: fixed; top: 20%; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: var(--space-2); min-width: 280px; max-width: 90vw; padding: var(--space-4); background: var(--background); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); }

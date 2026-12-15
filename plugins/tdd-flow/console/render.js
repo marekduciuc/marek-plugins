@@ -50,6 +50,9 @@
     up: 'M8 13V3M4 7l4-4 4 4',
     down: 'M8 3v10M4 9l4 4 4-4',
     out: 'M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9',
+    later: 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM8 5v3.2l2 1.3',
+    copy: 'M5.5 5.5h7v8h-7ZM3.5 10.5v-8h7',
+    tag: 'M2.5 8.5V2.5h6l5 5-6 6ZM5.5 5.5h.01',
   };
   const icon = (name) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="${ICONS[name]}"></path></svg>`;
   const outLink = (url, label, name) => (/^https:\/\//.test(url || '')
@@ -124,27 +127,54 @@
   const ISSUE_GROUPS = [['now', 'Can be analyzed now'], ['later', 'Later']];
   const issueNumber = (i) => outLink(i.url, `#${i.number}`, `Open issue #${i.number}`) || `#${esc(i.number)}`;
   const waitsOn = (d) => (d.url ? outLink(d.url, d.ref, `Open ${d.ref}`) : esc(d.ref));
-  function issueRow(i) {
+  const LATER_LABEL = 'later';
+  const laterLabel = (i) => (i.labels || []).find((l) => String(l).toLowerCase() === LATER_LABEL);
+  const issueKey = (projectId, number) => `${projectId}:${number}`;
+  const iconButton = (name, label, title, attrs = '') => `<button type="button" class="icon-btn" aria-label="${esc(label)}" title="${esc(title)}" ${attrs}>${icon(name)}</button>`;
+  function issueRow(p, i, ui) {
+    const key = issueKey(p.id, i.number);
     const labels = (i.labels || []).map((l) => `<span class="label">${esc(l)}</span>`).join(' ');
     const waits = (i.waitsOn || []).length ? ` <span class="dim">waits on ${i.waitsOn.map(waitsOn).join(', ')}</span>` : '';
-    return `<li>${issueNumber(i)} ${esc(i.title)} ${labels}${waits}</li>`;
+    const parked = !!laterLabel(i);
+    const target = `data-project="${esc(p.id)}" data-number="${esc(i.number)}"`;
+    const actions = ` <span class="row-actions">${iconButton('later', 'Later', parked ? 'Remove the later label' : 'Park this issue with the later label', `data-issue-later ${target} aria-pressed="${parked}"`)}`
+      + `${iconButton('copy', 'Copy analyze command', 'Copy the analyze command', `data-issue-copy="/tdd-flow:analyze-requirements ${esc(i.number)}"`)}`
+      + `${iconButton('tag', 'Edit labels', 'Edit labels', `data-issue-labels ${target}`)}</span>`;
+    const error = ui.errors && ui.errors[key] ? ` <span class="error" role="alert">${esc(ui.errors[key])}</span>` : '';
+    return `<li>${issueNumber(i)} ${esc(i.title)} ${labels}${waits}${actions}${error}</li>`;
   }
-  function projectIssues(p) {
-    if (p.reason) return `<h2>${esc(p.name)}</h2>\n<p class="notice">unavailable: ${esc(p.reason)}</p>`;
-    const groups = ISSUE_GROUPS.map(([group, title]) => {
-      const list = (p.issues || []).filter((i) => i.group === group);
-      return `<h3>${esc(title)} <span class="dim">${list.length}</span></h3>\n${list.length ? `<ul class="issues">\n${list.map(issueRow).join('\n')}\n</ul>` : '<p class="empty">no issues in this group</p>'}`;
-    });
-    return `<h2>${esc(p.name)}</h2>\n${groups.join('\n')}`;
+  function projectIssues(ui) {
+    return (p) => {
+      if (p.reason) return `<h2>${esc(p.name)}</h2>\n<p class="notice">unavailable: ${esc(p.reason)}</p>`;
+      const groups = ISSUE_GROUPS.map(([group, title]) => {
+        const list = (p.issues || []).filter((i) => i.group === group);
+        return `<h3>${esc(title)} <span class="dim">${list.length}</span></h3>\n${list.length ? `<ul class="issues">\n${list.map((i) => issueRow(p, i, ui)).join('\n')}\n</ul>` : '<p class="empty">no issues in this group</p>'}`;
+      });
+      return `<h2>${esc(p.name)}</h2>\n${groups.join('\n')}`;
+    };
   }
-  function renderIssues(issues, shown) {
+  // The label dialog: every repository label as a checkbox, a field for a new one. Its state lives in the page controller.
+  function labelDialog(dlg, projects) {
+    const p = (projects || []).find((x) => x.id === dlg.project);
+    const names = [...new Set([...((p && p.labels) || []), ...dlg.orig])];
+    const boxes = names.map((n, k) => `<label><input type="checkbox" id="dlg-label-${k}" data-dlg-label="${esc(n)}"${dlg.ticks.has(n) ? ' checked' : ''}> ${esc(n)}</label>`).join('\n');
+    return `<div role="dialog" aria-modal="true" aria-labelledby="labels-title">
+<h2 id="labels-title">Labels of #${esc(dlg.number)}</h2>
+${boxes}
+<span>New label</span> <input type="text" id="dlg-new" aria-label="New label" value="${esc(dlg.name)}">
+${dlg.error ? `<p class="error" role="alert">${esc(dlg.error)}</p>` : ''}
+<p><button type="button" data-dlg="save"${dlg.saving ? ' disabled' : ''}>Save</button> <button type="button" data-dlg="cancel">Cancel</button></p>
+</div>`;
+  }
+  function renderIssues(issues, shown, ui = {}) {
     if (!issues) return '<p class="empty">loading issues…</p>';
     const list = shown(issues.projects);
-    return list.length ? list.map(projectIssues).join('\n') : '<p class="empty">no projects</p>';
+    const dialog = ui.dialog ? labelDialog(ui.dialog, issues.projects) : '';
+    return `${list.length ? list.map(projectIssues(ui)).join('\n') : '<p class="empty">no projects</p>'}${dialog}`;
   }
 
   /** The overview page. tab: waiting | specs | issues | queue | timing (default: waiting when something waits, else specs); timing and issues: the /api/timing and /api/issues answers, unset until loaded. */
-  function renderOverview(data, filter, tab, timing, issues) {
+  function renderOverview(data, filter, tab, timing, issues, ui) {
     const known = data.projects || [];
     const all = !filter || filter === 'all';
     const shown = (list) => (list || []).filter((p) => all || p.id === filter);
@@ -159,7 +189,7 @@
     const tabs = [
       { id: 'waiting', label: 'Waiting for you', count: waiting.length, alert: waiting.length > 0, html: `<h2 class="sr">Waiting for you</h2>\n${waiting.length ? specGrid('waiting', WAITING_COLS, waiting) : '<p class="empty">nothing waiting for you</p>'}` },
       { id: 'specs', label: 'Specs', count: total('rows'), html: projects.map(projectSpecs).join('\n') },
-      { id: 'issues', label: 'Issues', html: renderIssues(issues, shown) },
+      { id: 'issues', label: 'Issues', html: renderIssues(issues, shown, ui) },
       { id: 'queue', label: 'Queue', count: total('queue'), html: queued.length ? queued.map((p) => `${projectHead(p, p.queue.length)}\n${queueGrid(p)}`).join('\n') : '<p class="empty">no approved spec is waiting to start</p>' },
       { id: 'timing', label: 'Timing', html: timing ? renderTiming({ ...timing, projects: shown(timing.projects) }, !all) : '<p class="empty">loading times…</p>' },
     ];
@@ -349,6 +379,8 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
     let detail = null;
     let timing = null;
     let issues = null;
+    const ui = { errors: {}, dialog: null }; // row errors and the open label dialog survive a live re-render
+    const busy = new Set();
     let identity = ''; // the detail's strip as last written
 
     const send = async (url, body) => {
@@ -395,6 +427,76 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       setTimeout(() => { button.textContent = label; }, COPIED_MS);
     };
 
+    const issueByKey = (project, number) => {
+      const p = ((issues && issues.projects) || []).find((x) => x.id === project);
+      return p && (p.issues || []).find((x) => String(x.number) === String(number));
+    };
+    const labelsButton = (project, number) => root.querySelector(`[data-issue-labels][data-project="${project}"][data-number="${number}"]`);
+    // One label change at a time per issue: a second click while the first is in flight is ignored.
+    const changeLabels = async (project, number, add, remove) => {
+      const key = issueKey(project, number);
+      if (busy.has(key)) return { ok: false, busy: true };
+      busy.add(key);
+      const res = await send('/api/action/issue-labels', { project, number: Number(number), add, remove });
+      busy.delete(key);
+      if (res.ok) delete ui.errors[key]; else if (!ui.dialog) ui.errors[key] = res.error;
+      return res;
+    };
+    const toggleLater = async (button) => {
+      const project = button.getAttribute('data-project');
+      const number = button.getAttribute('data-number');
+      const issue = issueByKey(project, number);
+      const stored = issue && laterLabel(issue);
+      const res = await changeLabels(project, number, stored ? [] : [LATER_LABEL], stored ? [stored] : []);
+      if (res.busy) return;
+      if (res.ok) await loadIssues(); else renderOverviewPage();
+    };
+    const copyCommand = async (button) => {
+      const label = button.getAttribute('aria-label');
+      const title = button.getAttribute('title');
+      let said = 'Copied';
+      try { await navigator.clipboard.writeText(button.getAttribute('data-issue-copy')); } catch { said = 'Copy failed'; }
+      button.setAttribute('aria-label', said);
+      button.setAttribute('title', said);
+      setTimeout(() => { button.setAttribute('aria-label', label); button.setAttribute('title', title); }, COPIED_MS);
+    };
+    const openDialog = (button) => {
+      const project = button.getAttribute('data-project');
+      const number = button.getAttribute('data-number');
+      const issue = issueByKey(project, number) || { labels: [] };
+      const orig = [...(issue.labels || [])];
+      ui.dialog = { project, number, orig, ticks: new Set(orig), name: '', error: '', saving: false };
+      renderOverviewPage();
+      const first = root.querySelector('[role="dialog"] input');
+      if (first) first.focus();
+    };
+    const closeDialog = () => {
+      const { project, number } = ui.dialog;
+      ui.dialog = null;
+      renderOverviewPage();
+      const opener = labelsButton(project, number);
+      if (opener) opener.focus();
+    };
+    const saveDialog = async () => {
+      const dlg = ui.dialog;
+      if (dlg.saving) return;
+      const name = dlg.name.trim();
+      const add = [...dlg.ticks].filter((l) => !dlg.orig.includes(l));
+      if (name && !add.includes(name)) add.push(name);
+      const remove = dlg.orig.filter((l) => !dlg.ticks.has(l));
+      if (!add.length && !remove.length) return;
+      dlg.saving = true;
+      dlg.error = '';
+      const res = await changeLabels(dlg.project, dlg.number, add, remove);
+      dlg.saving = false;
+      if (ui.dialog !== dlg) return;
+      if (!res.ok) { dlg.error = res.error; renderOverviewPage(); return; }
+      closeDialog();
+      await loadIssues();
+      const opener = labelsButton(dlg.project, dlg.number);
+      if (opener) opener.focus();
+    };
+
     // Selector that finds the focused element again after the overview is rendered anew.
     const focusKey = () => {
       const el = root.ownerDocument && root.ownerDocument.activeElement;
@@ -409,7 +511,8 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       // The tab of the first render stays chosen: a spec that starts waiting later only raises the number on its tab.
       if (!state.tab) state.tab = (data.waiting || []).length ? 'waiting' : 'specs';
       const key = focusKey();
-      root.innerHTML = renderOverview(data, state.filter, state.tab, timing, issues);
+      root.innerHTML = renderOverview(data, state.filter, state.tab, timing, issues, ui);
+      if (ui.dialog) { const f = root.querySelector('#dlg-new'); if (f) f.value = ui.dialog.name; }
       const again = key && root.querySelector(key);
       if (again) again.focus({ preventScroll: true });
     };
@@ -499,7 +602,15 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       const queueBtn = t.closest('[data-action="queue"]');
       const tabBtn = t.closest('[role="tab"]');
       const copyBtn = t.closest('[data-copy]');
-      if (queueBtn) runQueue(queueBtn);
+      const laterBtn = t.closest('[data-issue-later]');
+      const issueCopy = t.closest('[data-issue-copy]');
+      const labelsBtn = t.closest('[data-issue-labels]');
+      const dlgBtn = t.closest('[data-dlg]');
+      if (laterBtn) toggleLater(laterBtn);
+      else if (issueCopy) copyCommand(issueCopy);
+      else if (labelsBtn) openDialog(labelsBtn);
+      else if (dlgBtn && ui.dialog) { if (dlgBtn.getAttribute('data-dlg') === 'save') saveDialog(); else closeDialog(); }
+      else if (queueBtn) runQueue(queueBtn);
       else if (tabBtn) showTab(tabBtn.getAttribute('data-tab-group'), tabBtn.getAttribute('data-tab'));
       else if (copyBtn) copy(copyBtn);
       else if (openBtn) open(openBtn.getAttribute('data-open-project'), openBtn.getAttribute('data-open-slug'));
@@ -508,6 +619,7 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
     });
     // Left and right arrows move between the tabs of one set.
     root.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && ui.dialog) { closeDialog(); return; }
       const step = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
       const tabBtn = step && ev.target.closest('[role="tab"]');
       if (!tabBtn) return;
@@ -516,7 +628,16 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       const ids = [...root.querySelectorAll(`[role="tab"][data-tab-group="${group}"]`)].map((b) => b.getAttribute('data-tab'));
       showTab(group, ids[(ids.indexOf(tabBtn.getAttribute('data-tab')) + step + ids.length) % ids.length]);
     });
+    root.addEventListener('input', (ev) => {
+      if (ui.dialog && ev.target.getAttribute('id') === 'dlg-new') ui.dialog.name = ev.target.value;
+    });
     root.addEventListener('change', (ev) => {
+      const tick = ui.dialog && ev.target.closest('[data-dlg-label]');
+      if (tick) {
+        const on = typeof tick.checked === 'boolean' ? tick.checked : tick.hasAttribute('checked');
+        ui.dialog.ticks[on ? 'add' : 'delete'](tick.getAttribute('data-dlg-label'));
+        return;
+      }
       const select = ev.target.closest('select');
       if (!select) return;
       state.filter = select.value;

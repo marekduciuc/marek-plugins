@@ -919,3 +919,142 @@ test('AC-7 / EC-10 two overlapping issue reads: an older answer arriving late do
   assert.ok(text.includes('Newer answer'), 'newer data is shown');
   assert.ok(!text.includes('Older answer'), 'older data did not overwrite it');
 });
+
+// ---- Issues tab: row actions and the label dialog (AC-8, AC-9) ----
+// Assumed page contract: a row (<li>) per issue holds icon buttons found by accessible name (aria-label): /later/ (aria-pressed), /copy/, /edit labels/;
+// the dialog is [role="dialog"] with a <label> per repository label wrapping a checkbox, a text field labelled "New label", buttons "Save" and "Cancel".
+// A change posts {project, number, add, remove} to /api/action/issue-labels.
+function issuesFixture({ labels, issues, failWith }) {
+  const r = page();
+  const dom = miniDom();
+  const posts = [];
+  const gets = { issues: 0 };
+  const state = { failWith };
+  const data = { projects: [{ id: 'p1', name: 'Alpha', labels, issues }] };
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const fetchFn = async (url, opts = {}) => {
+    if (opts.method === 'POST') {
+      posts.push({ url, body: JSON.parse(opts.body) });
+      if (state.failWith) return { ok: false, status: 409, json: async () => ({}), text: async () => `${state.failWith}\n` };
+      return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+    }
+    if (url === '/api/issues') gets.issues += 1;
+    return { ok: true, status: 200, json: async () => (url === '/api/issues' ? JSON.parse(JSON.stringify(data)) : {}), text: async () => '' };
+  };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async () => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(overviewData()) }); await tick(); };
+  const open = async () => { await push(); dom.dispatch(dom.$('[data-tab="issues"]'), 'click'); await tick(); };
+  const row = (n) => dom.root.querySelectorAll('li').find((li) => li.textContent.includes(`#${n}`));
+  const button = (n, re) => row(n).querySelectorAll('button').find((b) => re.test(b.getAttribute('aria-label') || ''));
+  return { dom, posts, gets, state, data, push, open, row, button };
+}
+const LATER_BTN = /^(?!.*edit).*later/i;
+
+test('AC-8 row actions: later posts add or remove in the stored spelling and reads again, pressed state follows, a refusal shows in its row, copy writes the analyze command, a double click posts once', async () => {
+  const f = issuesFixture({ labels: ['Later', 'bug'], issues: [
+    { number: 5, title: 'Plain', url: 'https://github.com/o/r/issues/5', labels: ['bug'], group: 'now', waitsOn: [] },
+    { number: 6, title: 'Parked', url: 'https://github.com/o/r/issues/6', labels: ['Later'], group: 'later', waitsOn: [] },
+  ] });
+  await f.open();
+  assert.strictEqual(f.button(5, LATER_BTN).getAttribute('aria-pressed'), 'false');
+  assert.strictEqual(f.button(6, LATER_BTN).getAttribute('aria-pressed'), 'true');
+  assert.ok(f.button(5, LATER_BTN).getAttribute('title'), 'tooltip');
+  // add, double click: one post
+  const before = f.gets.issues;
+  const b5 = f.button(5, LATER_BTN);
+  f.dom.dispatch(b5, 'click');
+  f.dom.dispatch(b5, 'click');
+  await tick();
+  assert.strictEqual(f.posts.length, 1, 'a double click posts once');
+  assert.strictEqual(f.posts[0].url, '/api/action/issue-labels');
+  assert.deepStrictEqual([f.posts[0].body.project, f.posts[0].body.number, f.posts[0].body.add, f.posts[0].body.remove || []], ['p1', 5, ['later'], []]);
+  assert.ok(f.gets.issues > before, 'issues are read again after success');
+  // remove uses the stored spelling
+  f.dom.dispatch(f.button(6, LATER_BTN), 'click');
+  await tick();
+  assert.strictEqual(f.posts.length, 2);
+  assert.deepStrictEqual([f.posts[1].body.number, f.posts[1].body.add || [], f.posts[1].body.remove], [6, [], ['Later']]);
+  // pressed state follows the data read again
+  f.data.projects[0].issues[0].labels = ['bug', 'later'];
+  f.state.failWith = 'gh said no';
+  f.dom.dispatch(f.button(6, LATER_BTN), 'click');
+  await tick();
+  assert.ok(f.row(6).textContent.includes('gh said no'), 'a refusal shows in its row');
+  assert.ok(!f.row(5).textContent.includes('gh said no'), 'not in another row');
+  // copy
+  const written = [];
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async (t) => { written.push(t); } } }, configurable: true, writable: true });
+  try {
+    const copyBtn = f.button(5, /copy/i);
+    f.dom.dispatch(copyBtn, 'click');
+    await tick();
+    assert.deepStrictEqual(written, ['/tdd-flow:analyze-requirements 5']);
+    const shown = (f.button(5, /cop/i) || copyBtn);
+    assert.ok(/copied/i.test(`${shown.textContent} ${shown.getAttribute('aria-label')} ${shown.getAttribute('title')}`), 'copy is confirmed on the button');
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved); else delete globalThis.navigator;
+  }
+});
+
+test('AC-9 label dialog: ticks of every repository label, one request with only the differences and the new name, error keeps it open with its input, unchanged save, Escape and Cancel send nothing, focus returns, a live event keeps the ticks', async () => {
+  const f = issuesFixture({ labels: ['Later', 'bug', 'wip'], issues: [
+    { number: 5, title: 'Plain', url: 'https://github.com/o/r/issues/5', labels: ['bug'], group: 'now', waitsOn: [] },
+  ] });
+  await f.open();
+  const dlg = () => f.dom.$('[role="dialog"]');
+  const box = (name) => dlg().querySelectorAll('label').find((l) => l.textContent.trim() === name).querySelector('input');
+  const checked = (el) => el.checked === true || el.hasAttribute('checked');
+  const tick1 = (name) => { const el = box(name); const on = !checked(el); el.checked = on; if (on) el.setAttribute('checked', ''); else el.removeAttribute('checked'); f.dom.dispatch(el, 'change'); };
+  const nameField = () => dlg().querySelectorAll('input').find((i) => /new label/i.test(i.getAttribute('aria-label') || '') || /new label/i.test((i.parent && i.parent.textContent) || ''));
+  const press = (text) => f.dom.dispatch(dlg().querySelectorAll('button').find((b) => b.textContent.trim() === text), 'click');
+  const opener = () => f.button(5, /edit labels/i);
+  const openDialog = async () => { opener().focus(); f.dom.dispatch(opener(), 'click'); await tick(); };
+
+  await openDialog();
+  assert.deepStrictEqual(['Later', 'bug', 'wip'].map((n) => checked(box(n))), [false, true, false], 'every label, the issue own ticked');
+  press('Save');
+  await tick();
+  assert.strictEqual(f.posts.length, 0, 'nothing changed: no request');
+  // change ticks, type a new name, a live event arrives
+  tick1('wip'); tick1('bug');
+  const field = nameField();
+  field.value = 'Brand New';
+  f.dom.dispatch(field, 'input');
+  await f.push();
+  assert.ok(dlg(), 'dialog survives a live event');
+  assert.deepStrictEqual(['bug', 'wip'].map((n) => checked(box(n))), [false, true], 'ticks survive a live event');
+  assert.strictEqual(nameField().value, 'Brand New', 'typed name survives');
+  // error keeps it open
+  f.state.failWith = 'edit failed';
+  press('Save');
+  await tick();
+  assert.strictEqual(f.posts.length, 1);
+  assert.ok(dlg() && dlg().textContent.includes('edit failed'), 'error shown in the open dialog');
+  assert.deepStrictEqual(['bug', 'wip'].map((n) => checked(box(n))), [false, true], 'ticks kept after an error');
+  assert.strictEqual(nameField().value, 'Brand New', 'name kept after an error');
+  // success: only differences, closes, reads again, focus back
+  f.state.failWith = '';
+  const before = f.gets.issues;
+  press('Save');
+  await tick();
+  const body = f.posts[1].body;
+  assert.deepStrictEqual([body.project, body.number, [...body.add].sort(), body.remove], ['p1', 5, ['Brand New', 'wip'], ['bug']]);
+  assert.ok(!dlg(), 'dialog closed on success');
+  assert.ok(f.gets.issues > before, 'issues read again');
+  assert.strictEqual(f.dom.active, opener(), 'focus on the opening button');
+  // Escape and Cancel: nothing sent, focus back
+  await openDialog();
+  tick1('wip');
+  f.dom.dispatch(dlg(), 'keydown', { key: 'Escape' });
+  await tick();
+  assert.ok(!dlg(), 'Escape closes');
+  assert.strictEqual(f.dom.active, opener(), 'focus back after Escape');
+  await openDialog();
+  tick1('wip');
+  press('Cancel');
+  await tick();
+  assert.ok(!dlg(), 'Cancel closes');
+  assert.strictEqual(f.dom.active, opener(), 'focus back after Cancel');
+  assert.strictEqual(f.posts.length, 2, 'Escape and Cancel sent nothing');
+});
