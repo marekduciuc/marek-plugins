@@ -3729,7 +3729,8 @@ else if (a[0] === 'issue' && a[1] === 'edit') { const i = db.repos[arg('-R')].is
 else if (a[0] === 'pr' && a[1] === 'list') { const head = a.includes('--head') ? arg('--head') : null; console.log(JSON.stringify(db.prs.filter((p) => !head || p.headRefName === head))); }
 else if (a[0] === 'pr' && a[1] === 'create') {
   const head = arg('--head'); const number = Math.max(0, ...db.prs.map((p) => p.number)) + 1; const url = 'https://example.test/pr/' + number;
-  const oid = execFileSync('git', ['-C', db.origin, 'rev-parse', 'refs/heads/' + head]).toString().trim();
+  let originDir = db.origin; try { originDir = execFileSync('git', ['config', '--get', 'remote.origin.url']).toString().trim() || db.origin; } catch {} // the origin of the repo gh runs in
+  const oid = execFileSync('git', ['-C', originDir, 'rev-parse', 'refs/heads/' + head]).toString().trim();
   db.prs.push({ number, state: 'OPEN', url, headRefName: head, headRefOid: oid, baseRefName: arg('--base'), title: arg('--title') }); save(); console.log(url);
 }
 else if (a[0] === 'pr' && a[1] === 'view') { const p = prOf(a[2]); if (!p) fail('no pull requests found for branch "' + a[2] + '"'); console.log(JSON.stringify(p)); }
@@ -4528,4 +4529,1959 @@ test('pipeline Queue column lists the effective order, wave 1 before wave 2 (AC-
   assert.deepStrictEqual(r.result.queue.map((x) => x.wave), [1, 1, 2, 2]);
   assert.ok(r.result.queue.every((x) => 'why' in x));
   assert.deepStrictEqual(r.result.queue.map((x) => x.slug), slugsOf(queueOrder(dir, { action: 'show' })));
+});
+
+// T-1 / AC-1: phase changes are timed in the run file.
+test('AC-1 phase records timed phases entries in the run file and they survive run-report and merge-pr save', () => {
+  const { dir, wt, url, mergePr } = mergeRepo({ permit: false, checks: [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }] });
+  const before = runFile(dir, '12-csv');
+  fs.writeFileSync(path.join(wt, '.tdd-flow/state.json'), '{"feature":"12-csv","phase":"IDLE","task":"T-2"}\n');
+  // Output of phase is unchanged.
+  assert.deepStrictEqual(run(wt, 'phase', { phase: 'RED' }).result, { phase: 'RED', previous: 'IDLE' });
+  run(wt, 'phase', { phase: 'RED' }); // repeat with the open phase and task: no new entry
+  run(wt, 'phase', { phase: 'GREEN' });
+  run(wt, 'phase', { phase: 'IDLE' });
+  run(dir, 'run-report', { slug: '12-csv', status: 'running', session: 's-1' });
+  const phases = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(phases.map((p) => [p.phase, p.task]), [['RED', 'T-2'], ['GREEN', 'T-2']]);
+  for (const p of phases) assert.ok(!Number.isNaN(Date.parse(p.start)) && !Number.isNaN(Date.parse(p.end)), JSON.stringify(p));
+  assert.strictEqual(phases[0].end, phases[1].start);
+  // REVIEW is recorded as lower-case review.
+  run(wt, 'phase', { phase: 'REVIEW' });
+  run(wt, 'phase', { phase: 'IDLE' });
+  assert.strictEqual(runFile(dir, '12-csv').phases[2].phase, 'review');
+  // merge-pr's save() keeps phases and the other fields (a done run with a PR, so merge-pr reaches the checks).
+  run(dir, 'run-report', { slug: '12-csv', status: 'done', prUrl: url, session: 's-1' });
+  assert.strictEqual(mergePr({ watch: true }).result.step, 'checks');
+  const after = runFile(dir, '12-csv');
+  assert.strictEqual(after.phases.length, 3);
+  assert.strictEqual(after.slug, before.slug);
+  assert.strictEqual(after.session, 's-1');
+  // A state.json naming another feature creates no run file and does not fail.
+  const other = repo();
+  other.write('.tdd-flow/state.json', '{"feature":"other","phase":"IDLE","task":"T-2"}\n');
+  assert.deepStrictEqual(run(other.dir, 'phase', { phase: 'RED' }).result, { phase: 'RED', previous: 'IDLE' });
+  assert.strictEqual(fs.existsSync(runFilePath(other.dir, '12-csv')), false);
+  assert.strictEqual(fs.existsSync(runFilePath(other.dir, 'other')), false);
+});
+
+// T-2 / AC-2: startup and waiting time are timed in the run file.
+test('AC-2 phases get a startup entry and a waiting entry with its kind, closed in order, earlier entries kept', () => {
+  const w = withWorktree();
+  const status = run(w.dir, 'worktree', { slug: '12-csv' }); // the run starts: run file `starting`
+  assert.strictEqual(status.ok, true, status.error);
+  assert.strictEqual(runFile(w.dir, '12-csv').status, 'starting');
+  fs.writeFileSync(path.join(w.wt, '.tdd-flow/state.json'), '{"feature":"12-csv","phase":"IDLE","task":"T-2"}\n');
+  runStateHook.record({ session_id: 's-1-uuid', cwd: w.wt, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
+  run(w.wt, 'phase', { phase: 'RED' });
+  run(w.wt, 'phase', { phase: 'GREEN' });
+  const phases = runFile(w.dir, '12-csv').phases || [];
+  assert.deepStrictEqual(phases.map((p) => p.phase), ['startup', 'waiting', 'RED', 'GREEN']);
+  assert.strictEqual(phases[1].kind, 'permission');
+  assert.strictEqual(phases[0].end, phases[1].start);
+  assert.strictEqual(phases[1].end, phases[2].start);
+  for (const p of phases.slice(0, 3)) assert.ok(Date.parse(p.end) >= Date.parse(p.start), JSON.stringify(p));
+  // A restart of the spec keeps the earlier entries and appends new ones.
+  const before = phases.map((p) => JSON.stringify(p));
+  run(w.wt, 'phase', { phase: 'IDLE' });
+  run(w.dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'x' });
+  const after = (runFile(w.dir, '12-csv').phases || []).map((p) => JSON.stringify(p));
+  assert.deepStrictEqual(after.slice(0, 3), before.slice(0, 3));
+  assert.strictEqual(JSON.parse(after[3]).phase, 'GREEN');
+});
+
+// T-2 / AC-2: a CI wait is timed as a `ci` entry (ci-watch), earlier entries are kept.
+test('AC-2 ci-watch records a ci entry from the first pending call to the final verdict, earlier entries kept', () => {
+  const { dir } = githubRepo();
+  run(dir, 'run-report', { slug: '12-csv', status: 'running', session: 's-1' });
+  run(dir, 'phase', { phase: 'RED' });
+  run(dir, 'phase', { phase: 'IDLE' });
+  const checks = (bucket) => ({ out: JSON.stringify([{ name: 't', state: 'X', bucket, link: '', workflow: 'ci' }]), code: bucket === 'pending' ? 8 : 0 });
+  const gh = (bucket) => scriptedGh({ 'pr checks': checks(bucket), 'pr view': { out: '{"reviewDecision":"APPROVED"}' } });
+  assert.strictEqual(run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, gh('pending')).again, true);
+  const waiting = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(waiting.map((p) => p.phase), ['RED', 'ci']);
+  assert.strictEqual(waiting[1].end, null);
+  assert.strictEqual(run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, gh('pending')).again, true);
+  assert.strictEqual(runFile(dir, '12-csv').phases.length, 2, 'a second pending call continues the same ci entry');
+  assert.strictEqual(run(dir, 'ci-watch', { pr: 5, callSeconds: 1 }, gh('pass')).result.status, 'passed');
+  const phases = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(phases.map((p) => p.phase), ['RED', 'ci']);
+  assert.deepStrictEqual(phases[0], waiting[0]);
+  assert.ok(phases[1].end && Date.parse(phases[1].end) >= Date.parse(phases[1].start), JSON.stringify(phases[1]));
+});
+
+// T-2 / AC-2: merge-pr waiting for checks is timed as a `ci` entry too.
+test('AC-2 merge-pr waiting for checks records a ci entry and keeps the earlier entries', () => {
+  const { dir, wt, mergePr } = mergeRepo({ checks: [{ name: 'test', state: 'PENDING', bucket: 'pending', link: '', workflow: 'ci' }] });
+  run(wt, 'phase', { phase: 'RED' });
+  run(wt, 'phase', { phase: 'IDLE' });
+  const out = mergePr();
+  assert.strictEqual(out.result.step, 'checks', JSON.stringify(out));
+  const phases = runFile(dir, '12-csv').phases;
+  assert.deepStrictEqual(phases.map((p) => p.phase), ['RED', 'ci']);
+  assert.ok(Date.parse(phases[0].end) <= Date.parse(phases[1].start), JSON.stringify(phases));
+});
+
+// T-2 / AC-2: answer-decision ends the open waiting entry.
+test('AC-2 answer-decision closes the open waiting entry, not before its start', () => {
+  const b = blockedSpec();
+  runStateHook.record({ session_id: 'old-1', cwd: b.wt, hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
+  const open = b.runFileJson().phases.filter((p) => p.phase === 'waiting' && !p.end);
+  assert.strictEqual(open.length, 1, JSON.stringify(b.runFileJson().phases));
+  const r = b.answer({});
+  assert.strictEqual(r.ok, true, r.error);
+  const waiting = b.runFileJson().phases.filter((p) => p.phase === 'waiting');
+  assert.strictEqual(waiting.length, 1);
+  assert.strictEqual(waiting[0].kind, 'permission');
+  assert.ok(waiting[0].end && Date.parse(waiting[0].end) >= Date.parse(waiting[0].start), JSON.stringify(waiting[0]));
+  assert.ok(!b.runFileJson().phases.some((p) => !p.end && p.phase === 'waiting'));
+});
+
+// ---------- AC-26: spec writing is timed ----------
+const analysisDir = (dir) => path.join(path.resolve(dir, execFileSync('git', ['-C', dir, 'rev-parse', '--git-common-dir']).toString().trim()), 'tdd-flow', 'analysis');
+
+test('AC-26 analysis-time stores a pending start, end appends the run to <slug>.json, an unknown id writes nothing, approve adds approvedAt', () => {
+  const { dir, call } = approveRepo();
+  const dirOf = analysisDir(dir);
+  const started = call('analysis-time', { event: 'start' });
+  assert.strictEqual(started.ok, true, started.error);
+  const id = started.result.id;
+  assert.ok(id);
+  const pending = path.join(dirOf, 'pending', `${id}.json`);
+  const { start } = JSON.parse(fs.readFileSync(pending, 'utf8'));
+  assert.ok(start);
+  const ended = call('analysis-time', { event: 'end', id, slug: 'b', mode: 'new', status: 'done', relayRun: 'abc' });
+  assert.strictEqual(ended.ok, true, ended.error);
+  assert.strictEqual(fs.existsSync(pending), false);
+  const file = path.join(dirOf, 'b.json');
+  const runs = JSON.parse(fs.readFileSync(file, 'utf8')).runs;
+  assert.strictEqual(runs.length, 1);
+  assert.deepStrictEqual([runs[0].mode, runs[0].start, runs[0].status], ['new', start, 'done']);
+  assert.ok(runs[0].end);
+  // An end without a pending file answers an error and writes nothing.
+  const bad = call('analysis-time', { event: 'end', id: 'nope', slug: 'b', mode: 'recheck', status: 'done', relayRun: 'abc' });
+  assert.strictEqual(bad.ok, false);
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).runs.length, 1);
+  assert.strictEqual(fs.existsSync(path.join(dirOf, 'nope.json')), false);
+  // approve writes approvedAt to the same file.
+  assert.strictEqual(call('approve', { slug: 'b' }).ok, true);
+  const after = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(after.approvedAt);
+  assert.strictEqual(after.runs.length, 1);
+});
+
+/** The `// analysis timing` block of analyze-requirements.js as a function of (cli, body, relayRun). */
+function timedAnalysisFn() {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const block = src.match(/\/\/ analysis timing\n[\s\S]*?\/\/ end analysis timing/)[0];
+  return new Function('log', 'recheck', 'opt', `${block}\nreturn timedAnalysis;`)(() => {}, false, {});
+}
+
+test('AC-26 timedAnalysis sends start first and end last with relayRun and the body status, rethrows body errors and survives a failing analysis-time', async () => {
+  const timed = timedAnalysisFn();
+  const stub = (failTiming) => {
+    const calls = [];
+    const cli = async (cmd, input) => {
+      calls.push({ cmd, input });
+      if (failTiming && cmd === 'analysis-time') throw new Error('timing down');
+      return { ok: true, result: { id: 'p1' } };
+    };
+    return { cli, calls };
+  };
+  const a = stub();
+  assert.deepStrictEqual(await timed(a.cli, async () => ({ status: 'needs_clarification', slug: 's' }), 'rr'), { status: 'needs_clarification', slug: 's' });
+  assert.deepStrictEqual(a.calls.map((c) => [c.cmd, c.input.event]), [['analysis-time', 'start'], ['analysis-time', 'end']]);
+  assert.strictEqual(a.calls[1].input.id, 'p1');
+  assert.strictEqual(a.calls[1].input.relayRun, 'rr');
+  assert.strictEqual(a.calls[1].input.status, 'needs_clarification');
+  const b = stub();
+  const boom = new Error('body broke');
+  await assert.rejects(timed(b.cli, async () => { throw boom; }, 'rr'), (e) => e === boom);
+  assert.strictEqual(b.calls[b.calls.length - 1].input.status, 'failed');
+  const c = stub(true);
+  assert.deepStrictEqual(await timed(c.cli, async () => ({ status: 'done' }), 'rr'), { status: 'done' });
+});
+
+test('AC-26 a refused repeat at context makes analyze-requirements throw with repeatBlocked and sends no analysis-time and no run-failed', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8').replace(/^export const meta/m, 'const meta');
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const sent = [];
+  const agent = async (prompt) => {
+    sent.push(prompt.match(/tdd-flow (\S+) <</)[1]);
+    const out = { ok: false, repeatBlocked: true, shape: '', error: 'tdd-flow: analyze-requirements failed with these args' };
+    return { ...out, shapeHash: hashOf(out.shape) };
+  };
+  await assert.rejects(new AsyncFunction('args', 'agent', 'phase', 'log', src)({ input: 'Export CSV' }, agent, () => {}, () => {}), (e) => e.repeatBlocked === true);
+  assert.deepStrictEqual(sent, ['context']);
+});
+
+test('AC-26 analyze-requirements calls timedAnalysis( after cli(\'context\'', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const ctx = src.indexOf("cli('context'");
+  assert.ok(ctx > 0);
+  assert.ok(src.indexOf('timedAnalysis(', ctx) > ctx, 'timedAnalysis( must be called after cli(\'context\'');
+});
+
+// ---------- AC-37: analyze-requirements registers its project after the spec is written ----------
+test('AC-37 registerProject calls project-register once, never rejects, logs one line per failure; the workflow awaits it once after the synthesize agent call', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'analyze-requirements.js'), 'utf8');
+  const m = src.match(/\/\/ project registration\n[\s\S]*?\/\/ end project registration/);
+  assert.ok(m, 'analyze-requirements.js needs a block between "// project registration" and "// end project registration"');
+  const registerProject = new Function(`${m[0]}\nreturn registerProject;`)();
+  const attempt = async (reply) => {
+    const calls = [];
+    const lines = [];
+    const cli = async (cmd, input, ...rest) => {
+      calls.push({ cmd, input, rest });
+      if (reply instanceof Error) throw reply;
+      return reply;
+    };
+    await registerProject(cli, (line) => lines.push(String(line)));
+    return { calls, lines };
+  };
+  const ok = await attempt({ ok: true, result: { added: true } });
+  assert.strictEqual(ok.calls.length, 1);
+  assert.strictEqual(ok.calls[0].cmd, 'project-register');
+  assert.deepStrictEqual(ok.calls[0].input, {});
+  assert.deepStrictEqual(ok.lines, []);
+  const bad = await attempt({ ok: false, error: 'not inside a git repository' });
+  assert.strictEqual(bad.calls.length, 1);
+  assert.strictEqual(bad.calls[0].cmd, 'project-register');
+  assert.strictEqual(bad.lines.length, 1);
+  assert.ok(bad.lines[0].includes('project-register') && bad.lines[0].includes('not inside a git repository'), bad.lines[0]);
+  const thrown = await attempt(new Error('relay exploded'));
+  assert.strictEqual(thrown.calls.length, 1);
+  assert.strictEqual(thrown.lines.length, 1);
+  assert.ok(thrown.lines[0].includes('project-register') && thrown.lines[0].includes('relay exploded'), thrown.lines[0]);
+
+  const outside = src.replace(m[0], '');
+  assert.strictEqual(outside.split('await registerProject(cli, log)').length - 1, 1);
+  const at = src.indexOf('await registerProject(cli, log)', src.indexOf(m[0]) + m[0].length);
+  const synth = src.indexOf("label: 'synthesize'");
+  assert.ok(synth > 0);
+  assert.ok(at > synth, 'registerProject must be awaited after the synthesize agent call');
+  assert.ok(at < src.indexOf('return {', synth), 'registerProject must be awaited before the first return { after synthesize');
+});
+
+// ---------- AC-38: what took how long inside an analysis run ----------
+test('AC-38 analysis-time end with an unreadable agent transcript still stores the run and does not throw', () => {
+  const { dir } = approveRepo();
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-projects-'));
+  const keyOf = (p) => p.replace(/[^A-Za-z0-9]/g, '-');
+  const wf = path.join(projects, keyOf(fs.realpathSync(dir)), 'sess1', 'subagents', 'workflows', 'wf_unreadable');
+  const call = (cmd, input) => run(dir, cmd, input, { TDD_FLOW_CLAUDE_PROJECTS: projects });
+  const s = call('analysis-time', { event: 'start' });
+  fs.mkdirSync(wf, { recursive: true });
+  const ts = '2026-01-01T10:00:00.000Z';
+  fs.writeFileSync(path.join(wf, 'agent-c1.jsonl'), JSON.stringify({ type: 'user', timestamp: ts, message: { role: 'user', content: 'context-UNR-1' } }) + '\n');
+  fs.mkdirSync(path.join(wf, 'agent-s1.jsonl')); // a directory: reading it as a transcript fails
+  fs.writeFileSync(path.join(wf, 'journal.jsonl'), [{ type: 'started', agentId: 'c1', label: 'context', phase: 'Context' }, { type: 'started', agentId: 's1', label: 'scope', phase: 'Draft' }].map((l) => JSON.stringify(l)).join('\n') + '\n');
+  const e = call('analysis-time', { event: 'end', id: s.result.id, slug: 'unr', mode: 'new', status: 'done', relayRun: 'UNR' });
+  assert.strictEqual(e.ok, true, e.error);
+  const runs = JSON.parse(fs.readFileSync(path.join(analysisDir(dir), 'unr.json'), 'utf8')).runs;
+  assert.strictEqual(runs[runs.length - 1].status, 'done');
+});
+
+test('AC-38 analysis-time end stores the per phase and per agent breakdown from the workflow journal and transcripts, and degrades to a reason', () => {
+  const { dir, call: _unused } = approveRepo();
+  const dirOf = analysisDir(dir);
+  const projects = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-projects-'));
+  const keyOf = (p) => p.replace(/[^A-Za-z0-9]/g, '-');
+  const mine = path.join(projects, keyOf(fs.realpathSync(dir)), 'sess1', 'subagents', 'workflows');
+  const other = path.join(projects, keyOf(fs.realpathSync(dir)) + '-other', 'sess2', 'subagents', 'workflows');
+  const jl = (lines) => lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n';
+  const asst = (id, ts, u) => ({ type: 'assistant', timestamp: ts, message: { id, usage: { input_tokens: u[0], output_tokens: u[1], cache_read_input_tokens: u[2], cache_creation_input_tokens: u[3] } } });
+  const user = (ts, text) => ({ type: 'user', timestamp: ts, message: { role: 'user', content: text } });
+  const T = (s) => `2026-01-01T10:${s}.000Z`;
+  const agent = (wf, id, label, phase, lines, meta) => {
+    fs.mkdirSync(wf, { recursive: true });
+    fs.writeFileSync(path.join(wf, `agent-${id}.jsonl`), jl(lines));
+    if (meta) fs.writeFileSync(path.join(wf, `agent-${id}.meta.json`), JSON.stringify({ model: meta }));
+    return { type: 'started', agentId: id, label, phase };
+  };
+  const folder = (root, name, relay, { cut = false, huge = false } = {}) => {
+    const wf = path.join(root, name);
+    const k = huge ? 1e6 : 1;
+    const started = [
+      agent(wf, 'c1', 'context', 'Context', [user(T('00:00'), `SECRET-PROMPT context-${relay}-1`), asst('m1', T('00:02'), [10 * k, 2, 100, 1]), asst('m1', T('00:05'), [10 * k, 5, 100, 1]), asst('m2', T('00:10'), [1, 1, 0, 0])], 'haiku'),
+      agent(wf, 's1', 'scope', 'Draft', [user(T('00:20'), 'SECRET-PROMPT'), asst('a', T('00:50'), [500, 500, 0, 0])], 'sonnet'),
+      agent(wf, 'r1', 'risk', 'Draft', [user(T('00:30'), 'x'), asst('b', T('01:00'), [100, 100, 0, 0])], 'opus'),
+      agent(wf, 'y1', 'synthesize', 'Synthesize', [user(T('01:10'), 'x'), asst('d', T('01:20'), [3, 3, 0, 0])]),
+      { type: 'started', agentId: 'ghost', label: 'ghost', phase: 'Draft' },
+    ];
+    fs.writeFileSync(path.join(wf, 'journal.jsonl'), jl([{ type: 'launched' }, 'not json at all', ...started, { type: 'result', agentId: 'c1' }]) + (cut ? '{"type":"res' : ''));
+    return wf;
+  };
+  const past = new Date(Date.now() - 3600e3);
+  const future = new Date(Date.now() + 60e3);
+  const wfOld = folder(mine, 'wf_old', 'RR', { huge: true });
+  fs.utimesSync(wfOld, past, past);
+  const wfOther = folder(other, 'wf_other', 'RR', { huge: true });
+  fs.utimesSync(wfOther, future, future);
+  const env = { TDD_FLOW_CLAUDE_PROJECTS: projects };
+  const call = (cmd, input) => run(dir, cmd, input, env);
+  const end = (relayRun, extra = {}) => {
+    const s = call('analysis-time', { event: 'start' });
+    const e = call('analysis-time', { event: 'end', id: s.result.id, slug: 'b', mode: 'new', status: 'done', ...(relayRun ? { relayRun } : {}), ...extra });
+    assert.strictEqual(e.ok, true, e.error);
+    const runs = JSON.parse(fs.readFileSync(path.join(dirOf, 'b.json'), 'utf8')).runs;
+    return runs[runs.length - 1];
+  };
+  folder(mine, 'wf_a', 'RR');
+  const r = end('RR');
+  assert.deepStrictEqual(r.breakdown.agents, [
+    { label: 'context', phase: 'Context', model: 'haiku', ms: 10000, tokens: 118 },
+    { label: 'scope', phase: 'Draft', model: 'sonnet', ms: 30000, tokens: 1000 },
+    { label: 'risk', phase: 'Draft', model: 'opus', ms: 30000, tokens: 200 },
+    { label: 'synthesize', phase: 'Synthesize', model: '', ms: 10000, tokens: 6 },
+  ]);
+  assert.deepStrictEqual(r.breakdown.phases, [
+    { phase: 'Context', start: T('00:00'), end: T('00:10'), wallMs: 10000, claudeMs: 10000, agents: 1, tokens: 118 },
+    { phase: 'Draft', start: T('00:20'), end: T('01:00'), wallMs: 40000, claudeMs: 60000, agents: 2, tokens: 1200 },
+    { phase: 'Synthesize', start: T('01:10'), end: T('01:20'), wallMs: 10000, claudeMs: 10000, agents: 1, tokens: 6 },
+  ]);
+  assert.deepStrictEqual([r.claudeMs, r.tokens], [80000, 1324]);
+  assert.ok(!JSON.stringify(r).includes('SECRET-PROMPT'));
+  // A cut-off last journal line still gives the breakdown.
+  folder(mine, 'wf_cut', 'CUT', { cut: true });
+  assert.strictEqual(end('CUT').breakdown.agents.length, 4);
+  // No folder with the relayRun, and no relayRun at all.
+  const none = end('NOPE');
+  assert.deepStrictEqual([none.breakdown, none.breakdownReason, none.status], [null, 'workflow journal not found', 'done']);
+  const norelay = end(null);
+  assert.deepStrictEqual([norelay.breakdown, norelay.breakdownReason], [null, 'no relayRun']);
+  // The token counting lives in one module that both bin/tdd-flow and transcript.cjs require.
+  const root = path.join(__dirname, '..');
+  const transcript = path.join(root, 'skills', 'review-run', 'scripts', 'transcript.cjs');
+  const holders = execFileSync('git', ['-C', root, 'grep', '-l', 'cache_read_input_tokens', '--', '.', ':!tests']).toString().trim().split('\n');
+  assert.strictEqual(holders.length, 1, holders.join(','));
+  assert.ok(!['bin/tdd-flow', 'skills/review-run/scripts/transcript.cjs'].includes(holders[0]), holders[0]);
+  // transcript.cjs cost prints the same line as before.
+  const sess = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cost-')), 'session.jsonl');
+  fs.writeFileSync(sess, jl([asst('m', T('00:00'), [10, 5, 100, 1])]));
+  const cost = execFileSync(process.execPath, [transcript, 'cost', sess]).toString().trim();
+  assert.strictEqual(cost, '1 requests in 1 transcript(s), 0.0 M tokens: 86% rereading cached context, 1% writing the cache, 9% fresh input, 4% output; 0 request(s) after a pause of over an hour');
+});
+
+const { projectId: projectIdOf } = require('../bin/console.cjs');
+
+test('AC-28 project-register writes one realpath main-checkout entry per repo to TDD_FLOW_HOME/projects.json, answers id and added, keeps concurrent entries, and refuses non-repos and unreadable files', async () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'nested', 'home');
+  const env = { TDD_FLOW_HOME: home };
+  const a = repo();
+  const wt = path.join(a.dir, '.claude', 'worktrees', 'feat');
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  const sub = path.join(a.dir, 'sub', 'dir');
+  fs.mkdirSync(sub, { recursive: true });
+  const file = path.join(home, 'projects.json');
+  const main = fs.realpathSync(a.dir);
+  const r1 = run(a.dir, 'project-register', {}, env).result;
+  assert.deepStrictEqual(r1, { path: main, name: path.basename(main), id: projectIdOf(main), added: true });
+  const r2 = run(wt, 'project-register', {}, env).result;
+  const r3 = run(sub, 'project-register', {}, env).result;
+  assert.deepStrictEqual([r2.added, r3.added, r2.path, r3.path, r2.id], [false, false, main, main, r1.id]);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { projects: [{ path: main, name: path.basename(main) }] });
+  const b = repo();
+  const mainB = fs.realpathSync(b.dir);
+  assert.strictEqual(run(b.dir, 'project-register', {}, env).result.added, true);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).projects.map((p) => p.path), [main, mainB]);
+  // Concurrent registrations keep both entries.
+  const home2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const c = repo(); const d = repo();
+  const spawnReg = (dir) => new Promise((res) => { const p = require('child_process').spawn(process.execPath, [CLI, 'project-register'], { cwd: dir, env: { ...process.env, TDD_FLOW_HOME: home2 } }); p.stdin.end('{}'); p.on('close', res); });
+  await Promise.all([spawnReg(c.dir), spawnReg(d.dir)]);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(home2, 'projects.json'), 'utf8')).projects.map((p) => p.path).sort(), [fs.realpathSync(c.dir), fs.realpathSync(d.dir)].sort());
+  assert.ok(!fs.existsSync(path.join(a.dir, 'projects.json')) && !fs.existsSync(path.join(a.dir, '.tdd-flow', 'projects.json')));
+  // Outside a git repo: an error, no file.
+  const home3 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  assert.strictEqual(run(plain, 'project-register', {}, { TDD_FLOW_HOME: home3 }).error, 'not inside a git repository');
+  assert.ok(!fs.existsSync(path.join(home3, 'projects.json')));
+  // Unreadable projects.json: an error naming the file, the file stays.
+  fs.writeFileSync(file, '{not json');
+  const bad = run(a.dir, 'project-register', {}, env);
+  assert.ok(bad.error && bad.error.includes('projects.json'), JSON.stringify(bad));
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), '{not json');
+});
+
+test('AC-29 console --add and --remove edit the registry, print one line, start no server and reject bad arguments', () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const env = { ...process.env, TDD_FLOW_HOME: home };
+  const cons = (cwd, ...args) => spawnSync(process.execPath, [CLI, 'console', ...args], { cwd, input: '', encoding: 'utf8', env, timeout: 15000 });
+  const a = repo();
+  const wt = path.join(a.dir, '.claude', 'worktrees', 'feat');
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  const sub = path.join(a.dir, 'sub');
+  fs.mkdirSync(sub);
+  const main = fs.realpathSync(a.dir);
+  const name = path.basename(main);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const list = () => JSON.parse(fs.readFileSync(path.join(home, 'projects.json'), 'utf8')).projects;
+  let r = cons(outside, '--add', a.dir);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `registered ${name} ${main}\n`], r.stderr);
+  r = cons(outside, '--add', wt);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `already registered ${name} ${main}\n`]);
+  r = cons(outside, '--add', sub);
+  assert.strictEqual(r.stdout, `already registered ${name} ${main}\n`);
+  assert.deepStrictEqual(list(), [{ path: main, name }]);
+  for (const bad of [path.join(outside, 'missing'), outside]) {
+    r = cons(a.dir, '--add', bad);
+    assert.notStrictEqual(r.status, 0);
+    assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1, r.stdout + r.stderr);
+  }
+  for (const args of [['--add', a.dir, '--remove', a.dir], ['--add'], ['--remove']]) {
+    r = cons(a.dir, ...args);
+    assert.notStrictEqual(r.status, 0, args.join(' '));
+    assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1);
+  }
+  assert.strictEqual(list().length, 1);
+  r = cons(outside, '--remove', wt);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `removed ${name} ${main}\n`]);
+  assert.deepStrictEqual(list(), []);
+  // A path gone from disk is removed by its stored path.
+  const gone = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-'));
+  fs.writeFileSync(path.join(home, 'projects.json'), JSON.stringify({ projects: [{ path: gone, name: path.basename(gone) }] }));
+  fs.rmSync(gone, { recursive: true });
+  r = cons(outside, '--remove', gone);
+  assert.deepStrictEqual([r.status, r.stdout], [0, `removed ${path.basename(gone)} ${gone}\n`]);
+  r = cons(outside, '--remove', path.join(outside, 'unknown'));
+  assert.notStrictEqual(r.status, 0);
+  assert.ok((r.stdout + r.stderr).includes(`not registered: ${path.join(outside, 'unknown')}`));
+  assert.ok(!fs.existsSync(path.join(home, 'console.json')));
+});
+
+/** Fake `gh`: `pr checks <n>` answers the JSON given for n, anything else `[]`. */
+function checksGh(byPr) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gh-')), 'gh');
+  const cases = Object.entries(byPr).map(([n, c]) => `  ${n}) echo '${JSON.stringify(c)}';;`).join('\n');
+  fs.writeFileSync(f, `#!/bin/sh\nif [ "$1" = pr ] && [ "$2" = checks ]; then\ncase "$3" in\n${cases}\n  *) echo "no checks reported" >&2; exit 1;;\nesac\nelse echo '[]'; fi\n`, { mode: 0o755 });
+  return { TDD_FLOW_GH_BIN: f };
+}
+
+test('AC-35 reviewSections lists the ## sections in file order, leaves text before the first heading out, [] without a heading', () => {
+  const { reviewSections } = require(CLI);
+  assert.strictEqual(typeof reviewSections, 'function');
+  assert.deepStrictEqual(reviewSections('intro text\n\n## T-1 round 1\nfound a\nmore\n\n## T-2 round 1\nfound b\n'),
+    [{ heading: 'T-1 round 1', text: 'found a\nmore' }, { heading: 'T-2 round 1', text: 'found b' }]);
+  assert.deepStrictEqual(reviewSections('just text\n# Title\nno section\n'), []);
+  assert.deepStrictEqual(reviewSections(''), []);
+});
+
+test('AC-35 console-read answers paths, checks, spec, timing and an unknown-view error, the same from the main checkout, a worktree and a subdirectory, and writes no file', () => {
+  const { dir, write, read } = trackedRepo();
+  const wt = fs.realpathSync(run(dir, 'worktree', { slug: '12-csv' }).result.path);
+  const main = fs.realpathSync(dir);
+  const sub = path.join(dir, 'sub', 'deep');
+  fs.mkdirSync(sub, { recursive: true });
+  const common = path.join(main, '.git');
+  write('.tdd-flow/features/12-csv/review.md', 'preface\n\n## T-1 round 1\nfound a\n\n## T-2 round 1\nfound b\n');
+  fs.mkdirSync(path.join(common, 'tdd-flow', 'runs'), { recursive: true });
+  fs.mkdirSync(path.join(common, 'tdd-flow', 'analysis'), { recursive: true });
+  fs.writeFileSync(path.join(common, 'tdd-flow', 'runs', '12-csv.json'), JSON.stringify({ slug: '12-csv', phases: [{ phase: 'RED', start: 1000, end: 2000 }] }));
+  fs.writeFileSync(path.join(common, 'tdd-flow', 'analysis', '12-csv.json'), JSON.stringify({ runs: [{ mode: 'new', status: 'done', start: 1, end: 2 }] }));
+  const env = checksGh({ 5: [{ name: 'a', state: 'SUCCESS', bucket: 'pass', workflow: 'CI' }], 6: [{ name: 'b', state: 'FAILURE', bucket: 'fail', workflow: 'CI' }] });
+  const filesBefore = () => execFileSync('find', [common, path.join(main, '.tdd-flow'), '-type', 'f', '-newer', path.join(main, '.gitignore')], { encoding: 'utf8' }).split('\n').sort().join('\n');
+  const before = filesBefore();
+  const cwds = [dir, wt, sub];
+  const answer = (input) => {
+    const all = cwds.map((c) => run(c, 'console-read', input, env));
+    all.forEach((a) => assert.deepStrictEqual(a, all[0], `same answer from every cwd for ${JSON.stringify(input)}`));
+    return all[0];
+  };
+  const paths = answer({ view: 'paths' });
+  assert.strictEqual(paths.ok, true, paths.error);
+  assert.deepStrictEqual(paths.result, { main, commonDir: fs.realpathSync(common) });
+  const checks = answer({ view: 'checks', prs: [5, 6] });
+  assert.deepStrictEqual(checks.result, { 5: 'pass', 6: 'fail' });
+  const spec = answer({ view: 'spec', slug: '12-csv' });
+  assert.strictEqual(spec.ok, true, spec.error);
+  assert.deepStrictEqual(spec.result.findings, [{ heading: 'T-1 round 1', text: 'found a' }, { heading: 'T-2 round 1', text: 'found b' }]);
+  assert.deepStrictEqual(spec.result.tasks.map((t) => [t.id, t.done]), [['T-1', false], ['T-2', false], ['T-20', false]]);
+  const timing = answer({ view: 'timing' });
+  assert.strictEqual(timing.ok, true, timing.error);
+  assert.deepStrictEqual(timing.result.runs['12-csv'].phases, [{ phase: 'RED', start: 1000, end: 2000 }]);
+  assert.strictEqual(timing.result.analysis['12-csv'].runs.length, 1);
+  const nope = answer({ view: 'nope' });
+  assert.strictEqual(nope.ok, false);
+  assert.match(nope.error, /nope/);
+  // Must not: a write.
+  assert.strictEqual(filesBefore(), before);
+  assert.ok(read('.tdd-flow/features/12-csv/review.md'));
+});
+
+test('AC-40 console-read spec answers analysis {runs, approvedAt} from the slug analysis file, {runs: []} without one', () => {
+  const { dir, write } = trackedRepo();
+  write('.tdd-flow/features/13-x/spec.md', SPEC.replace('12-csv', '13-x'));
+  const adir = path.join(fs.realpathSync(dir), '.git', 'tdd-flow', 'analysis');
+  fs.mkdirSync(adir, { recursive: true });
+  const file = {
+    runs: [
+      { mode: 'new', status: 'done', start: 1000, end: 9000, claudeMs: 5000, tokens: 1234, breakdown: { phases: [{ label: 'context', phase: 'context', model: 'm', ms: 10, tokens: 5 }], agents: [] } },
+      { mode: 'recheck', status: 'done', start: 10000, end: 11000, breakdown: null, breakdownReason: 'no workflow folder' },
+    ],
+    approvedAt: 12000,
+  };
+  fs.writeFileSync(path.join(adir, '12-csv.json'), JSON.stringify(file));
+  const a = run(dir, 'console-read', { view: 'spec', slug: '12-csv' });
+  assert.strictEqual(a.ok, true, a.error);
+  assert.deepStrictEqual(a.result.analysis, file);
+  const b = run(dir, 'console-read', { view: 'spec', slug: '13-x' });
+  assert.strictEqual(b.ok, true, b.error);
+  assert.deepStrictEqual(b.result.analysis, { runs: [] });
+});
+
+/** Starts `tdd-flow console --no-open` in cwd; resolves {child, line, url, port, token} after the first stdout line. */
+function startConsole(cwd, home, extra = []) {
+  const { spawn } = require('child_process');
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, 'console', '--no-open', ...extra], { cwd, env: { ...process.env, TDD_FLOW_HOME: home } });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('no URL line: ' + out + err)); }, 8000);
+    child.stderr.on('data', (d) => { err += d; });
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (!out.includes('\n')) return;
+      clearTimeout(timer);
+      const line = out.split('\n')[0];
+      const m = /^http:\/\/127\.0\.0\.1:(\d+)\/\?token=([0-9a-f]{32,})$/.exec(line);
+      if (!m) { child.kill('SIGKILL'); return reject(new Error('bad first line: ' + out + err)); }
+      resolve({ child, line, port: Number(m[1]), token: m[2], err: () => err, out: () => out });
+    });
+    child.on('close', (code) => { clearTimeout(timer); reject(new Error('console exited early ' + code + ': ' + out + err)); });
+  });
+}
+const stopConsole = (c) => new Promise((res) => { c.child.removeAllListeners('close'); c.child.on('close', (code, sig) => res([code, sig])); c.child.kill('SIGINT'); });
+
+test('AC-5 console --no-open prints one http://127.0.0.1:<port>/?token=<hex32+> line from any cwd, a new token per start, listens on loopback only, exits 0 on SIGINT, and is listed in the unknown command error', async () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const a = repo();
+  const wt = path.join(a.dir, '.claude', 'worktrees', 'feat');
+  a.g('worktree', 'add', '-q', '-b', 'feature/x', wt);
+  const sub = path.join(a.dir, 'sub');
+  fs.mkdirSync(sub);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const tokens = new Set();
+  for (const cwd of [a.dir, wt, sub, outside]) {
+    const c = await startConsole(cwd, home);
+    tokens.add(c.token);
+    assert.strictEqual(c.out().trim().split('\n').length, 1, c.out());
+    assert.ok(!c.out().includes('"ok"'), 'no JSON envelope');
+    // Listens on loopback: the port answers on 127.0.0.1.
+    const sock = await new Promise((res) => { const s = require('net').connect(c.port, '127.0.0.1'); s.on('connect', () => { s.destroy(); res(true); }); s.on('error', () => res(false)); });
+    assert.ok(sock, 'port answers on 127.0.0.1');
+    const lsof = spawnSync('lsof', ['-nP', '-a', '-p', String(c.child.pid), '-iTCP', '-sTCP:LISTEN'], { encoding: 'utf8' });
+    if (lsof.status === 0) { assert.match(lsof.stdout, /127\.0\.0\.1:\d+ \(LISTEN\)/); assert.ok(!/\*:\d+|\[::\]|0\.0\.0\.0/.test(lsof.stdout), lsof.stdout); }
+    assert.ok(!c.err().includes(c.token), 'token not logged');
+    const [code] = await stopConsole(c);
+    assert.strictEqual(code, 0);
+  }
+  assert.strictEqual(tokens.size, 4, 'token differs between starts');
+  const bad = spawnSync(process.execPath, [CLI, 'nope-command'], { cwd: outside, input: '{}', encoding: 'utf8' });
+  assert.ok((bad.stdout + bad.stderr).includes('console'), bad.stdout + bad.stderr);
+});
+
+test('AC-6 console refuses requests without or with a wrong token, a foreign Host or a foreign Origin with 403, serves / with the right token, and sets the security headers on every response', async () => {
+  const http = require('http');
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await startConsole(outside, home);
+  const req = (p, { method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method, headers: { Host: `127.0.0.1:${c.port}`, ...headers } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+  try {
+    const refused = [
+      await req('/'), await req('/?token='), await req('/?token=wrong'), await req('/console.js'), await req('/api/projects'),
+      await req('/api/events'), await req('/api/x', { method: 'POST', headers: { 'X-Console-Token': c.token, Origin: 'http://evil.test' } }),
+      await req('/api/x', { method: 'POST' }),
+      await req(`/?token=${c.token}`, { headers: { Host: 'evil.test' } }),
+      await req(`/?token=${c.token}`, { headers: { Host: `127.0.0.1:${c.port + 1}` } }),
+    ];
+    const bodies = new Set(refused.map((r) => r.body));
+    for (const r of refused) { assert.strictEqual(r.status, 403, r.body); assert.ok(!r.body.includes(c.token)); }
+    assert.strictEqual(bodies.size, 1, 'fixed body');
+    const okQuery = await req(`/?token=${c.token}`);
+    assert.strictEqual(okQuery.status, 200);
+    assert.match(okQuery.headers['content-type'], /^text\/html/);
+    const okHeader = await req('/', { headers: { 'X-Console-Token': c.token, Host: `localhost:${c.port}` } });
+    assert.strictEqual(okHeader.status, 200);
+    for (const r of [...refused, okQuery, okHeader]) {
+      assert.strictEqual(r.headers['referrer-policy'], 'no-referrer');
+      assert.strictEqual(r.headers['cache-control'], 'no-store');
+      assert.strictEqual(r.headers['x-content-type-options'], 'nosniff');
+      assert.match(r.headers['content-security-policy'], /default-src 'self'/);
+      assert.ok(!r.headers['set-cookie']);
+      assert.ok(!Object.keys(r.headers).some((h) => h.startsWith('access-control-')));
+    }
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-5 R1-1 console on a taken port prints one error line and exits non-zero, with no Node stack trace', async () => {
+  const net = require('net');
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const blocker = net.createServer();
+  await new Promise((res) => blocker.listen(0, '127.0.0.1', res));
+  try {
+    const r = spawnSync(process.execPath, [CLI, 'console', '--no-open', '--port', String(blocker.address().port)], { cwd: os.tmpdir(), encoding: 'utf8', env: { ...process.env, TDD_FLOW_HOME: home }, timeout: 15000 });
+    assert.notStrictEqual(r.status, 0, r.stdout + r.stderr);
+    assert.ok(r.status !== null && r.status > 0, 'exits by itself with a code');
+    const text = r.stdout + r.stderr;
+    assert.ok(!/\n\s+at /.test(text) && !text.includes('node:internal'), 'no stack trace: ' + text);
+    assert.strictEqual(text.trim().split('\n').length, 1, text);
+    assert.ok(!r.stdout.includes('http://'), 'no URL printed');
+  } finally { blocker.close(); }
+});
+
+test('AC-5 R1-2 console rejects an unknown flag with one error line and non-zero exit before starting a server', () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const r = spawnSync(process.execPath, [CLI, 'console', '--no-open', '--bogus'], { cwd: os.tmpdir(), encoding: 'utf8', env: { ...process.env, TDD_FLOW_HOME: home }, timeout: 4000 });
+  assert.ok(r.status !== null && r.status > 0, 'exits by itself with a non-zero code, got ' + r.status + ' ' + r.signal);
+  assert.ok(!r.stdout.includes('http://'), 'no server URL: ' + r.stdout);
+  assert.strictEqual((r.stdout + r.stderr).trim().split('\n').length, 1, r.stdout + r.stderr);
+});
+
+test('AC-7 console serves only the whitelisted static files, with the token rewritten into the HTML asset URLs and the font URLs of console.css, 403 without the token and 404 for any other path', async () => {
+  const http = require('http');
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const c = await startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home);
+  const dir = path.join(__dirname, '..', 'console');
+  const req = (p) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method: 'GET', headers: { Host: `127.0.0.1:${c.port}` } }, (res) => {
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('latin1') }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+  try {
+    const t = `token=${c.token}`;
+    const page = await req(`/?${t}`);
+    assert.strictEqual(page.status, 200);
+    const assets = [...page.body.matchAll(/(?:src|href)="(\/[^"]+)"/g)].map((m) => m[1]).sort();
+    for (const a of ['console.js', 'console.css']) assert.ok(page.body.includes(`/${a}?${t}`), `index.html carries ${a} with the token`);
+    for (const a of assets) {
+      assert.ok(a.endsWith(`?${t}`), 'asset URL carries the token: ' + a);
+      assert.strictEqual((await req(a.split('?')[0])).status, 403, 'no token: ' + a);
+    }
+    const types = { 'console.js': /^text\/javascript/, 'console.css': /^text\/css/, 'render.js': /^text\/javascript/ };
+    for (const [name, re] of Object.entries(types)) {
+      const r = await req(`/${name}?${t}`);
+      assert.strictEqual(r.status, 200, name);
+      assert.match(r.headers['content-type'], re, name);
+      assert.strictEqual((await req(`/${name}`)).status, 403, name + ' without token');
+      assert.strictEqual((await req(`/${name}?token=wrong`)).status, 403, name + ' wrong token');
+    }
+    const css = await req(`/console.css?${t}`);
+    const fonts = ['IBMPlexSans-Regular', 'IBMPlexSans-Medium', 'IBMPlexSans-SemiBold', 'IBMPlexMono-Medium'];
+    for (const f of fonts) {
+      assert.ok(css.body.includes(`url(/fonts/${f}.woff2?${t})`), 'font url rewritten: ' + f);
+      const r = await req(`/fonts/${f}.woff2?${t}`);
+      assert.strictEqual(r.status, 200, f);
+      assert.match(r.headers['content-type'], /^font\/woff2/);
+      assert.strictEqual(r.body, fs.readFileSync(path.join(dir, 'fonts', `${f}.woff2`)).toString('latin1'));
+      assert.strictEqual((await req(`/fonts/${f}.woff2`)).status, 403);
+    }
+    assert.ok(!/url\(fonts\//.test(css.body), 'no relative font url left');
+    for (const p of ['/console/../bin/tdd-flow', '/%2e%2e/bin/tdd-flow', '/package.json', '/fonts/OFL.txt', '/fonts/other.woff2', '/fonts/../render.js']) {
+      assert.strictEqual((await req(`${p}${p.includes('?') ? '&' : '?'}${t}`)).status, 404, p);
+    }
+    // Must not: the files on disk carry no token.
+    for (const f of ['index.html', 'console.css']) assert.ok(!/token/i.test(fs.readFileSync(path.join(dir, f), 'utf8')), f + ' on disk has no token');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-8 console.json records the one running console (0600, {pid, port, token, startedAt}), a second start prints its URL and starts no server, a stale file is replaced, SIGINT removes it', async () => {
+  const home = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+  const file = path.join(home, 'console.json');
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c1 = await startConsole(other, home);
+  let c3;
+  try {
+    const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepStrictEqual(Object.keys(rec).sort(), ['pid', 'port', 'startedAt', 'token']);
+    assert.deepStrictEqual([rec.pid, rec.port, rec.token], [c1.child.pid, c1.port, c1.token]);
+    assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+    // Second start, with and without --port, from another cwd: same URL, exit 0, no server.
+    const cwd2 = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+    for (const extra of [[], ['--port', '0']]) {
+      const r = spawnSync(process.execPath, [CLI, 'console', '--no-open', ...extra], { cwd: cwd2, encoding: 'utf8', env: { ...process.env, TDD_FLOW_HOME: home }, timeout: 8000 });
+      assert.strictEqual(r.status, 0, r.stdout + r.stderr);
+      assert.strictEqual(r.stdout.trim(), c1.line);
+    }
+    assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).pid, c1.child.pid, 'file still names the first console');
+    // kill -9 leaves a stale file; the next start replaces it.
+    c1.child.removeAllListeners('close');
+    await new Promise((res) => { c1.child.on('close', res); c1.child.kill('SIGKILL'); });
+    assert.ok(fs.existsSync(file), 'stale file remains after kill -9');
+    c3 = await startConsole(cwd2, home);
+    const rec3 = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepStrictEqual([rec3.pid, rec3.port, rec3.token], [c3.child.pid, c3.port, c3.token]);
+    const [code] = await stopConsole(c3);
+    c3 = null;
+    assert.strictEqual(code, 0);
+    assert.ok(!fs.existsSync(file), 'removed on SIGINT');
+  } finally {
+    if (c3) await stopConsole(c3);
+    try { c1.child.kill('SIGKILL'); } catch { /* gone */ }
+  }
+});
+
+// ---- Overview API (AC-9, AC-10, AC-27, AC-30) ----
+
+/** Runs fn with extra process.env entries (a console child inherits them), then restores the environment. */
+async function withEnvVars(vars, fn) {
+  const old = {};
+  for (const k of Object.keys(vars)) { old[k] = process.env[k]; process.env[k] = vars[k]; }
+  try { return await fn(); } finally { for (const k of Object.keys(vars)) { if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k]; } }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function consoleGet(c, p) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method: 'GET', headers: { Host: `127.0.0.1:${c.port}`, 'X-Console-Token': c.token } }, (res) => {
+      let body = '';
+      res.on('data', (d) => { body += d; });
+      res.on('end', () => { let json = null; try { json = JSON.parse(body); } catch { /* not json */ } resolve({ status: res.statusCode, body, json }); });
+    });
+    r.on('error', reject);
+    r.end();
+  });
+}
+/** A repo for the overview: queue a -> b (wave 1, 2), c with a feature PR and a done run, d a draft with a spec PR. */
+function overviewRepo() {
+  const r = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: { depends: 'none' }, d: { depends: 'none', status: 'draft' } });
+  assert.strictEqual(run(r.dir, 'worktree', { slug: 'c' }).ok, true);
+  assert.strictEqual(run(r.dir, 'run-report', { slug: 'c', status: 'done', prUrl: 'https://github.com/o/r/pull/9' }).ok, true);
+  return { ...r, main: fs.realpathSync(r.dir) };
+}
+/**
+ * Logging `gh`: appends `<cwd>|<args>` to log. Per repo (by directory name): {fail} exits 1 with "gh: offline", else
+ * `pr list` prints the open feature PR 9 of c and the spec PR 12 of d, `pr checks <n>` prints the bucket given in checks.
+ */
+function overviewGh(log, repos) {
+  const cases = repos.map(({ main, fail, checks }) => {
+    const prs = [{ number: 9, state: 'OPEN', url: 'https://example.test/pr/9', headRefName: 'feature/c' }, { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/d' }];
+    const body = fail ? 'echo "gh: offline" >&2; exit 1'
+      : `case "$1 $2" in\n"pr list") echo '${JSON.stringify(prs)}';;\n"pr checks") case "$3" in\n9) echo '[{"name":"ci","state":"X","bucket":"${checks[9]}","workflow":"CI"}]';;\n12) echo '[{"name":"ci","state":"X","bucket":"${checks[12]}","workflow":"CI"}]';;\n*) echo "no checks reported" >&2; exit 1;;\nesac;;\n*) echo '[]';;\nesac`;
+    return `${path.basename(main)}) ${body};;`;
+  }).join('\n');
+  return fakeBin('gh', `echo "$(pwd -P)|$*" >> '${log}'\ncase "$(basename "$(pwd -P)")" in\n${cases}\n*) echo "gh: unknown repo" >&2; exit 1;;\nesac`);
+}
+/** Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd, input} as JSON lines, fails for the cwd names in failFor, else runs the real CLI. */
+function loggingCli(log, failFor = []) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const { spawnSync } = require('child_process');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd());
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd: process.argv[2], input: input ? JSON.parse(input) : null }) + '\\n');
+if (${JSON.stringify(failFor)}.includes(require('path').basename(cwd)) && process.argv[2] === 'status') { process.stderr.write('status exploded\\n'); process.stdout.write(JSON.stringify({ ok: false, error: 'status exploded\\nsecond line' }) + '\\n'); process.exit(1); }
+const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, ...process.argv.slice(2)], { input, encoding: 'utf8' });
+process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);
+`);
+  return f;
+}
+const readLog = (log) => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
+const writeRegistry = (home, entries) => { fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'projects.json'), JSON.stringify({ projects: entries.map((p) => ({ path: p, name: path.basename(p) })) })); };
+const tmpHome = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-')), 'h');
+
+/** What the CLI answers in a project, put together the way the console must. */
+function expectedProject(p, env) {
+  const { overviewRows } = require('../bin/console.cjs');
+  const statusRows = run(p.main, 'status', {}, env).result.rows;
+  const pip = run(p.main, 'pipeline', {}, env);
+  const raw = pip.ok && pip.result.openPrs.length ? run(p.main, 'console-read', { view: 'checks', prs: pip.result.openPrs.map((x) => x.prNumber) }, env).result : {};
+  const checks = pip.ok ? Object.fromEntries(pip.result.openPrs.map((x) => [x.slug, raw[x.prNumber]])) : {};
+  return { statusRows, pip, rows: overviewRows(statusRows, pip.ok ? pip.result : null, checks) };
+}
+
+test('AC-9 GET /api/overview answers projects, waiting, jobs and registryError from the spawned reads of every project, refreshes pipeline and checks once per knob interval per project, and keeps an unreadable registry from emptying the list', async () => {
+  const { overviewAll } = require('../bin/console.cjs');
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(log, [{ main: A.main, checks: { 9: 'pass', 12: 'pass' } }, { main: B.main, checks: { 9: 'pass', 12: 'fail' } }]), ...fakeClaude([]) };
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const expA = expectedProject(A, env);
+  const expB = expectedProject(B, env);
+  fs.writeFileSync(log, '');
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(outside, home));
+  try {
+    const r1 = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r1.status, 200, r1.body);
+    const body = r1.json;
+    const byPath = (m) => body.projects.find((p) => p.path === m);
+    const pA = byPath(A.main);
+    const pB = byPath(B.main);
+    assert.ok(pA && pB, r1.body);
+    assert.deepStrictEqual(body.projects.map((p) => p.path), [A.main, B.main]);
+    for (const [p, main, exp] of [[pA, A.main, expA], [pB, B.main, expB]]) {
+      assert.strictEqual(p.id, projectIdOf(main));
+      assert.strictEqual(p.name, path.basename(main));
+      assert.strictEqual(p.available, true);
+      assert.strictEqual(p.reason, '');
+      assert.deepStrictEqual(p.rows, exp.rows.map((row) => ({ ...row, project: p.id, projectName: p.name })));
+      assert.strictEqual(p.pipelineError, '');
+      assert.deepStrictEqual(p.queue.map((q) => q.slug), exp.pip.result.queue.map((q) => q.slug));
+      assert.ok(p.queue.length >= 2);
+      p.queue.forEach((q, k) => {
+        const e = exp.pip.result.queue[k];
+        assert.deepStrictEqual([q.slug, q.title, q.wave, q.why, q.project], [e.slug, e.title, e.wave, e.why, p.id]);
+      });
+    }
+    assert.notDeepStrictEqual(pA.rows.map((r) => r.ci), pB.rows.map((r) => r.ci), 'the two projects have different CI');
+    assert.deepStrictEqual(body.waiting, overviewAll(body.projects.map(({ id, name, path: pth, available, reason, rows, queue, pipelineError }) => ({ id, name, path: pth, available, reason, rows: rows.map(({ project, projectName, ...row }) => row), queue: queue.map(({ project, ...q }) => q), pipelineError }))).waiting);
+    assert.deepStrictEqual(body.jobs, []);
+    assert.strictEqual(body.registryError, '');
+    // Within the interval, per project: one gh read each.
+    await sleep(100);
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    // Must not: status writes the pane heartbeat.
+    for (const m of [A.main, B.main]) assert.ok(!fs.existsSync(path.join(m, '.git', 'tdd-flow', 'pane.json')) && !fs.existsSync(path.join(m, '.tdd-flow', 'pane.json')));
+    // An unreadable registry: the last good list stays, the first error line is shown.
+    fs.writeFileSync(path.join(home, 'projects.json'), '{not json');
+    const bad = (await consoleGet(c, '/api/overview')).json;
+    assert.ok(bad.registryError.length > 0 && !bad.registryError.includes('\n'), JSON.stringify(bad.registryError));
+    assert.deepStrictEqual(bad.projects.map((p) => p.path), [A.main, B.main]);
+  } finally {
+    await stopConsole(c);
+  }
+  // A short knob: a read after the interval runs gh again in each project.
+  fs.writeFileSync(log, '');
+  const home2 = tmpHome();
+  writeRegistry(home2, [A.main, B.main]);
+  const c2 = await withEnvVars({ ...env, TDD_FLOW_HOME: home2, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home2));
+  try {
+    assert.strictEqual((await consoleGet(c2, '/api/overview')).status, 200);
+    await sleep(300);
+    assert.strictEqual((await consoleGet(c2, '/api/overview')).status, 200);
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 2]);
+  } finally {
+    await stopConsole(c2);
+  }
+});
+
+test('AC-10 GET /api/overview answers 200 when gh fails in one project: its status rows stay with ci unknown, queue [] and the error line, the other project is unaffected', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(log, [{ main: A.main, checks: { 9: 'pass', 12: 'pass' } }, { main: B.main, fail: true }]), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const expA = expectedProject(A, env);
+  const expB = expectedProject(B, env);
+  assert.strictEqual(expB.pip.ok, false);
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const r = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r.status, 200, r.body);
+    const pA = r.json.projects.find((p) => p.path === A.main);
+    const pB = r.json.projects.find((p) => p.path === B.main);
+    assert.strictEqual(pB.available, true);
+    assert.deepStrictEqual(pB.rows.map((x) => x.slug), expB.statusRows.map((x) => x.slug));
+    assert.ok(pB.rows.length > 0 && pB.rows.filter((x) => x.prUrl).length > 0);
+    assert.ok(pB.rows.filter((x) => x.prUrl).every((x) => x.ci === 'unknown'), JSON.stringify(pB.rows));
+    assert.deepStrictEqual(pB.queue, []);
+    assert.strictEqual(pB.pipelineError, expB.pip.error.split('\n')[0]);
+    assert.ok(pB.pipelineError.length > 0);
+    assert.strictEqual(pA.pipelineError, '');
+    assert.deepStrictEqual(pA.rows.map((x) => [x.slug, x.ci]), expA.rows.map((x) => [x.slug, x.ci]));
+    assert.ok(pA.queue.length >= 2);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-27 every overview read is a child process of the CLI with the project main checkout as cwd, the console module has no process.chdir and no in-process require of bin/tdd-flow', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'bin', 'console.cjs'), 'utf8');
+  assert.ok(!/process\.chdir/.test(src), 'no process.chdir in console.cjs');
+  assert.ok(!/require\([^)]*tdd-flow['"`]\s*\)/.test(src), 'no require of bin/tdd-flow in console.cjs');
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const ghLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const cliLog = path.join(path.dirname(ghLog), 'cli.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(ghLog, [{ main: A.main, checks: { 9: 'pass', 12: 'pass' } }, { main: B.main, checks: { 9: 'fail', 12: 'pending' } }]), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const expA = expectedProject(A, env);
+  const expB = expectedProject(B, env);
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const r = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r.status, 200, r.body);
+    const calls = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd !== 'project-register');
+    for (const [main, exp] of [[A.main, expA], [B.main, expB]]) {
+      const mine = calls.filter((x) => x.cwd === main);
+      assert.deepStrictEqual([...new Set(mine.map((x) => x.cmd))].sort(), ['console-read', 'pipeline', 'status']);
+      assert.deepStrictEqual(mine.find((x) => x.cmd === 'status').input, {});
+      assert.deepStrictEqual(mine.find((x) => x.cmd === 'pipeline').input, {});
+      assert.deepStrictEqual(mine.find((x) => x.cmd === 'console-read').input, { view: 'checks', prs: exp.pip.result.openPrs.map((x) => x.prNumber) });
+      const p = r.json.projects.find((q) => q.path === main);
+      assert.strictEqual(p.pipelineError, '');
+      assert.deepStrictEqual(p.rows.map((x) => x.slug), exp.rows.map((x) => x.slug));
+      assert.deepStrictEqual(p.rows.map((x) => x.ci), exp.rows.map((x) => x.ci));
+    }
+    assert.ok(calls.every((x) => x.cwd === A.main || x.cwd === B.main), 'no read outside the two projects');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-30 GET /api/overview shows a missing, a non-git and a failing project as unavailable without gh or pipeline calls, keeps the healthy rows, reads a worktree entry at its main checkout and shows duplicates once', async () => {
+  const H = overviewRepo();
+  const W = overviewRepo();
+  const wt = fs.realpathSync(run(W.dir, 'worktree', { slug: 'a' }).result.path);
+  const broken = overviewRepo();
+  const plain = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')));
+  const gone = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-'))), 'deleted');
+  const ghLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const cliLog = path.join(path.dirname(ghLog), 'cli.log');
+  const ok = { checks: { 9: 'pass', 12: 'pass' } };
+  const env = { TDD_FLOW_GH_BIN: overviewGh(ghLog, [{ main: H.main, ...ok }, { main: W.main, ...ok }, { main: broken.main, ...ok }]), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [H.main, gone, plain, broken.main, wt, W.main]);
+  const expH = expectedProject(H, env);
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog, [path.basename(broken.main)]) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const r = await consoleGet(c, '/api/overview');
+    assert.strictEqual(r.status, 200, r.body);
+    const at = (m) => r.json.projects.filter((p) => p.path === m);
+    assert.strictEqual(at(H.main).length, 1);
+    assert.deepStrictEqual(at(H.main)[0].rows.map((x) => [x.slug, x.ci]), expH.rows.map((x) => [x.slug, x.ci]));
+    assert.ok(at(H.main)[0].rows.length > 0);
+    for (const [m, reason] of [[gone, 'path missing'], [plain, 'not a git repository'], [broken.main, 'status exploded']]) {
+      assert.strictEqual(at(m).length, 1, m);
+      assert.deepStrictEqual([at(m)[0].available, at(m)[0].reason, at(m)[0].rows], [false, reason, []], m);
+    }
+    // The worktree entry and the main entry of W are one project, read at the main checkout.
+    assert.strictEqual(at(W.main).length, 1);
+    assert.strictEqual(at(wt).length, 0);
+    assert.strictEqual(at(W.main)[0].available, true);
+    assert.strictEqual(r.json.projects.length, 5); // H, gone, plain, broken and W (wt and W.main are one)
+    // Must not: pipeline, checks or gh for an unavailable project.
+    const calls = readLog(cliLog).map((l) => JSON.parse(l));
+    for (const m of [gone, plain, broken.main]) {
+      assert.deepStrictEqual(calls.filter((x) => x.cwd === m && x.cmd !== 'status'), [], m);
+      assert.deepStrictEqual(readLog(ghLog).filter((l) => l.startsWith(`${m}|`)), [], m);
+    }
+    assert.ok(calls.filter((x) => x.cwd === W.main).length > 0 && calls.every((x) => x.cwd !== wt));
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Spec detail and timing API (AC-11, AC-12, AC-34, AC-40) ----
+
+/** A tracked repo whose spec 12-csv has the given title, open and resolved questions, a review, a blocked run with a session and PR 5. */
+function detailProject(title) {
+  const r = trackedRepo();
+  r.write('.tdd-flow/features/12-csv/spec.md', SPEC.replace('- Slug: 12-csv', `# ${title}\n\n- Slug: 12-csv`).replace('## Task breakdown', '## Open questions\n\n- Q-1 [user] Which delimiter? - *assumption if unanswered:* comma\n\n## Resolved questions\n\n- Q-2 Encoding? - **Answer:** utf-8 (03.11.2026) → EC-1\n\n## Task breakdown'));
+  r.write('.tdd-flow/features/12-csv/tasks.md', '- [x] T-1 Docker compose (AC-2) [setup]\n- [ ] T-2 Export header (AC-1, EC-1)\n');
+  r.write('.tdd-flow/features/12-csv/review.md', 'intro\n\n## T-1 round 1\nfound a\n\n## T-2 round 1\nfound b\n');
+  r.g('add', '.tdd-flow');
+  r.g('commit', '-qm', 'detail');
+  assert.strictEqual(run(r.dir, 'run-report', { slug: '12-csv', status: 'blocked', details: 'GREEN AC-1\nmore', session: 'sess-1', prUrl: 'https://github.com/o/r/pull/5' }).ok, true);
+  return { ...r, main: fs.realpathSync(r.dir) };
+}
+const detailEnv = () => ({ ...checksGh({ 5: [{ name: 'ci', state: 'SUCCESS', bucket: 'pass', workflow: 'CI' }] }), ...fakeClaude([{ id: 'sess-1', name: 'csv', kind: 'background', state: 'idle', cwd: '/nowhere' }]) });
+const consoleOf = (envVars, home) => withEnvVars({ ...envVars, TDD_FLOW_HOME: home }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+
+test('AC-11 GET /api/p/<id>/spec/<slug> answers the console-read spec result of that project plus project and projectName, 400 for an invalid slug and 404 for an unknown id or a missing spec, each without a spawn where the spec says so', async () => {
+  const P = detailProject('CSV export');
+  const env = detailEnv();
+  const id = projectIdOf(P.main);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [P.main]);
+  const expected = run(P.main, 'console-read', { view: 'spec', slug: '12-csv' }, env);
+  assert.strictEqual(expected.ok, true, expected.error);
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, home);
+  try {
+    const r = await consoleGet(c, `/api/p/${id}/spec/12-csv`);
+    assert.strictEqual(r.status, 200, r.body);
+    assert.deepStrictEqual(r.json, { ...expected.result, project: id, projectName: path.basename(P.main) });
+    assert.deepStrictEqual(r.json.openQuestions.map((q) => q.id), ['Q-1']);
+    assert.deepStrictEqual(r.json.resolvedQuestions.map((q) => q.id), ['Q-2']);
+    assert.deepStrictEqual(r.json.tasks.map((t) => [t.id, t.done]), [['T-1', true], ['T-2', false]]);
+    assert.deepStrictEqual(r.json.findings, [{ heading: 'T-1 round 1', text: 'found a' }, { heading: 'T-2 round 1', text: 'found b' }]);
+    assert.strictEqual(r.json.prUrl, 'https://github.com/o/r/pull/5');
+    assert.strictEqual(r.json.checks, 'pass');
+    assert.strictEqual(r.json.attach, 'claude attach sess-1');
+    assert.ok(r.json.details.startsWith('GREEN AC-1'), r.json.details);
+    const spawned = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'console-read');
+    assert.deepStrictEqual(spawned.map((x) => [x.cwd, x.input]), [[P.main, { view: 'spec', slug: '12-csv' }]]);
+    // Invalid slugs answer 400 and an unregistered id 404, with no further spawn.
+    fs.writeFileSync(cliLog, '');
+    for (const bad of ['..%2Fx', 'A%20B', '']) assert.strictEqual((await consoleGet(c, `/api/p/${id}/spec/${bad}`)).status, 400, bad);
+    for (const badId of [P.main, encodeURIComponent(P.main), '..', 'ffffffffffff']) assert.strictEqual((await consoleGet(c, `/api/p/${badId}/spec/12-csv`)).status, 404, badId);
+    assert.strictEqual((await consoleGet(c, `/api/p/${id}/spec/13-none`)).status, 404);
+    assert.deepStrictEqual(readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.input && x.input.slug && x.input.slug !== '13-none'), []);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-12 GET /api/timing answers {projects: [{id, name, timing}], total} from the spawned console-read timing of each available project, lists an unavailable project with its reason outside the total, and rewrites no run file', async () => {
+  const { timing, timingTotal } = require('../bin/console.cjs');
+  const T = (hm) => `2026-12-14T${hm}:00.000Z`;
+  const mk = (slugs) => {
+    const r = trackedRepo();
+    const common = path.join(fs.realpathSync(r.dir), '.git', 'tdd-flow');
+    fs.mkdirSync(path.join(common, 'runs'), { recursive: true });
+    fs.mkdirSync(path.join(common, 'analysis'), { recursive: true });
+    const runs = {};
+    for (const [k, slug] of slugs.entries()) {
+      runs[slug] = { slug, status: 'done', phases: [{ phase: 'RED', task: 'T-1', start: T('10:00'), end: T(`10:${10 + k}`) }, { phase: 'ci', task: 'T-1', start: T('11:00'), end: T('11:05') }] };
+      fs.writeFileSync(path.join(common, 'runs', `${slug}.json`), JSON.stringify(runs[slug]));
+    }
+    const analysis = { [slugs[0]]: { runs: [{ mode: 'new', status: 'done', start: T('08:00'), end: T('08:05') }], approvedAt: T('08:30') } };
+    fs.writeFileSync(path.join(common, 'analysis', `${slugs[0]}.json`), JSON.stringify(analysis[slugs[0]]));
+    return { ...r, main: fs.realpathSync(r.dir), runs, analysis, files: () => fs.readdirSync(path.join(common, 'runs')).map((n) => fs.readFileSync(path.join(common, 'runs', n), 'utf8')) };
+  };
+  const A = mk(['s-a1', 's-a2']);
+  const B = mk(['s-b1', 's-b2']);
+  const gone = path.join(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-'))), 'deleted');
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main, gone]);
+  const before = [A.files(), B.files()];
+  const c = await consoleOf({ ...fakeClaude([]), TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, home);
+  try {
+    const r = await consoleGet(c, '/api/timing');
+    assert.strictEqual(r.status, 200, r.body);
+    const now = Date.now();
+    const exp = (P) => ({ id: projectIdOf(P.main), name: path.basename(P.main), timing: timing({ runs: P.runs, analysis: P.analysis }, now) });
+    const expected = [exp(A), exp(B)];
+    const live = r.json.projects.filter((p) => p.timing);
+    assert.deepStrictEqual(live, JSON.parse(JSON.stringify(expected)));
+    assert.deepStrictEqual(r.json.total, JSON.parse(JSON.stringify(timingTotal(expected))));
+    assert.ok(r.json.total.groups['RED T-1'] > 0 && Object.keys(live[0].timing.specs).length === 2);
+    const missing = r.json.projects.find((p) => p.id === projectIdOf(gone));
+    assert.ok(missing && !missing.timing && missing.reason === 'path missing', JSON.stringify(r.json.projects));
+    const spawned = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'console-read');
+    assert.deepStrictEqual(spawned.map((x) => [x.cwd, x.input]).sort(), [[A.main, { view: 'timing' }], [B.main, { view: 'timing' }]].sort());
+    // Must not: a run file rewritten by the read.
+    assert.deepStrictEqual([A.files(), B.files()], before);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-34 each detail read is console-read spec spawned with the cwd of its own project and answers that project spec title, never the other project data', async () => {
+  const A = detailProject('Title of project A');
+  const B = detailProject('Title of project B');
+  const env = detailEnv();
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, home);
+  try {
+    for (const [P, other, title] of [[A, B, 'Title of project A'], [B, A, 'Title of project B']]) {
+      fs.writeFileSync(cliLog, '');
+      const r = await consoleGet(c, `/api/p/${projectIdOf(P.main)}/spec/12-csv`);
+      assert.strictEqual(r.status, 200, r.body);
+      assert.strictEqual(r.json.title, title);
+      assert.strictEqual(r.json.project, projectIdOf(P.main));
+      const spawned = readLog(cliLog).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'console-read');
+      assert.deepStrictEqual(spawned.map((x) => [x.cwd, x.input]), [[P.main, { view: 'spec', slug: '12-csv' }]]);
+      assert.ok(!r.body.includes(path.basename(other.main) + '"') || path.basename(other.main) === path.basename(P.main));
+    }
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-40 GET /api/p/<id>/spec/<slug> passes the analysis file of the slug through unchanged and {runs: []} for a spec without one', async () => {
+  const P = detailProject('CSV export');
+  P.write('.tdd-flow/features/13-x/spec.md', SPEC.replace('12-csv', '13-x'));
+  P.g('add', '.tdd-flow');
+  P.g('commit', '-qm', 'second spec');
+  const adir = path.join(P.main, '.git', 'tdd-flow', 'analysis');
+  fs.mkdirSync(adir, { recursive: true });
+  const file = {
+    runs: [
+      { mode: 'new', status: 'done', start: 1000, end: 9000, claudeMs: 5000, tokens: 1234, breakdown: { phases: [{ label: 'context', phase: 'context', model: 'm', ms: 10, tokens: 5 }], agents: [{ label: 'a1', phase: 'context', model: 'm', ms: 7, tokens: 3 }] } },
+      { mode: 'recheck', status: 'done', start: 10000, end: 11000, breakdown: null, breakdownReason: 'no workflow folder' },
+    ],
+    approvedAt: 12000,
+  };
+  fs.writeFileSync(path.join(adir, '12-csv.json'), JSON.stringify(file));
+  const home = tmpHome();
+  writeRegistry(home, [P.main]);
+  const c = await consoleOf(detailEnv(), home);
+  try {
+    const a = await consoleGet(c, `/api/p/${projectIdOf(P.main)}/spec/12-csv`);
+    assert.strictEqual(a.status, 200, a.body);
+    assert.deepStrictEqual(a.json.analysis, file);
+    const b = await consoleGet(c, `/api/p/${projectIdOf(P.main)}/spec/13-x`);
+    assert.strictEqual(b.status, 200, b.body);
+    assert.deepStrictEqual(b.json.analysis, { runs: [] });
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Live push over SSE (AC-13, AC-33) ----
+
+/** Opens GET /api/events; resolves {status, events (parsed overview data), comments, until(pred, ms), close()}. */
+function openEvents(c) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const st = { status: 0, events: [], comments: [], closed: false };
+    const req = http.get({ host: '127.0.0.1', port: c.port, path: `/api/events?token=${c.token}`, headers: { Host: `127.0.0.1:${c.port}` } }, (res) => {
+      st.status = res.statusCode;
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => {
+        buf += d;
+        let k;
+        while ((k = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, k);
+          buf = buf.slice(k + 2);
+          if (block.startsWith(':')) { st.comments.push(block); continue; }
+          const ev = /^event: (.*)$/m.exec(block);
+          const data = /^data: (.*)$/m.exec(block);
+          if (ev && ev[1] === 'overview' && data) st.events.push(JSON.parse(data[1]));
+        }
+      });
+      res.on('close', () => { st.closed = true; });
+      resolve({
+        ...st,
+        get status() { return st.status; }, get events() { return st.events; }, get comments() { return st.comments; },
+        async until(pred, ms) { const end = Date.now() + ms; while (Date.now() < end) { if (pred(st)) return true; await sleep(25); } return pred(st); },
+        close() { req.destroy(); },
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+test('AC-13 GET /api/events pushes one overview event per changed project payload (first on connect, then after a run file change, a registry add and remove), sends heartbeat comments, refreshes gh only while a client is connected and leaves nothing running after the last client closes', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const C = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-')), 'gh.log');
+  const env = { TDD_FLOW_GH_BIN: overviewGh(log, [A, B, C].map((x) => ({ main: x.main, checks: { 9: 'pass', 12: 'pass' } }))), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '5000', TDD_FLOW_CONSOLE_HEARTBEAT_MS: '300', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '200' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.strictEqual(ev.status, 200);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 8000), 'first event after connect');
+    assert.deepStrictEqual(ev.events[0].projects.map((p) => p.path), [A.main, B.main]);
+    // Unchanged payload: gh is read again at the short knob, heartbeats arrive, but no further overview event.
+    fs.writeFileSync(log, '');
+    await sleep(1200);
+    assert.ok(readLog(log).some((l) => l.includes('|pr list')), 'gh refreshed while a client is connected');
+    assert.ok(ev.comments.length >= 2, 'heartbeat comments');
+    assert.strictEqual(ev.events.length, 1, 'same payload sends no event');
+    // A run file change in one project: an event within 2.5 s (poll is 5 s, so the watch did it).
+    assert.strictEqual(run(A.dir, 'run-report', { slug: 'a', status: 'blocked', details: 'watch me' }).ok, true);
+    assert.ok(await ev.until((s) => s.events.length === 2, 2500), 'event after the run file change');
+    const rowA = (e) => e.projects.find((p) => p.path === A.main).rows.find((r) => r.slug === 'a');
+    assert.strictEqual(rowA(ev.events[1]).status, 'blocked');
+    // Registry add: the new project shows up without a restart.
+    writeRegistry(home, [A.main, B.main, C.main]);
+    assert.ok(await ev.until((s) => s.events.length === 3, 2500), 'event after a registry add');
+    assert.deepStrictEqual(ev.events[2].projects.map((p) => p.path), [A.main, B.main, C.main]);
+    // Registry remove.
+    writeRegistry(home, [B.main, C.main]);
+    assert.ok(await ev.until((s) => s.events.length === 4, 2500), 'event after a registry remove');
+    assert.deepStrictEqual(ev.events[3].projects.map((p) => p.path), [B.main, C.main]);
+    // Last client closed: no gh call afterwards.
+    ev.close();
+    await sleep(300);
+    const closedAt = readLog(log).length;
+    await sleep(900);
+    assert.strictEqual(readLog(log).length, closedAt, 'no gh call after the last client closed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-33 with 6 projects and a slow CLI, at most 4 read calls run at once, at most 2 of them gh-reading, no call of the same kind overlaps for one project, and none start after the last client closed', async () => {
+  const mains = [];
+  for (let k = 0; k < 6; k++) {
+    const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `tdd-flow-many${k}-`)));
+    require('child_process').execFileSync('git', ['init', '-q'], { cwd: d });
+    fs.mkdirSync(path.join(d, '.tdd-flow'));
+    mains.push(d);
+  }
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(stub, `const fs = require('fs');
+const input = fs.readFileSync(0, 'utf8'); const start = Date.now(); const cmd = process.argv[2];
+setTimeout(() => {
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: fs.realpathSync(process.cwd()), cmd, view: input ? (JSON.parse(input).view || '') : '', start, end: Date.now() }) + '\\n');
+  const result = cmd === 'status' ? { rows: [] } : cmd === 'pipeline' ? { queue: [], awaiting: [], openPrs: [{ slug: 'x', prNumber: 1 }] } : {};
+  process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n');
+}, 200);
+`);
+  const home = tmpHome();
+  writeRegistry(home, mains);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '700', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.strictEqual(ev.status, 200);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 8000), 'first overview');
+    await sleep(1800); // a few polls
+    const closedAt = Date.now();
+    ev.close();
+    await sleep(900);
+    const calls = readLog(log).map((l) => JSON.parse(l));
+    assert.ok(calls.length >= 6 * 3, `calls: ${calls.length}`);
+    const peak = (list) => Math.max(0, ...list.map((a) => list.filter((b) => b.start <= a.start && b.end > a.start).length));
+    assert.ok(peak(calls) <= 4, `peak concurrency ${peak(calls)}`);
+    const gh = calls.filter((x) => x.cmd === 'pipeline' || (x.cmd === 'console-read' && x.view === 'checks'));
+    assert.ok(peak(gh) <= 2, `peak gh concurrency ${peak(gh)}`);
+    for (const m of mains) {
+      for (const kind of ['status', 'pipeline']) {
+        const own = calls.filter((x) => x.cwd === m && x.cmd === kind).sort((a, b) => a.start - b.start);
+        own.slice(1).forEach((x, k) => assert.ok(x.start >= own[k].end, `${kind} of one project overlaps`));
+      }
+      assert.strictEqual(calls.filter((x) => x.cwd === m && x.cmd === 'pipeline').length, 1, 'gh part once per refresh interval');
+      assert.ok(calls.filter((x) => x.cwd === m && x.cmd === 'status').length >= 2, 'status polled');
+    }
+    assert.ok(!calls.some((x) => x.start > closedAt + 50), 'no call starts after the last client closed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Live push: hung reads, watch paths, coalescing, children, reconnect (AC-13, AC-33) ----
+
+/**
+ * Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd, pid, hang} per call, answers canned status (one row whose slug is the
+ * content of <cwd>/marker), pipeline and console-read results after delayMs. hangs: {<cwd basename>: [commands]} never answer;
+ * a call with a file <cwd>/hang present hangs too.
+ */
+function scriptedCli(log, { delayMs = 0, hangs = {} } = {}) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const path = require('path');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd()); const cmd = process.argv[2];
+const hang = ((${JSON.stringify(hangs)})[path.basename(cwd)] || []).includes(cmd) || fs.existsSync(path.join(cwd, 'hang'));
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd, pid: process.pid, hang }) + '\\n');
+if (hang) setTimeout(() => {}, 3600000);
+else setTimeout(() => {
+  let marker = 'm0'; try { marker = fs.readFileSync(path.join(cwd, 'marker'), 'utf8').trim(); } catch {}
+  const result = cmd === 'status' ? { rows: [{ slug: marker, status: 'queued' }] } : cmd === 'pipeline' ? { queue: [], awaiting: [], openPrs: [] } : {};
+  process.stdout.write(JSON.stringify({ ok: true, result }) + '\\n');
+}, ${delayMs});
+`);
+  return f;
+}
+function plainRepo(withTddFlow = true) {
+  const d = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-live-')));
+  require('child_process').execFileSync('git', ['init', '-q'], { cwd: d });
+  if (withTddFlow) fs.mkdirSync(path.join(d, '.tdd-flow'));
+  return d;
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+test('AC-33 Must-not: a read that hangs is killed after TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS, its project shows pipelineError or unavailable and the healthy project keeps serving', async () => {
+  const [A, B, C] = [plainRepo(), plainRepo(), plainRepo()];
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log, { hangs: { [path.basename(A)]: ['pipeline'], [path.basename(B)]: ['status'] } });
+  const home = tmpHome();
+  writeRegistry(home, [A, B, C]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS: '400', TDD_FLOW_CONSOLE_POLL_MS: '20000' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event despite hanging reads');
+    const by = (p) => ev.events[0].projects.find((x) => x.path === p);
+    assert.strictEqual(by(C).available, true);
+    assert.strictEqual(by(C).pipelineError, '');
+    assert.strictEqual(by(A).available, true);
+    assert.notStrictEqual(by(A).pipelineError, '', 'hung pipeline shows as pipelineError');
+    assert.strictEqual(by(B).available, false, 'hung status shows as unavailable');
+    assert.notStrictEqual(by(B).reason, '');
+    await sleep(300);
+    const hung = readLog(log).map((l) => JSON.parse(l)).filter((x) => x.hang);
+    assert.ok(hung.length >= 2);
+    assert.ok(hung.every((x) => !alive(x.pid)), 'hung children are killed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-13 a waiting note, an analysis file and a worktree spec.md change push an event through the watchers, a burst of changes is coalesced into one read, and no child is left after the client closes', async () => {
+  const A = plainRepo();
+  const tf = path.join(A, '.git', 'tdd-flow');
+  for (const d of ['runs', 'waiting', 'analysis']) fs.mkdirSync(path.join(tf, d), { recursive: true });
+  const feat = path.join(A, '.claude', 'worktrees', 'w', '.tdd-flow', 'features', 'x');
+  fs.mkdirSync(feat, { recursive: true });
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log);
+  const home = tmpHome();
+  writeRegistry(home, [A]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '20000', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(outside, home));
+  const statusCalls = () => readLog(log).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'status').length;
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event');
+    const slugs = () => ev.events.map((e) => e.projects[0].rows.map((r) => r.slug).join(','));
+    const step = async (marker, touch) => {
+      const n = ev.events.length;
+      fs.writeFileSync(path.join(A, 'marker'), marker);
+      touch();
+      assert.ok(await ev.until((s) => s.events.length === n + 1, 2500), `event after ${marker}`);
+      assert.strictEqual(slugs()[n], marker);
+    };
+    await step('w-waiting', () => fs.writeFileSync(path.join(tf, 'waiting', 'x.json'), '{}'));
+    await step('w-analysis', () => fs.writeFileSync(path.join(tf, 'analysis', 'x.json'), '{}'));
+    await step('w-spec', () => fs.writeFileSync(path.join(feat, 'spec.md'), '# x'));
+    // A burst of changes within the coalescing window is one read.
+    await sleep(500);
+    const before = statusCalls();
+    fs.writeFileSync(path.join(A, 'marker'), 'w-burst');
+    for (let k = 0; k < 5; k++) { fs.writeFileSync(path.join(tf, 'runs', `r${k}.json`), '{}'); await sleep(20); }
+    assert.ok(await ev.until((s) => s.events.length === 4, 2500), 'event after the burst');
+    await sleep(800);
+    assert.strictEqual(statusCalls() - before, 1, 'one coalesced read');
+    // A read still running when the last client closes is killed.
+    fs.writeFileSync(path.join(A, 'hang'), '');
+    fs.writeFileSync(path.join(tf, 'runs', 'again.json'), '{}');
+    const hangingCall = async () => { const end = Date.now() + 2500; while (Date.now() < end) { const h = readLog(log).map((l) => JSON.parse(l)).filter((x) => x.hang); if (h.length) return h[0]; await sleep(25); } return null; };
+    const h = await hangingCall();
+    assert.ok(h, 'a read started and hangs');
+    ev.close();
+    await sleep(500);
+    assert.strictEqual(alive(h.pid), false, 'in-flight child killed after the last client closed');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-33 an unavailable project and a project without a .tdd-flow folder get no gh-reading call, a healthy one does', async () => {
+  const D = plainRepo(false);
+  const E = path.join(os.tmpdir(), `tdd-flow-missing-${process.pid}-${Date.now()}`);
+  const F = plainRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log);
+  const home = tmpHome();
+  writeRegistry(home, [D, E, F]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '20000' }, () => startConsole(outside, home));
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event');
+    await sleep(300);
+    const calls = readLog(log).map((l) => JSON.parse(l));
+    const of = (p) => calls.filter((x) => x.cwd === p).map((x) => x.cmd);
+    assert.deepStrictEqual(of(E), [], 'no call at all for a missing path');
+    assert.deepStrictEqual(of(D), ['status'], 'no gh-reading call without .tdd-flow');
+    assert.ok(of(F).includes('pipeline'), 'gh-reading call for a healthy project');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-13 a client that reconnects while the first client read is still running gets its own complete first event, not a stopped one', async () => {
+  const A = plainRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log, { delayMs: 300 });
+  const home = tmpHome();
+  writeRegistry(home, [A]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_POLL_MS: '20000' }, () => startConsole(outside, home));
+  try {
+    const first = await openEvents(c);
+    await sleep(100);
+    first.close();
+    await sleep(40);
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 6000), 'first event after reconnect');
+    const p = ev.events[0].projects[0];
+    assert.strictEqual(p.available, true, `reason: ${p.reason}`);
+    assert.strictEqual(p.pipelineError, '');
+    assert.deepStrictEqual(p.rows.map((r) => r.slug), ['m0']);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Action endpoints (AC-14, AC-15, AC-17) and their effect on the overview (AC-9, AC-13) ----
+
+/** POSTs (or another method) to the console with the token and its own Origin; resolves {status, body, json} once the answer is in. */
+function consolePost(c, p, { body = {}, contentType = 'application/json', origin = `http://127.0.0.1:${c.port}`, method = 'POST' } = {}) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const headers = { Host: `127.0.0.1:${c.port}`, 'X-Console-Token': c.token };
+    if (contentType) headers['Content-Type'] = contentType;
+    if (origin) headers.Origin = origin;
+    let answered = false;
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method, headers }, (res) => {
+      let text = '';
+      const done = () => { if (answered) return; answered = true; let json = null; try { json = JSON.parse(text); } catch { /* not json */ } resolve({ status: res.statusCode, body: text, json }); };
+      res.setEncoding('utf8');
+      res.on('data', (d) => { text += d; });
+      res.on('end', done);
+      res.on('close', done);
+    });
+    r.on('error', (e) => { if (!answered) reject(e); });
+    r.end(typeof body === 'string' ? body : JSON.stringify(body));
+  });
+}
+const actionCalls = (log) => readLog(log).map((l) => JSON.parse(l)).filter((x) => !['status', 'pipeline', 'console-read'].includes(x.cmd));
+
+test('AC-14 POST /api/action/answer-decision runs tdd-flow answer-decision with exactly slug, id, answer, where in the main checkout of the project, answers 200 with its result and 409 with the CLI first line, rejects bad input with 400 and an unknown project with 404 before any CLI call, and stores a shell-looking answer as text', async () => {
+  const b = blockedSpec();
+  const main = fs.realpathSync(b.dir);
+  const id = projectIdOf(main);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [main]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ ...b.claude.env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(outside, home));
+  const url = '/api/action/answer-decision';
+  const good = { project: id, slug: '12-csv', id: 'Q-2', answer: '$(touch pwned)', where: 'AC-1' };
+  try {
+    // Rejected before the CLI.
+    for (const bad of [{ ...good, id: 'Q-x' }, { ...good, id: 'q-2' }, { ...good, answer: '' }, { ...good, slug: '../x' }, { ...good, project: undefined }]) {
+      assert.strictEqual((await consolePost(c, url, { body: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, project: 'ffffffffffff' } })).status, 404);
+    assert.deepStrictEqual(actionCalls(cliLog), [], 'no CLI call for a rejected request');
+    // The good call: only the four fields reach the CLI, in the main checkout.
+    const ok = await consolePost(c, url, { body: { ...good, extra: 'x' } });
+    assert.strictEqual(ok.status, 200, ok.body);
+    assert.deepStrictEqual([ok.json.slug, ok.json.id, ok.json.answer], ['12-csv', 'Q-2', '$(touch pwned)']);
+    const calls = actionCalls(cliLog);
+    assert.deepStrictEqual(calls.map((x) => [x.cmd, x.cwd]), [['answer-decision', main]]);
+    assert.deepStrictEqual(calls[0].input, { slug: '12-csv', id: 'Q-2', answer: '$(touch pwned)', where: 'AC-1' });
+    assert.ok(fs.readFileSync(b.specFile, 'utf8').includes('**Answer:** $(touch pwned)'), 'answer stored as text');
+    for (const d of [main, b.wt, outside, process.cwd()]) assert.ok(!fs.existsSync(path.join(d, 'pwned')), `no file created in ${d}`);
+    // A second answer: what the CLI answers, as 409 with its first line.
+    const again = await consolePost(c, url, { body: good });
+    assert.strictEqual(again.status, 409, again.body);
+    assert.match(again.body, /already answered or another question/);
+    assert.ok(!again.body.trim().includes('\n'), 'first line only');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-15 POST /api/action/approve runs tdd-flow approve {slug} in the main checkout of the named project, answers 200 {slug, branch, prUrl}, creates spec/<slug> only in that repo, answers 409 with the CLI first line for a non-draft and 404 for an unknown project', async () => {
+  const A = approveRepo();
+  const mk = (defs) => {
+    const r = queueRepo(defs);
+    const origin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-origin-'));
+    execFileSync('git', ['init', '--bare', '-q', '-b', 'main', origin]);
+    r.g('remote', 'add', 'origin', origin);
+    r.g('push', '-q', 'origin', 'main');
+    return r;
+  };
+  const B = mk({ z: { depends: 'none', status: 'draft' } });
+  const mainA = fs.realpathSync(A.dir);
+  const mainB = fs.realpathSync(B.dir);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA, mainB]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ ...A.gh.env, ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(outside, home));
+  const url = '/api/action/approve';
+  const branches = (r) => r.g('branch', '--list', 'spec/*').toString().trim();
+  try {
+    assert.strictEqual((await consolePost(c, url, { body: { project: 'ffffffffffff', slug: 'b' } })).status, 404);
+    assert.deepStrictEqual(actionCalls(cliLog), [], 'unknown project reaches no CLI');
+    const first = await consolePost(c, url, { body: { project: projectIdOf(mainA), slug: 'b' } });
+    assert.strictEqual(first.status, 200, first.body);
+    assert.deepStrictEqual(Object.keys(first.json).sort(), ['branch', 'prUrl', 'slug']);
+    assert.deepStrictEqual([first.json.slug, first.json.branch], ['b', 'spec/b']);
+    assert.match(first.json.prUrl, /^https:\/\/example\.test\/pr\/\d+$/);
+    const second = await consolePost(c, url, { body: { project: projectIdOf(mainB), slug: 'z' } });
+    assert.strictEqual(second.status, 200, second.body);
+    assert.deepStrictEqual([second.json.slug, second.json.branch], ['z', 'spec/z']);
+    assert.match(branches(B), /spec\/z/);
+    assert.ok(!/spec\/z/.test(branches(A)), 'spec/z not in the first repo');
+    assert.ok(!/spec\/b/.test(branches(B)), 'spec/b not in the second repo');
+    assert.deepStrictEqual(actionCalls(cliLog).map((x) => [x.cmd, x.cwd, x.input]), [['approve', mainA, { slug: 'b' }], ['approve', mainB, { slug: 'z' }]]);
+    // Not a draft: the CLI error, first line, 409.
+    const refused = await consolePost(c, url, { body: { project: projectIdOf(mainA), slug: 'a' } });
+    assert.strictEqual(refused.status, 409, refused.body);
+    assert.match(refused.body, /not a draft/);
+    assert.ok(!refused.body.trim().includes('\n'), 'first line only');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-17 bad action requests answer 404, 405, 415, 400 and 413 and run nothing, and an action still running after TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS is killed with 504 timeout while the overview keeps serving', async () => {
+  const A = plainRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = scriptedCli(log, { hangs: { [path.basename(A)]: ['answer-decision', 'approve'] } });
+  const home = tmpHome();
+  writeRegistry(home, [A]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const c = await withEnvVars({ TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS: '300' }, () => startConsole(outside, home));
+  const body = { project: projectIdOf(A), slug: 'x', id: 'Q-1', answer: 'a' };
+  try {
+    assert.strictEqual((await consolePost(c, '/api/action/nope', { body })).status, 404);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { method: 'GET' })).status, 405);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body, contentType: 'text/plain' })).status, 415);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body, contentType: null })).status, 415);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: 'not json' })).status, 400);
+    const big = JSON.stringify({ ...body, pad: 'a'.repeat(70 * 1024) });
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: big })).status, 413);
+    assert.deepStrictEqual(actionCalls(log), [], 'nothing ran');
+    // A hanging action: 504 timeout within 2 s, the overview answers meanwhile, the child is gone.
+    const t0 = Date.now();
+    const hanging = consolePost(c, '/api/action/answer-decision', { body });
+    await sleep(100);
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200, 'overview serves while the action hangs');
+    const r = await hanging;
+    assert.strictEqual(r.status, 504, r.body);
+    assert.match(r.body, /timeout/);
+    assert.ok(Date.now() - t0 < 2000, 'answered within 2 s');
+    const approve = await consolePost(c, '/api/action/approve', { body: { project: body.project, slug: 'x' } });
+    assert.strictEqual(approve.status, 504, approve.body);
+    await sleep(300);
+    const hung = readLog(log).map((l) => JSON.parse(l)).filter((x) => x.hang && ['answer-decision', 'approve'].includes(x.cmd));
+    assert.strictEqual(hung.length, 2);
+    assert.ok(hung.every((x) => !alive(x.pid)), 'the stub processes are gone');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** A gh stub for two overviewRepo()s whose `pr checks` bucket is read from bucketFile on every call; logs `<cwd>|<args>`. */
+function bucketGh(log, bucketFile) {
+  const prs = [{ number: 9, state: 'OPEN', url: 'https://example.test/pr/9', headRefName: 'feature/c' }, { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/d' }];
+  return fakeBin('gh', `echo "$(pwd -P)|$*" >> '${log}'\ncase "$1 $2" in\n"pr list") echo '${JSON.stringify(prs)}';;\n"pr checks") printf '[{"name":"ci","state":"X","bucket":"%s","workflow":"CI"}]\\n' "$(cat '${bucketFile}')";;\n*) echo '[]';;\nesac`);
+}
+const rowCi = (body, main, slug) => body.projects.find((p) => p.path === main).rows.find((r) => r.slug === slug).ci;
+
+test('AC-9 a finished action (success or CLI error) drops the gh cache of its project only, a request rejected with 400 or 404 drops none, and the next overview shows the changed checks', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const cliLog = path.join(tmp, 'cli.log');
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const first = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(first, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: projectIdOf(A.main), slug: '../x' } })).status, 400);
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: 'ffffffffffff', slug: 'a' } })).status, 404);
+    const cached = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(cached, A.main, 'c'), 'pass', 'rejected requests drop no cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    // A finished action in A (the CLI refuses: a is not a draft): A is read again at once, B is not.
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: projectIdOf(A.main), slug: 'a' } })).status, 409);
+    const after = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(after, A.main, 'c'), 'fail', 'A shows the new checks');
+    assert.strictEqual(rowCi(after, B.main, 'c'), 'pass', 'B keeps its cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 1]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-13 after a finished action the project is recomputed with its gh cache dropped and one overview event carries the result, while the other project is not read again', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_POLL_MS: '20000', TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000' }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const ev = await openEvents(c);
+    assert.ok(await ev.until((s) => s.events.length >= 1, 8000), 'first event');
+    assert.strictEqual(rowCi(ev.events[0], A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual((await consolePost(c, '/api/action/approve', { body: { project: projectIdOf(A.main), slug: 'a' } })).status, 409);
+    assert.ok(await ev.until((s) => s.events.length === 2, 2500), 'an event after the finished action');
+    assert.strictEqual(rowCi(ev.events[1], A.main, 'c'), 'fail');
+    assert.strictEqual(rowCi(ev.events[1], B.main, 'c'), 'pass');
+    await sleep(500);
+    assert.strictEqual(ev.events.length, 2, 'one event');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 1]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** Polls cond every 20 ms until it is true or ms passed; resolves whether it became true. */
+async function waitFor(cond, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (cond()) return true; await sleep(20); }
+  return cond();
+}
+
+/** Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd} as JSON lines, then hangs for ms and fails. */
+function hangingCli(log, ms) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-hang-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs');
+fs.readFileSync(0, 'utf8');
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: fs.realpathSync(process.cwd()), cmd: process.argv[2] }) + '\\n');
+setTimeout(() => { process.stdout.write(JSON.stringify({ ok: false, error: 'stub done' }) + '\\n'); process.exit(1); }, ${ms});
+`);
+  return f;
+}
+
+test('EC-10 R1-1 a second action on a project and slug that is still running is refused with 409 without calling the CLI, the same slug in another project is not blocked, and the lock is released after the action', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-lock-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const calls = () => readLog(log).map((l) => JSON.parse(l)).filter((e) => e.cmd === 'approve');
+  const c = await withEnvVars({ ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: hangingCli(log, 1500) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  const post = (main, slug) => consolePost(c, '/api/action/approve', { body: { project: projectIdOf(main), slug } });
+  try {
+    const first = post(A.main, 'a');
+    assert.ok(await waitFor(() => calls().length === 1, 5000), 'the first action reached the CLI');
+    const second = await post(A.main, 'a');
+    assert.strictEqual(second.status, 409, second.body);
+    assert.match(second.body, /in progress/);
+    // Same slug in the other project: its own lock, so it reaches the CLI while the first one still hangs.
+    const other = post(B.main, 'a');
+    assert.ok(await waitFor(() => calls().length === 2, 1000), 'the other project is not blocked');
+    assert.strictEqual(calls().length, 2, 'the refused request called no CLI');
+    assert.deepStrictEqual(calls().map((e) => e.cwd).sort(), [A.main, B.main].sort());
+    await first; await other;
+    // Released: a new action on the same project and slug runs the CLI again.
+    const third = post(A.main, 'a');
+    assert.ok(await waitFor(() => calls().length === 3, 1000), 'the lock was released');
+    await third;
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+// ---- Merge action (AC-16) and its effect on the overview cache (AC-9) ----
+
+const jobIdOf = (j) => (j && typeof j === 'object' ? j.id : j);
+async function waitJob(c, id, ms) {
+  let job = null;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const r = await consoleGet(c, `/api/job/${id}`);
+    job = r.json;
+    if (job && job.state && job.state !== 'running') return job;
+    await sleep(50);
+  }
+  return job;
+}
+const psCommands = () => execFileSync('ps', ['-axo', 'command']).toString();
+
+test('AC-16 POST /api/action/merge validates project, confirm === true, kind, slug and a running action first, runs merge-spec {slug} synchronously and merge-pr {slug, approvedByPerson:true, callSeconds:120} as a job in the main checkout of the project, maps the pane output to error with the step, done or timeout, leaves no child behind, and runs the same slug in two projects at once', async () => {
+  const S = approveRepo({ checks: [{ name: 'ci', state: 'SUCCESS', bucket: 'pass', link: '', workflow: '' }] });
+  assert.strictEqual(S.call('approve', { slug: 'b' }).ok, true);
+  const pend = [{ name: 'test', state: 'PENDING', bucket: 'pending', link: '', workflow: 'ci' }];
+  const red = [{ name: 'test', state: 'FAILURE', bucket: 'fail', link: '', workflow: 'ci' }];
+  const A = mergeRepo({ checks: pend });
+  const B = mergeRepo({ checks: pend });
+  const R = mergeRepo({ checks: red });
+  const [mS, mA, mB, mR] = [S, A, B, R].map((r) => fs.realpathSync(r.dir));
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const stub = loggingCli(cliLog);
+  // One gh per project is needed: route by cwd to each repo's own stub.
+  const route = fakeBin('gh', [S, A, B, R].map((r, i) => `[ "$(pwd -P)" = '${[mS, mA, mB, mR][i]}' ] && exec '${r.gh.env.TDD_FLOW_GH_BIN || 'gh'}' "$@"`).join('\n') + '\nexit 1');
+  const home = tmpHome();
+  writeRegistry(home, [mS, mA, mB, mR]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const env = { ...S.gh.env, TDD_FLOW_GH_BIN: route, ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: stub, TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '1000', TDD_FLOW_CALL_MS: '200' };
+  const c = await withEnvVars(env, () => startConsole(outside, home));
+  const url = '/api/action/merge';
+  const mergeCalls = () => actionCalls(cliLog).filter((x) => x.cmd === 'merge-pr' || x.cmd === 'merge-spec');
+  const good = { project: projectIdOf(mA), slug: '12-csv', kind: 'feature', confirm: true };
+  try {
+    // Rejected before the CLI.
+    for (const bad of [{ ...good, confirm: undefined }, { ...good, confirm: false }, { ...good, confirm: 'true' }, { ...good, confirm: 1 }, { ...good, kind: 'other' }, { ...good, kind: undefined }, { ...good, slug: '../x' }, { ...good, project: undefined }]) {
+      assert.strictEqual((await consolePost(c, url, { body: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, project: 'ffffffffffff' } })).status, 404);
+    assert.strictEqual((await consolePost(c, url, { method: 'GET' })).status, 405);
+    assert.deepStrictEqual(mergeCalls(), [], 'no CLI call for a rejected request');
+    // Spec kind: synchronous, exactly {slug}, main checkout of its project.
+    const spec = await consolePost(c, url, { body: { project: projectIdOf(mS), slug: 'b', kind: 'spec', confirm: true, extra: 'x' } });
+    assert.strictEqual(spec.status, 200, spec.body);
+    assert.strictEqual(spec.json.merged, true);
+    assert.deepStrictEqual(mergeCalls().map((x) => [x.cmd, x.cwd, x.input]), [['merge-spec', mS, { slug: 'b' }]]);
+    // A CLI error (no spec PR for this slug) answers 409 with the first line only.
+    const failed = await consolePost(c, url, { body: { project: projectIdOf(mS), slug: 'no-such-spec', kind: 'spec', confirm: true } });
+    assert.strictEqual(failed.status, 409, failed.body);
+    assert.ok(!failed.body.trim().includes('\n'), 'first line only');
+    // Red checks: error with "checks - ...".
+    const r1 = await consolePost(c, url, { body: { project: projectIdOf(mR), slug: '12-csv', kind: 'feature', confirm: true } });
+    assert.strictEqual(r1.status, 202, r1.body);
+    const jr = await waitJob(c, jobIdOf(r1.json.job), 8000);
+    assert.strictEqual(jr.state, 'error', JSON.stringify(jr));
+    assert.match(jr.error, /^checks - /);
+    assert.ok(!jr.error.includes('\n'), 'first line only');
+    assert.strictEqual(jr.project, projectIdOf(mR));
+    assert.deepStrictEqual([jr.slug, jr.kind], ['12-csv', 'feature']);
+    const callsR = mergeCalls().filter((x) => x.cmd === 'merge-pr' && x.cwd === mR);
+    assert.ok(callsR.length >= 1);
+    assert.deepStrictEqual(callsR[0].input, { slug: '12-csv', approvedByPerson: true, callSeconds: 120 });
+    // Pending checks in two projects, same slug: two jobs, a third request for the same one is 409.
+    const ja = await consolePost(c, url, { body: good });
+    assert.strictEqual(ja.status, 202, ja.body);
+    const jb = await consolePost(c, url, { body: { ...good, project: projectIdOf(mB), extra: 'x' } });
+    assert.strictEqual(jb.status, 202, jb.body);
+    assert.notStrictEqual(jobIdOf(ja.json.job), jobIdOf(jb.json.job));
+    assert.strictEqual((await consolePost(c, url, { body: good })).status, 409, 'same project and slug is running');
+    const ov = (await consoleGet(c, '/api/overview')).json;
+    assert.deepStrictEqual(ov.jobs.filter((j) => j.state === 'running').map((j) => j.project).sort(), [projectIdOf(mA), projectIdOf(mB)].sort());
+    const doneA = await waitJob(c, jobIdOf(ja.json.job), 8000);
+    assert.strictEqual(doneA.state, 'timeout', JSON.stringify(doneA));
+    assert.notStrictEqual(doneA.state, 'done', 'merged:false is never done');
+    await waitJob(c, jobIdOf(jb.json.job), 8000);
+    await sleep(500);
+    assert.ok(!psCommands().includes(stub), 'no child process of the job is left');
+    const n = mergeCalls().length;
+    await sleep(500);
+    assert.strictEqual(mergeCalls().length, n, 'no further call after the timeout');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-9 a merge job that ends drops the gh cache of its project only, a merge rejected with 400 drops none, and the overview jobs carry the project', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length;
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '1000', TDD_FLOW_CALL_MS: '200' }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const first = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(first, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    const rejected = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: false } });
+    assert.strictEqual(rejected.status, 400);
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass', 'a rejected merge drops no cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    assert.strictEqual(started.status, 202, started.body);
+    const job = await waitJob(c, jobIdOf(started.json.job), 8000);
+    assert.notStrictEqual(job.state, 'running', JSON.stringify(job));
+    const bBefore = ghCalls(B.main);
+    const after = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(after, A.main, 'c'), 'fail', 'A shows the new checks');
+    assert.strictEqual(rowCi(after, B.main, 'c'), 'pass', 'B keeps its cache');
+    assert.strictEqual(ghCalls(B.main), bBefore, 'B is not read again');
+    assert.ok(after.jobs.length >= 1 && after.jobs.every((j) => j.project === projectIdOf(A.main)), JSON.stringify(after.jobs));
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+/** Node stub for TDD_FLOW_CONSOLE_CLI: merge-pr answers again:true once, then merged:true; logs {cwd, cmd, input}; everything else runs the real CLI. */
+function mergingCli(log, againDelayMs = 0) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-merge-'));
+  const f = path.join(dir, 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const { spawnSync } = require('child_process');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd());
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd: process.argv[2], input: input ? JSON.parse(input) : null }) + '\\n');
+if (process.argv[2] === 'merge-pr') {
+  const seen = ${JSON.stringify(path.join(dir, 'seen'))};
+  if (!fs.existsSync(seen)) { fs.writeFileSync(seen, '1'); setTimeout(() => { process.stdout.write(JSON.stringify({ ok: true, result: { again: true } }) + '\\n'); process.exit(0); }, ${againDelayMs}); return; }
+  process.stdout.write(JSON.stringify({ ok: true, result: { merged: true, prNumber: 9 } }) + '\\n'); process.exit(0);
+}
+const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, ...process.argv.slice(2)], { input, encoding: 'utf8' });
+process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);
+`);
+  return f;
+}
+
+test('AC-16 R1-1 a merge-pr answer again:true repeats the call with the identical input, merged:true then ends the job as done with the CLI result and no error', async () => {
+  const A = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-mergeok-'));
+  const cliLog = path.join(tmp, 'cli.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const home = tmpHome();
+  writeRegistry(home, [A.main]);
+  const env = { TDD_FLOW_GH_BIN: bucketGh(path.join(tmp, 'gh.log'), bucketFile), ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: mergingCli(cliLog), TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '5000' };
+  const c = await withEnvVars(env, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    assert.strictEqual(started.status, 202, started.body);
+    const job = await waitJob(c, jobIdOf(started.json.job), 8000);
+    assert.strictEqual(job.state, 'done', JSON.stringify(job));
+    assert.strictEqual(job.result.merged, true);
+    assert.strictEqual(job.result.prNumber, 9);
+    assert.ok(!job.error, 'no error on done');
+    const calls = actionCalls(cliLog).filter((x) => x.cmd === 'merge-pr');
+    assert.strictEqual(calls.length, 2, 'again repeats the call exactly once more');
+    assert.deepStrictEqual(calls[0].input, { slug: 'c', approvedByPerson: true, callSeconds: 120 });
+    assert.deepStrictEqual(calls[1].input, calls[0].input);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-16 R2-1 a merge-pr call that outlasts the generic action timeout is not killed: the job repeats on again:true and still ends done', async () => {
+  const A = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-mergelong-'));
+  const cliLog = path.join(tmp, 'cli.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const home = tmpHome();
+  writeRegistry(home, [A.main]);
+  const env = { TDD_FLOW_GH_BIN: bucketGh(path.join(tmp, 'gh.log'), bucketFile), ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: mergingCli(cliLog, 1500), TDD_FLOW_CONSOLE_ACTION_TIMEOUT_MS: '300', TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '10000' };
+  const c = await withEnvVars(env, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    assert.strictEqual(started.status, 202, started.body);
+    const job = await waitJob(c, jobIdOf(started.json.job), 9000);
+    assert.strictEqual(job.state, 'done', JSON.stringify(job));
+    assert.strictEqual(job.result.merged, true);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-9 R1-1 a merge job that reaches done drops the gh cache of its project, so the next overview shows the changed checks', async () => {
+  const A = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-mergecache-'));
+  const cliLog = path.join(tmp, 'cli.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const home = tmpHome();
+  writeRegistry(home, [A.main]);
+  const env = { TDD_FLOW_GH_BIN: bucketGh(path.join(tmp, 'gh.log'), bucketFile), ...fakeClaude([]), TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_CLI: mergingCli(cliLog), TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_MERGE_TIMEOUT_MS: '5000' };
+  const c = await withEnvVars(env, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  try {
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass', 'cached before the job');
+    const started = await consolePost(c, '/api/action/merge', { body: { project: projectIdOf(A.main), slug: 'c', kind: 'feature', confirm: true } });
+    const job = await waitJob(c, jobIdOf(started.json.job), 8000);
+    assert.strictEqual(job.state, 'done', JSON.stringify(job));
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'fail', 'cache dropped at done');
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-25 POST /api/action/queue runs tdd-flow queue-order with exactly {action, slug} in the main checkout of the project, the overview queue keeps the stored order and shows the move at once, edges answer 200 unchanged, a CLI refusal answers 409, an unknown project 404 and bad input 400 before the CLI', async () => {
+  const A = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'a' } });
+  storeOrder(A.dir, ['b', 'a']);
+  const mainA = fs.realpathSync(A.dir);
+  const id = projectIdOf(mainA);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const env = { ...fakeGh([]), ...fakeClaude([]) };
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(outside, home));
+  const url = '/api/action/queue';
+  const queueOf = async () => (await consoleGet(c, '/api/overview')).json.projects[0].queue;
+  const post = (body) => consolePost(c, url, { body });
+  try {
+    const pip = run(mainA, 'pipeline', {}, env).result.queue;
+    const first = await queueOf();
+    assert.deepStrictEqual(first.map((q) => q.slug), ['b', 'a', 'c'], 'the stored order, b before a');
+    first.forEach((q, k) => assert.deepStrictEqual([q.slug, q.wave, q.why], [pip[k].slug, pip[k].wave, pip[k].why]));
+    // Rejected before the CLI.
+    for (const bad of [{ project: id, slug: 'a', action: 'sideways' }, { project: id, slug: 'a' }, { project: id, action: 'top' }, { project: id, slug: '../x', action: 'top' }, { project: id, slug: 'a', action: 'top', extra: 1 }]) {
+      assert.strictEqual((await post(bad)).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await post({ project: 'ffffffffffff', slug: 'a', action: 'top' })).status, 404);
+    assert.deepStrictEqual(actionCalls(cliLog), [], 'a rejected request reaches no CLI');
+    // The first of a wave moves nowhere: 200, the order is unchanged.
+    for (const action of ['top', 'up']) {
+      const r = await post({ project: id, slug: 'b', action });
+      assert.strictEqual(r.status, 200, r.body);
+    }
+    assert.deepStrictEqual((await queueOf()).map((q) => q.slug), ['b', 'a', 'c']);
+    // A move shows in the very next overview, whatever the gh knob says.
+    const moved = await post({ project: id, slug: 'b', action: 'down' });
+    assert.strictEqual(moved.status, 200, moved.body);
+    assert.deepStrictEqual((await queueOf()).map((q) => q.slug), ['a', 'b', 'c']);
+    const calls = actionCalls(cliLog);
+    assert.deepStrictEqual(calls.map((x) => [x.cmd, x.cwd, x.input]), [
+      ['queue-order', mainA, { action: 'top', slug: 'b' }], ['queue-order', mainA, { action: 'up', slug: 'b' }], ['queue-order', mainA, { action: 'down', slug: 'b' }],
+    ]);
+    // CLI refusals: the first error line, 409.
+    const waits = await post({ project: id, slug: 'c', action: 'top' });
+    assert.strictEqual(waits.status, 409, waits.body);
+    assert.match(waits.body, /waits on a/);
+    assert.ok(!waits.body.trim().includes('\n'), 'first line only');
+    assert.strictEqual((await post({ project: id, slug: 'nope', action: 'top' })).status, 409);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-9 a finished queue-order action (success or CLI error) drops the gh cache of its project only, a rejected one drops none', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const cliLog = path.join(tmp, 'cli.log');
+  // The overview's reads only: queue-order itself runs one `gh pr list` (startPlan) in its project, so each CLI call is taken off that project's count.
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length
+    - actionCalls(cliLog).filter((x) => x.cwd === main).length;
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  const post = (main, body) => consolePost(c, '/api/action/queue', { body: { project: projectIdOf(main), ...body } });
+  try {
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual((await post(A.main, { slug: 'a', action: 'sideways' })).status, 400);
+    assert.strictEqual((await consolePost(c, '/api/action/queue', { body: { project: 'ffffffffffff', slug: 'a', action: 'top' } })).status, 404);
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass', 'rejected requests drop no cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    // A finished action in A (the CLI refuses an unknown slug): A is read again at once, B is not.
+    assert.strictEqual((await post(A.main, { slug: 'nope', action: 'top' })).status, 409);
+    const after = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(after, A.main, 'c'), 'fail', 'A shows the new checks');
+    assert.strictEqual(rowCi(after, B.main, 'c'), 'pass', 'B keeps its cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 1]);
+    // A successful action drops it again.
+    fs.writeFileSync(bucketFile, 'pass');
+    assert.strictEqual((await post(A.main, { slug: 'a', action: 'top' })).status, 200);
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [3, 1]);
+  } finally {
+    await stopConsole(c);
+  }
 });

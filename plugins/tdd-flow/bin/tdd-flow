@@ -24,6 +24,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { addUsageLine, sumUsage } = require('../lib/usage.cjs');
 
 /** A positive integer from the environment (milliseconds), otherwise the default. */
 const envMs = (name, d) => { const n = Number(process.env[name]); return Number.isInteger(n) && n > 0 ? n : d; };
@@ -86,6 +87,51 @@ const featureDir = (slug) => `.tdd-flow/features/${slug}`;
 // The TDD phase in state.json: tdd-guard blocks production edits in RED, the status pane shows it.
 const PHASES = ['RED', 'GREEN', 'REFACTOR', 'SETUP', 'REVIEW', 'IDLE'];
 
+/**
+ * Times the phase change in the run file of the feature this state.json names: entering a phase closes the open
+ * entry, IDLE opens none, a repeat of the open phase and task adds nothing. No run file, no record.
+ */
+function recordPhase(st, value) {
+  if (!st.feature) return;
+  const slug = String(st.feature);
+  if (!SLUG.test(slug)) return;
+  const run = readRun(slug);
+  if (!run || typeof run !== 'object') return;
+  const phases = Array.isArray(run.phases) ? run.phases.slice() : [];
+  const name = value === 'REVIEW' ? 'review' : value;
+  const task = st.task ? String(st.task) : '';
+  const open = phases.length && !phases[phases.length - 1].end ? phases[phases.length - 1] : null;
+  if (open && open.phase === name && open.task === task) return;
+  const now = new Date().toISOString();
+  if (open) phases[phases.length - 1] = { ...open, end: now };
+  if (value !== 'IDLE') phases.push({ phase: name, task, start: now, end: null });
+  writeRun(slug, { ...run, phases });
+}
+
+/**
+ * Times a CI wait in the run file: `waiting` true opens a `ci` entry (closing the open one; a second call continues the
+ * open ci entry), false closes the open ci entry. No run file, no record.
+ */
+function recordCi(slug, waiting) {
+  try {
+    if (!slug || !SLUG.test(String(slug))) return;
+    const run = readRun(slug);
+    if (!run || typeof run !== 'object') return;
+    const phases = Array.isArray(run.phases) ? run.phases.slice() : [];
+    const last = phases[phases.length - 1];
+    const open = last && !last.end ? last : null;
+    const now = new Date().toISOString();
+    if (open && open.phase === 'ci') {
+      if (waiting) return;
+      phases[phases.length - 1] = { ...open, end: now };
+    } else if (waiting) {
+      if (open) phases[phases.length - 1] = { ...open, end: now };
+      phases.push({ phase: 'ci', task: last ? last.task || '' : '', start: now, end: null });
+    } else return;
+    writeRun(slug, { ...run, phases });
+  } catch { /* the timing record is optional */ }
+}
+
 /** Writes only `phase` of this checkout's state.json, atomically (tdd-guard and the pane read it). A missing file is not created. */
 function setPhase(value) {
   if (!PHASES.includes(value)) throw new Error(`phase must be one of ${PHASES.join(', ')}, not ${JSON.stringify(value)}`);
@@ -93,6 +139,7 @@ function setPhase(value) {
   const st = readJSON(STATE);
   if (!st || typeof st !== 'object') throw new Error(`${STATE} is not a JSON object; fix or delete it`);
   writeAtomic(STATE, JSON.stringify({ ...st, phase: value }) + '\n');
+  try { recordPhase(st, value); } catch { /* the timing record is optional */ }
   return { phase: value, previous: st.phase == null ? '' : String(st.phase) };
 }
 
@@ -1380,6 +1427,8 @@ async function ciWatch(inp) {
   const callEnd = Date.now() + (inp.callSeconds ? inp.callSeconds * 1000 : CALL_MS);
   const finish = (r) => { try { fs.unlinkSync(stFile); } catch { /* gone */ } return r; };
   const w = await pollChecks(() => (inp.pr ? prChecks(inp.pr) : commitRuns(sha)), st.start, callEnd, maxMs);
+  const ciSlug = (readJSON(STATE) || {}).feature;
+  recordCi(ciSlug, Boolean(w.again));
   if (w.error) return finish({ status: 'unknown', error: w.error });
   const offline = w.offline ? { offline: w.offline } : {};
   if (w.again) return { again: true, status: 'pending', pendingChecks: w.checks.filter((c) => c.bucket === 'pending').map((c) => c.name), ...offline };
@@ -2521,7 +2570,13 @@ function startWorktree(inp) {
     const sessions = claudeSessions(true);
     if (!sessions || isLive(findSession(sessions, run, w.path))) return w;
   }
-  writeRun(slug, { slug, status: 'starting', at: new Date().toISOString() });
+  const at = new Date().toISOString();
+  const kept = phasesOf(slug).phases || [];
+  const last = kept[kept.length - 1];
+  // A start that finds the startup still open (the same start, again) adds nothing.
+  const phases = last && last.phase === 'startup' && !last.end ? kept
+    : [...kept.map((p) => (p.end ? p : { ...p, end: at })), { phase: 'startup', task: '', start: at, end: null }];
+  writeRun(slug, { slug, status: 'starting', at, phases });
   try { fs.rmSync(autoRestartsFile(slug), { force: true }); } catch { /* the cap is only a guard */ }
   return w;
 }
@@ -2535,6 +2590,12 @@ function checkDecision(d) {
   return { id: d.id, question: String(d.question).trim(), recommendation: String(d.recommendation).trim(), options: list('options'), tasks: list('tasks') };
 }
 
+/** The timed phases of the run file, kept when the run file is rewritten. */
+function phasesOf(slug) {
+  const prev = readRun(slug);
+  return prev && Array.isArray(prev.phases) ? { phases: prev.phases } : {};
+}
+
 /**
  * Records a run result. Input: {slug, status: running|done|blocked, session?, prUrl?, details?, decision?}. `decision`
  * (blocked only) is the question the session added to the worktree's spec.md and needs the user to answer.
@@ -2543,7 +2604,12 @@ function runReport(inp) {
   const slug = checkSlug(inp.slug);
   if (!['running', ...RUN_FINAL].includes(inp.status)) throw new Error(`status must be running, done or blocked, not "${inp.status}"`);
   if (inp.decision && inp.status !== 'blocked') throw new Error('decision goes with status blocked');
-  const run = { slug, status: inp.status, at: new Date().toISOString() };
+  const run = { slug, status: inp.status, at: new Date().toISOString(), ...phasesOf(slug) };
+  // A report ends a wait the hook opened. A startup no phase entry ever closed is not timed: it is dropped.
+  if (run.phases) {
+    run.phases = run.phases.filter((p) => p.phase !== 'startup' || p.end)
+      .map((p) => (p.phase === 'waiting' && !p.end ? { ...p, end: run.at } : p));
+  }
   for (const k of ['session', 'prUrl', 'details']) if (inp[k]) run[k] = String(inp[k]);
   if (inp.decision) run.decision = checkDecision(inp.decision);
   writeRun(slug, run);
@@ -3781,7 +3847,124 @@ function approve(inp) {
   const body = `Approves the spec \`${slug}\`${title ? ` (${title})` : ''}: \`Status: approved\` in \`${dir}/spec.md\`. Once merged, the autopilot can start it.`;
   const created = gh('pr', 'create', '--base', base, '--head', branch, '--title', `docs(${slug}): approve spec`, '--body', body);
   if (created.code !== 0) throw new Error(`${branch} is pushed, but ${ghError('gh pr create', created)}`);
+  updateAnalysis(slug, (f) => { f.approvedAt = new Date().toISOString(); });
   return { slug, branch, prUrl: created.out.split('\n').pop() };
+}
+
+const analysisDir = () => path.join(commonDir(), 'tdd-flow', 'analysis');
+/** Changes <slug>.json of the spec-writing times ({runs, approvedAt?}) under the lock, written atomically. */
+function updateAnalysis(slug, change) {
+  const file = path.join(analysisDir(), `${slug}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  withLock(`${file}.lock`, () => {
+    const f = readJSON(file) || {};
+    if (!Array.isArray(f.runs)) f.runs = [];
+    change(f);
+    writeAtomic(file, JSON.stringify(f, null, 2) + '\n');
+  });
+}
+
+const claudeProjects = () => process.env.TDD_FLOW_CLAUDE_PROJECTS || path.join(process.env.HOME || os.homedir(), '.claude', 'projects');
+
+/** Lines of a file that parse as JSON objects; the rest (a cut-off last line, junk) is skipped. */
+function jsonLines(file) {
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return []; }
+  const out = [];
+  for (const l of text.split('\n')) { try { const j = JSON.parse(l); if (j && typeof j === 'object') out.push(j); } catch { /* skipped */ } }
+  return out;
+}
+
+/** The agents of a workflow folder from its journal: [{agentId, label, phase}] in journal order. */
+const journalAgents = (wf) => jsonLines(path.join(wf, 'journal.jsonl')).filter((e) => e.type === 'started' && typeof e.agentId === 'string' && /^[\w-]+$/.test(e.agentId));
+
+/** The workflow folder of an analysis run: the newest `wf_*` of the main checkout's project folder, no older than the run's start, whose context agent's transcript names `context-<relayRun>-1`. */
+function findWorkflowFolder(relayRun, startIso) {
+  const base = path.join(claudeProjects(), realpath(path.dirname(commonDir())).replace(/[^A-Za-z0-9]/g, '-'));
+  const since = Date.parse(startIso) - 60000; // slack for coarse file clocks
+  const needle = `context-${relayRun}-1`;
+  const found = [];
+  let sessions = [];
+  try { sessions = fs.readdirSync(base); } catch { return null; }
+  for (const s of sessions) {
+    const root = path.join(base, s, 'subagents', 'workflows');
+    let names = [];
+    try { names = fs.readdirSync(root); } catch { continue; }
+    for (const n of names.filter((x) => x.startsWith('wf_'))) {
+      const wf = path.join(root, n);
+      let mtime;
+      try { mtime = fs.statSync(wf).mtimeMs; } catch { continue; }
+      if (mtime < since) continue;
+      const ctx = journalAgents(wf).find((a) => a.label === 'context');
+      let text = '';
+      try { text = ctx ? fs.readFileSync(path.join(wf, `agent-${ctx.agentId}.jsonl`), 'utf8') : ''; } catch { /* no transcript */ }
+      if (text.includes(needle)) found.push({ wf, mtime });
+    }
+  }
+  found.sort((a, b) => b.mtime - a.mtime);
+  return found.length ? found[0].wf : null;
+}
+
+/** Per phase and per agent times, models and token counts of the workflow behind an analysis run; only labels, phases, models, times and counts are kept. */
+function analysisBreakdown(relayRun, startIso) {
+  if (!relayRun) return { breakdown: null, breakdownReason: 'no relayRun' };
+  let wf = null;
+  try { wf = findWorkflowFolder(String(relayRun), startIso); } catch { wf = null; }
+  if (!wf) return { breakdown: null, breakdownReason: 'workflow journal not found' };
+  const agents = [];
+  const times = [];
+  for (const a of journalAgents(wf)) {
+    const file = path.join(wf, `agent-${a.agentId}.jsonl`);
+    if (!fs.existsSync(file)) continue;
+    const stamps = [];
+    const byId = new Map();
+    for (const l of (read(file) || '').split('\n')) {
+      addUsageLine(byId, l);
+      const m = l.includes('"timestamp"') && /"timestamp":"([^"]+)"/.exec(l);
+      if (m && Date.parse(m[1])) stamps.push(m[1]);
+    }
+    const u = sumUsage(byId);
+    const model = (readJSON(path.join(wf, `agent-${a.agentId}.meta.json`)) || {}).model;
+    const first = stamps[0] || '';
+    const last = stamps[stamps.length - 1] || '';
+    agents.push({ label: String(a.label), phase: String(a.phase), model: typeof model === 'string' ? model : '', ms: first ? Date.parse(last) - Date.parse(first) : 0, tokens: u.input + u.output + u.cacheRead + u.cacheWrite });
+    times.push([first, last]);
+  }
+  const phases = [];
+  agents.forEach((a, i) => {
+    let p = phases.find((x) => x.phase === a.phase);
+    if (!p) { p = { phase: a.phase, start: times[i][0], end: times[i][1], wallMs: 0, claudeMs: 0, agents: 0, tokens: 0 }; phases.push(p); }
+    if (times[i][0] && (!p.start || times[i][0] < p.start)) p.start = times[i][0];
+    if (times[i][1] && times[i][1] > p.end) p.end = times[i][1];
+    p.claudeMs += a.ms; p.agents++; p.tokens += a.tokens;
+  });
+  for (const p of phases) p.wallMs = p.start && p.end ? Date.parse(p.end) - Date.parse(p.start) : 0;
+  return { breakdown: { phases, agents }, claudeMs: agents.reduce((s, a) => s + a.ms, 0), tokens: agents.reduce((s, a) => s + a.tokens, 0) };
+}
+
+/**
+ * analysis-time {event: 'start'} stores the start time in analysis/pending/<id>.json and returns {id}.
+ * {event: 'end', id, slug, mode, status} reads and removes that file and appends {mode, start, end, status} to
+ * analysis/<slug>.json. An id without a pending file is an error and writes nothing. (`relayRun` is only the relay token.)
+ */
+function analysisTime(inp) {
+  const dir = path.join(analysisDir(), 'pending');
+  if (inp.event === 'start') {
+    const id = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    fs.mkdirSync(dir, { recursive: true });
+    writeAtomic(path.join(dir, `${id}.json`), JSON.stringify({ start: new Date().toISOString() }) + '\n');
+    return { id };
+  }
+  if (inp.event !== 'end') throw new Error('analysis-time needs {event: "start"} or {event: "end", id, slug, mode, status}');
+  if (typeof inp.id !== 'string' || !/^[A-Za-z0-9-]+$/.test(inp.id)) throw new Error('analysis-time end needs the id of a start');
+  const pending = path.join(dir, `${inp.id}.json`);
+  const rec = readJSON(pending);
+  if (!rec || !rec.start) throw new Error(`analysis-time: no pending start for ${inp.id}`);
+  fs.rmSync(pending, { force: true });
+  const slug = checkSlug(inp.slug);
+  const detail = analysisBreakdown(inp.relayRun, rec.start);
+  updateAnalysis(slug, (f) => { f.runs.push({ mode: inp.mode, start: rec.start, end: new Date().toISOString(), status: inp.status, ...detail }); });
+  return { slug, runs: readJSON(path.join(analysisDir(), `${slug}.json`)).runs.length };
 }
 
 /**
@@ -4593,6 +4776,7 @@ async function mergePr(inp) {
   const snap = () => { const s = prChecks(pr); return s.error ? s : { checks: s.checks.map((c) => (stale(c) ? { ...c, bucket: 'pending' } : c)) }; };
   const callEnd = Date.now() + (inp.callSeconds ? inp.callSeconds * 1000 : CALL_MS);
   const w = await pollChecks(snap, Date.parse(run.checksSince.at), callEnd);
+  recordCi(slug, Boolean(w.again));
   if (w.error) return stop('checks', w.error);
   const named = (buckets) => w.checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name);
   if (w.again && w.offline) return stop('checks', `GitHub not reachable, trying again: ${w.offline}`, { again: true });
@@ -4745,8 +4929,122 @@ function queueOrder(inp) {
   return { order: moved, custom: true };
 }
 
+// ---------- project registry (user level, shared with the console) ----------
+const homeDir = () => process.env.TDD_FLOW_HOME || path.join(os.homedir(), '.claude', 'tdd-flow');
+const { projectId } = require('./console.cjs');
+const projectsFile = () => path.join(homeDir(), 'projects.json');
+function readProjects(file) {
+  const raw = read(file);
+  if (raw == null) return { projects: [] };
+  let v;
+  try { v = JSON.parse(raw); } catch { throw new Error(`${file} is not valid JSON; fix or delete it`); }
+  if (!v || !Array.isArray(v.projects)) throw new Error(`${file} has no "projects" list; fix or delete it`);
+  return v;
+}
+/** Edits projects.json under a lock: fn gets the parsed file and returns whether to write it. */
+function editProjects(fn) {
+  const file = projectsFile();
+  return withLock(`${file}.lock`, () => {
+    const reg = readProjects(file);
+    const result = fn(reg);
+    if (result.write) writeAtomic(file, JSON.stringify(reg, null, 2) + '\n');
+    return result.value;
+  });
+}
+/** Registers the main checkout of the repo the cwd is in. Output: {path, name, id, added}. */
+function projectRegister() {
+  if (!gitOut('rev-parse', '--show-toplevel')) throw new Error('not inside a git repository');
+  const root = realpath(mainCheckout());
+  const name = path.basename(root);
+  return editProjects((reg) => {
+    const added = !reg.projects.some((p) => p.path === root);
+    if (added) reg.projects.push({ path: root, name });
+    return { write: added, value: { path: root, name, id: projectId(root), added } };
+  });
+}
+/** `tdd-flow console --add <path>` / `--remove <path>`: edits the registry, prints one line. */
+function consoleRegistry(args, callerDir) {
+  const say = (code, text) => { process.stdout.write(`${text}\n`); return code; };
+  const [flag, target, ...extra] = args;
+  if ((flag !== '--add' && flag !== '--remove') || !target || extra.length) return say(2, 'usage: tdd-flow console --add <path> | --remove <path>');
+  const abs = path.resolve(callerDir, target);
+  const isDir = fs.existsSync(abs) && fs.statSync(abs).isDirectory();
+  try {
+    if (flag === '--add') {
+      if (!isDir) return say(1, `not a directory: ${abs}`);
+      process.chdir(abs);
+      const r = projectRegister();
+      return say(0, `${r.added ? 'registered' : 'already registered'} ${r.name} ${r.path}`);
+    }
+    let root = abs;
+    if (isDir) { process.chdir(abs); if (gitOut('rev-parse', '--show-toplevel')) root = realpath(mainCheckout()); }
+    const gone = editProjects((reg) => {
+      const i = reg.projects.findIndex((p) => p.path === root);
+      if (i < 0) return { write: false, value: null };
+      return { write: true, value: reg.projects.splice(i, 1)[0] };
+    });
+    return gone ? say(0, `removed ${gone.name} ${gone.path}`) : say(1, `not registered: ${target}`);
+  } catch (e) { return say(1, e.message); }
+}
+
+/** The `## ` sections of a review.md as [{heading, text}] in file order; text before the first heading is left out. */
+function reviewSections(md) {
+  const out = [];
+  for (const line of String(md || '').split(/\r?\n/)) {
+    const m = line.match(/^##[ \t]+(.*?)[ \t]*$/);
+    if (m) out.push({ heading: m[1], lines: [] });
+    else if (out.length) out[out.length - 1].lines.push(line);
+  }
+  return out.map((s) => ({ heading: s.heading, text: s.lines.join('\n').trim() }));
+}
+
+/** Every `<slug>.json` of a folder of the common dir as {<slug>: parsed}; unreadable files are left out. Writes nothing. */
+function jsonByslug(dir) {
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.json')); } catch { /* no folder yet */ }
+  const out = {};
+  for (const n of names) { const v = readJSON(path.join(dir, n)); if (v) out[n.slice(0, -5)] = v; }
+  return out;
+}
+
+/** The spec detail the console shows (read-only). */
+function consoleSpec(slug, root) {
+  if (!SLUG.test(String(slug))) throw new Error(`invalid slug "${slug}"`);
+  const base = baseBranch();
+  const spec = featureFile(slug, 'spec.md', root, base);
+  const run = readRun(slug);
+  if (spec == null && !run) throw new Error(`no spec "${slug}"`);
+  const tasksMd = featureFile(slug, 'tasks.md', root, base);
+  const { row } = boardRows([slug], new Set(), root, claudeSessions())[0];
+  const pr = urlNumber(row.prUrl, 'pull');
+  const analysis = readJSON(path.join(analysisDir(), `${slug}.json`)) || { runs: [] };
+  return {
+    slug, title: spec ? specTitle(spec) : '',
+    openQuestions: spec ? parseOpenQuestions(spec) : [],
+    resolvedQuestions: spec ? parseDecisions(spec).decisions : [],
+    tasks: tasksMd ? parseTasks(tasksMd) : [],
+    analysis,
+    prUrl: row.prUrl, prNumber: pr, checks: pr ? checksWord(pr) : '',
+    status: row.status, details: row.details, decision: row.decision || '', waiting: row.waiting || '',
+    findings: reviewSections(featureFile(slug, 'review.md', root, base)),
+    attach: row.attach,
+  };
+}
+
+/** Read-only views for the console (one project per call): paths, checks, spec, timing. */
+function consoleRead(inp) {
+  const root = mainCheckout();
+  switch (inp.view) {
+    case 'paths': return { main: root, commonDir: commonDir() };
+    case 'checks': return Object.fromEntries((inp.prs || []).map((n) => [n, checksWord(n)]));
+    case 'spec': return consoleSpec(inp.slug, root);
+    case 'timing': return { runs: jsonByslug(path.join(commonDir(), 'tdd-flow', 'runs')), analysis: jsonByslug(analysisDir()) };
+    default: throw new Error(`unknown view "${inp.view}" (paths, checks, spec, timing)`);
+  }
+}
+
 const COMMANDS = {
-  'run-failed': runFailed, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
+  'console-read': consoleRead, 'project-register': projectRegister, 'run-failed': runFailed, 'analysis-time': analysisTime, plan, suite, 'test-cached': testCached, 'left-out': leftOut, flaky, 'fix-attempt': fixAttempt, phase, 'answer-decision': answerDecision, 'settle-questions': settleQuestions, restart, 'open-session': openSession, branch, block, commit, 'close-out': closeOut, 'add-secret-scan': addSecretScan, preflight, 'pr-status': prStatus,
   'ci-watch': ciWatch, context, 'stack-fill': stackFill, specs, queue, 'queue-order': queueOrder, pipeline, 'autopilot-check': autopilotCheck, worktree: startWorktree, cleanup, 'run-report': runReport, 'runs-wait': runsWait, board, status,
   areas, 'simplify-spec': simplifySpec, 'spec-branch': specBranch, approve, 'merge-spec': mergeSpec, 'set-aside': setAside, 'set-depends': setDepends, 'merge-permit': mergePermit, 'merge-pr': mergePr, 'sync-base': syncBase, decisions, conflicts, note, notes, palette, 'github-plan': githubPlan, ports,
 };
@@ -4780,6 +5078,7 @@ async function main(argv) {
     process.stdout.write(`${t.pass ? 'PASS' : 'FAIL'} (${how}) \`${command}\`\n${t.summary}\n`);
     return t.pass ? 0 : 1;
   }
+  if (cmd === 'console') return rest[0] === '--add' || rest[0] === '--remove' ? consoleRegistry(rest, callerDir) : require('./console-server.cjs').runConsole(rest);
   const print = (o) => process.stdout.write(JSON.stringify({ ...o, shapeHash: hashOf(o.shape || '') }) + '\n');
   let input = {};
   try {
@@ -4800,7 +5099,7 @@ async function main(argv) {
   const out = (o) => { const text = JSON.stringify({ ...o, shapeHash: hashOf(o.shape || '') }) + '\n'; process.stdout.write(text); if (relay) saveRelay(relay, text); };
   const refused = repeatCheck(runInfo);
   if (refused) { out({ ok: false, repeatBlocked: true, shape: '', error: refused }); return 1; }
-  if (!fn) { out({ ok: false, shape: '', error: `unknown command "${cmd}". Commands: test, replay, ${Object.keys(COMMANDS).join(', ')}` }); return 2; }
+  if (!fn) { out({ ok: false, shape: '', error: `unknown command "${cmd}". Commands: test, console, replay, ${Object.keys(COMMANDS).join(', ')}` }); return 2; }
   try {
     const result = await fn(input);
     const again = result && result.again;
@@ -4816,4 +5115,4 @@ async function main(argv) {
 
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 
-module.exports = { main, shapeOf, hashOf, runKey, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, readPermit, mergePermit, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };
+module.exports = { main, reviewSections, shapeOf, hashOf, runKey, specTitle, parseSpec, parseTasks, parseTaskTable, readStack, specPaths, serialGroups, compact, kebab, onMergeSummary, taskLine, setSpecStatus, dependencyCycle, readPermit, mergePermit, palette, checkPlan, childTitle, childCode, childBody, childrenTable, roadmapBody, roadmapAppend, COMMANDS };

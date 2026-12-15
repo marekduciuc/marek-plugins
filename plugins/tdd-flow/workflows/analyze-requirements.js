@@ -162,6 +162,42 @@ async function cli(cmd, input, schema, o = {}) {
   return r
 }
 
+// analysis timing
+// Times spec writing: start and end go through the CLI (a script keeps no clock). A failing analysis-time call is only logged.
+async function timedAnalysis(cli, body, relayRun) {
+  let id = null
+  try {
+    const s = await cli('analysis-time', { event: 'start' })
+    if (s && s.ok && s.result && s.result.id) id = s.result.id
+    else log(`analysis-time start: ${(s && s.error) || 'no id'}`)
+  } catch (e) { log(`analysis-time start: ${(e && e.message) || e}`) }
+  let result, status = 'failed'
+  try {
+    result = await body()
+    status = (result && result.status) || 'done'
+    return result
+  } finally {
+    if (id) {
+      try {
+        const slug = (result && result.slug) || (recheck && opt && opt.feature) || ''
+        const r = await cli('analysis-time', { event: 'end', id, slug, mode: recheck ? 'recheck' : 'new', status, relayRun })
+        if (r && r.ok === false) log(`analysis-time end: ${r.error}`)
+      } catch (e) { log(`analysis-time end: ${(e && e.message) || e}`) }
+    }
+  }
+}
+// end analysis timing
+
+// project registration
+// Adds this project to the console's list once the spec is written. A failure is only logged, never fails the run.
+async function registerProject(cli, log) {
+  try {
+    const r = await cli('project-register', {})
+    if (!r || r.ok === false) log(`project-register: ${(r && r.error) || 'no reply'}`)
+  } catch (e) { log(`project-register: ${(e && e.message) || e}`) }
+}
+// end project registration
+
 // Everything below runs inside this try: a run that throws is recorded, so the same run is not started again unchanged.
 try {
 
@@ -226,6 +262,7 @@ try {
   // The CLI reads an existing .tdd-flow/stack.md and fetches GitHub issues and spec files. Text input needs no fetch.
   // Agents run only for what it could not get: stack detection on the first run, other trackers (Azure DevOps, Jira).
   const cx = await cli('context', recheck ? { feature: opt.feature } : { input }, CONTEXT, { label: 'context', phase: 'Context' })
+  return await timedAnalysis(cli, async () => {
   const known = cx.ok ? cx.result : { kind: 'unknown' }
   // Only a missing spec stops a recheck; without the digest it runs without the cross-spec critic.
   if (recheck && !(cx.ok && known.spec)) throw new Error(`tdd-flow: cannot recheck ${opt.feature}: ${cx.error || 'the context step returned no spec'}`)
@@ -410,6 +447,7 @@ try {
   spec = await run(synthPrompt(), { agentType: A('requirements-analyst'), model: M.strong, schema: SPEC, label: 'synthesize' })
   if (!spec) throw new Error('tdd-flow: synthesis failed.')
   }
+  await registerProject(cli, log)
 
   // ---------- Critique ----------
   phase('Critique')
@@ -660,6 +698,7 @@ try {
     ...(active ? { stateKept: `.tdd-flow/state.json still names ${active.feature} (spec ${active.specStatus}), so commands without a slug work on that feature. Pass {feature: "${req.slug}"} to tdd-implement, document and deploy, or delete ${active.feature}'s spec folder if it is abandoned.` } : {}),
     next: 'GATE: say which analysis ran (size with sizeReason, and escalated when set; a small one can be run again with {input, size: "full"}). Show the user the spec summary, including existingTestsChanged (existing tests the spec changes), crossSpecFindings (contradictions with other specs, fixed from an earlier decision or now an open question) and unresolvedFindings (review issues the last revision could not fix, now open questions). Print settledQuestions (engineering questions answered from the code) as a list, one line each: id, answer, basis; do not ask about them, the user reopens one by naming it (/tdd-flow:resolve-questions <slug> Q-<n>). Then print the open questions in chat as a numbered list, ask only those one at a time and update spec.md after each answer (/tdd-flow:resolve-questions <slug>). After they approve, set "Status: approved" in spec.md, then run /tdd-flow:tdd-implement.',
   }
+  }, relayRun)
 } catch (e) {
   if (!limitHit) throw e
   return {
