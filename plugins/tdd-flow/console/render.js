@@ -1,5 +1,5 @@
 'use strict';
-// Render functions and state helpers of the console page. Pure: strings in, strings out.
+// Render functions, state helpers and the page controller of the console page. Render functions are pure: strings in, strings out.
 // Exports through module.exports in node:test, attaches to window in the browser.
 (function (root) {
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -42,59 +42,105 @@
     return es;
   }
 
+  // ---- shared parts ----
+  // Spec text is markdown: inline code and bold are marked up after escaping.
+  const prose = (v) => esc(v).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  const ICONS = {
+    top: 'M3 2.5h10M8 13.5V6M4.5 9.5 8 6l3.5 3.5',
+    up: 'M8 13V3M4 7l4-4 4 4',
+    down: 'M8 3v10M4 9l4 4 4-4',
+    out: 'M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9',
+  };
+  const icon = (name) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="${ICONS[name]}"></path></svg>`;
+  const outLink = (url, label, name) => (/^https:\/\//.test(url || '')
+    ? `<a class="out" href="${esc(url)}" target="_blank" rel="noopener" aria-label="${esc(name)}">${esc(label)}${icon('out')}</a>` : '');
+  const issueLink = (r) => { const label = r.issueNumber ? `#${r.issueNumber}` : 'issue'; return outLink(r.issueUrl, label, `Open issue ${label}`); };
+  const prLink = (r) => (r.prNumber ? outLink(r.prUrl, `#${r.prNumber}`, `Open PR #${r.prNumber}`) || `#${esc(r.prNumber)}` : '');
+
+  // Spec state -> colour step of the progress scale; a stopped run is a system state, not a step.
+  const TONES = {
+    draft: 'draft', 'spec-pr': 'draft', approved: 'queued', queued: 'queued', starting: 'running', running: 'running',
+    done: 'done', implemented: 'done', merged: 'merged', blocked: 'stopped', failed: 'stopped', stalled: 'stopped',
+  };
+  const stateBadge = (status) => `<span class="badge st-${TONES[status] || 'skipped'}">${esc(status || 'unknown')}</span>`;
+  const ciWord = (ci) => (!ci || ci === 'none' ? '' : `<span class="ci-${['pass', 'fail', 'pending'].includes(ci) ? ci : 'unknown'}">${esc(ci)}</span>`);
+
+  /** Folder tabs. Every panel is in the page and only the chosen one is shown, so switching never drops a typed answer. */
+  function tabSet(group, tabs, selected) {
+    const on = tabs.some((t) => t.id === selected) ? selected : tabs[0].id;
+    const count = (t) => (t.count == null ? '' : ` <span class="count${t.alert ? ' alert' : ''}">${esc(t.count)}</span>`);
+    const heads = tabs.map((t) => `<button type="button" role="tab" id="${group}-tab-${t.id}" data-tab="${t.id}" data-tab-group="${group}" aria-controls="${group}-${t.id}" aria-selected="${t.id === on}"${t.id === on ? '' : ' tabindex="-1"'}>${esc(t.label)}${count(t)}</button>`);
+    const panels = tabs.map((t) => `<section role="tabpanel" id="${group}-${t.id}" data-panel="${t.id}" data-tab-group="${group}" aria-labelledby="${group}-tab-${t.id}"${t.id === on ? '' : ' hidden'}>\n${t.html}\n</section>`);
+    return `<div class="tabs" role="tablist">${heads.join('')}</div>\n${panels.join('\n')}`;
+  }
+  /** A list with fixed column widths (class c-<column>), so the columns of every project stand under each other. */
+  const grid = (kind, cols, body) => `<table class="grid ${kind}">\n<thead><tr>${cols.map(([col, label]) => `<th class="c-${col}">${esc(label)}</th>`).join('')}</tr></thead>\n<tbody>\n${body}\n</tbody>\n</table>`;
+  const cell = (col, html) => `<td class="c-${col}">${html || '-'}</td>`;
+  const clipped = (text, cls) => `<span${cls ? ` class="${cls}"` : ''} title="${esc(text)}">${esc(text)}</span>`;
+
   // ---- overview ----
-  const prCell = (r) => (r.prNumber ? (/^https:\/\//.test(r.prUrl || '') ? `<td><a href="${esc(r.prUrl)}">${esc(r.prNumber)}</a></td>` : td(r.prNumber)) : td('-'));
-  function specRow(r, withProject) {
-    const progress = r.total == null ? '-' : `${r.done}/${r.total}`;
-    const name = r.title ? `${esc(r.title)} <small>${esc(r.slug)}</small>` : esc(r.slug);
-    const open = `<button type="button" data-open-project="${esc(r.project)}" data-open-slug="${esc(r.slug)}">${name}</button>`;
-    return `<tr>${rows([
-      `<td>${open}</td>`,
-      withProject ? td(r.projectName) : '',
-      td(r.status), td(r.phase || '-'), td(progress), td(r.task || '-'), prCell(r), td(r.ci || '-'),
-      r.waitingFor ? `<td><strong>waiting:</strong> ${esc(r.waitingFor.reason)}</td>` : '<td></td>',
-    ])}</tr>`;
-  }
-  const specHeads = (withProject) => ['Spec'].concat(withProject ? ['Project'] : [], ['Status', 'Phase', 'Done', 'Task', 'PR', 'CI', 'Waiting']);
-  const specTable = (list, withProject) => table(specHeads(withProject), list.map((r) => specRow(r, withProject)).join('\n'));
+  const CELLS = {
+    issue: issueLink,
+    title: (r) => `<button type="button" class="link" title="${esc(r.title || r.slug)}" data-open-project="${esc(r.project)}" data-open-slug="${esc(r.slug)}">${esc(r.title || r.slug)}</button>`,
+    project: (r) => esc(r.projectName),
+    state: (r) => stateBadge(r.status),
+    step: (r) => [r.phase, r.task].filter(Boolean).map(esc).join(' '),
+    tasks: (r) => (r.total == null ? '' : `${esc(r.done)}/${esc(r.total)}`),
+    pr: prLink,
+    ci: (r) => ciWord(r.ci),
+    needs: (r) => (r.waitingFor ? clipped(r.waitingFor.reason, 'needs') : ''),
+  };
+  const WAITING_COLS = [['issue', 'Issue'], ['title', 'Spec'], ['project', 'Project'], ['needs', 'What it needs'], ['state', 'State'], ['pr', 'PR'], ['ci', 'CI']];
+  const SPEC_COLS = [['issue', 'Issue'], ['title', 'Spec'], ['state', 'State'], ['step', 'Step'], ['tasks', 'Tasks'], ['pr', 'PR'], ['ci', 'CI'], ['needs', 'Waits for you']];
+  const specGrid = (kind, cols, list) => grid(kind, cols, list.map((r) => `<tr>${rows(cols.map(([col]) => cell(col, CELLS[col](r))))}</tr>`).join('\n'));
 
-  function queueMoves(q, i, list) {
-    if (q.wave !== 1) return [];
-    const wave1 = list.filter((e) => e.wave === 1);
+  const MOVES = [['top', 'Move to the top'], ['up', 'Move up'], ['down', 'Move down']];
+  const QUEUE_COLS = [['pos', 'Order'], ['issue', 'Issue'], ['title', 'Spec'], ['why', 'Start'], ['moves', 'Move']];
+  function moveButtons(p, q, wave1) {
+    if (q.wave !== 1 || wave1.length < 2) return '';
     const at = wave1.indexOf(q);
-    if (wave1.length < 2) return [];
-    return at === 0 ? ['down'] : at === wave1.length - 1 ? ['top', 'up'] : ['top', 'up', 'down'];
+    // A move that would change nothing keeps its place greyed out, so the buttons of all rows stand under each other.
+    return MOVES.map(([move, label]) => ((move === 'down' ? at < wave1.length - 1 : at > 0)
+      ? `<button type="button" class="icon" data-action="queue" data-move="${move}" data-project="${esc(p.id)}" data-slug="${esc(q.slug)}" title="${label}" aria-label="${move}: ${esc(q.slug)} in ${esc(p.name)}">${icon(move)}</button>`
+      : `<span class="icon off" aria-hidden="true">${icon(move)}</span>`)).join('');
   }
-  function renderQueue(p) {
-    const list = p.queue || [];
-    if (!list.length) return '';
-    const items = list.map((q, i) => {
-      const buttons = queueMoves(q, i, list).map((m) => `<button type="button" data-action="queue" data-move="${m}" data-project="${esc(p.id)}" data-slug="${esc(q.slug)}" aria-label="${m} ${esc(q.slug)} in ${esc(p.name)}">${m}</button>`).join(' ');
-      return `<li>${esc(q.slug)} ${esc(q.title)} wave ${esc(q.wave)} ${esc(q.why)} ${buttons} <span data-error role="alert"></span></li>`;
-    });
-    return `<h3>Queue</h3>\n<ol>${items.join('')}</ol>`;
+  function queueGrid(p) {
+    const wave1 = p.queue.filter((q) => q.wave === 1);
+    return grid('queue', QUEUE_COLS, p.queue.map((q, i) => `<tr>${rows([
+      cell('pos', String(i + 1)), cell('issue', issueLink(q)), cell('title', CELLS.title({ ...q, project: p.id })),
+      cell('why', clipped(q.why || (q.wave === 1 ? 'ready to start' : `wave ${q.wave}`))),
+      `<td class="c-moves">${moveButtons(p, q, wave1)}<span data-error role="alert"></span></td>`,
+    ])}</tr>`).join('\n'));
+  }
+  const projectHead = (p, count) => `<h2>${esc(p.name)} <span class="dim">${count}</span></h2>`;
+  function projectSpecs(p) {
+    const list = p.rows || [];
+    const gh = githubLine(p) ? `<p class="notice warning">${esc(githubLine(p))}: ${esc(p.pipelineError)}</p>\n` : '';
+    if (p.available === false) return `${projectHead(p, 0)}\n<p class="notice">unavailable: ${esc(p.reason)}</p>`;
+    return `${projectHead(p, list.length)}\n${gh}${list.length ? specGrid('specs', SPEC_COLS, list) : '<p class="empty">no specs yet</p>'}`;
   }
 
-  function renderOverview(data, filter) {
-    const all = filter === undefined || filter === 'all' || !filter;
-    const projects = (data.projects || []).filter((p) => all || p.id === filter);
+  /** The overview page. tab: waiting | specs | queue | timing (default: waiting when something waits, else specs); timing: the /api/timing answer, unset until it is loaded. */
+  function renderOverview(data, filter, tab, timing) {
+    const known = data.projects || [];
+    const all = !filter || filter === 'all';
+    const shown = (list) => (list || []).filter((p) => all || p.id === filter);
+    const projects = shown(known);
     const waiting = (data.waiting || []).filter((r) => all || r.project === filter);
-    if (!(data.projects || []).length) return '<p>no projects yet: run the autopilot or analyze-requirements in a repo, or tdd-flow console --add &lt;path&gt;</p>';
+    const registry = data.registryError ? `<p class="notice error">${esc(data.registryError)}</p>\n` : '';
+    if (!known.length) return `<header class="bar"><h1>tdd-flow console</h1></header>\n${registry}<p class="empty">no projects yet: run the autopilot or analyze-requirements in a repo, or tdd-flow console --add &lt;path&gt;</p>`;
     const options = [`<option value="all"${all ? ' selected' : ''}>all projects</option>`]
-      .concat((data.projects || []).map((p) => `<option value="${esc(p.id)}"${p.id === filter ? ' selected' : ''}>${esc(p.name)}</option>`));
-    const out = [`<p><label for="project-filter">Project</label> <select id="project-filter">${options.join('')}</select></p>`];
-    out.push('<h2>Waiting for you</h2>');
-    out.push(waiting.length ? specTable(waiting, true) : '<p>nothing waiting for you</p>');
-    for (const p of projects) {
-      out.push(`<h2>${esc(p.name)}</h2>`);
-      const gh = githubLine(p);
-      if (gh) out.push(`<p>${esc(gh)}</p>`);
-      if (p.available === false) out.push(`<p>unavailable: ${esc(p.reason)}</p>`);
-      else out.push((p.rows || []).length ? specTable(p.rows, false) : '<p>no specs yet</p>');
-      const queue = renderQueue(p);
-      if (queue) out.push(queue);
-    }
-    return out.join('\n');
+      .concat(known.map((p) => `<option value="${esc(p.id)}"${p.id === filter ? ' selected' : ''}>${esc(p.name)}</option>`));
+    const queued = projects.filter((p) => (p.queue || []).length);
+    const total = (key) => projects.reduce((n, p) => n + (p[key] || []).length, 0);
+    const tabs = [
+      { id: 'waiting', label: 'Waiting for you', count: waiting.length, alert: waiting.length > 0, html: `<h2 class="sr">Waiting for you</h2>\n${waiting.length ? specGrid('waiting', WAITING_COLS, waiting) : '<p class="empty">nothing waiting for you</p>'}` },
+      { id: 'specs', label: 'Specs', count: total('rows'), html: projects.map(projectSpecs).join('\n') },
+      { id: 'queue', label: 'Queue', count: total('queue'), html: queued.length ? queued.map((p) => `${projectHead(p, p.queue.length)}\n${queueGrid(p)}`).join('\n') : '<p class="empty">no approved spec is waiting to start</p>' },
+      { id: 'timing', label: 'Timing', html: timing ? renderTiming({ ...timing, projects: shown(timing.projects) }, !all) : '<p class="empty">loading times…</p>' },
+    ];
+    return `<header class="bar"><h1>tdd-flow console</h1><div class="filter"><label for="project-filter">Project</label> <select id="project-filter">${options.join('')}</select></div></header>
+${registry}${tabSet('main', tabs, tab || (waiting.length ? 'waiting' : 'specs'))}`;
   }
 
   // ---- analysis ----
@@ -115,42 +161,77 @@
   }
   function renderAnalysis(analysis) {
     const runs = (analysis && analysis.runs) || [];
-    if (!runs.length) return '<h2>Analysis</h2>\n<p>no analysis recorded</p>';
+    if (!runs.length) return '<h2 class="sr">Analysis</h2>\n<p class="empty">no analysis recorded</p>';
     const body = runs.map((r) => `<tr>${rows([td(r.mode), td(r.status), td(dur(wall(r))), td(dur(r.claudeMs)), td(r.tokens == null ? '-' : r.tokens)])}</tr>`).join('\n');
-    const extra = runs.map((r) => (r.breakdown ? renderBreakdown(r) : `<p>${esc(r.mode)}: ${esc(r.breakdownReason || 'no breakdown')}</p>`)).join('\n');
-    return `<h2>Analysis</h2>\n${table(['Mode', 'Status', 'Wall time', 'Claude time', 'Tokens'], body)}\n${extra}`;
+    const extra = runs.map((r) => (r.breakdown ? renderBreakdown(r) : `<p class="empty">${esc(r.mode)}: ${esc(r.breakdownReason || 'no breakdown')}</p>`)).join('\n');
+    return `<h2 class="sr">Analysis</h2>\n${table(['Mode', 'Status', 'Wall time', 'Claude time', 'Tokens'], body)}\n${extra}`;
   }
 
   // ---- detail ----
-  function renderDetail(d) {
-    const out = ['<p><button type="button" data-back="1">Back to overview</button></p>'];
-    out.push(`<h1>${esc(d.title || d.slug)}</h1>`);
-    out.push(`<p>Project: ${esc(d.projectName)} · ${esc(d.slug)} · status ${esc(d.status)}</p>`);
-    if (d.reason) out.push(`<p>Run: ${esc(d.reason)}</p>`);
-    const pr = d.prNumber ? (/^https:\/\//.test(d.prUrl || '') ? `<a href="${esc(d.prUrl)}">PR #${esc(d.prNumber)}</a>` : `PR #${esc(d.prNumber)}`) : 'no PR';
-    out.push(`<p>${pr} · CI ${esc(d.checks || '-')}</p>`);
+  const BACK = '<p class="back"><button type="button" class="link" data-back="1">Back to overview</button></p>';
+  const specAttrs = (d) => `data-project="${esc(d.project)}" data-slug="${esc(d.slug)}"`;
+  const decisionOf = (d) => (d.decision && d.decision.id ? d.decision : null);
+
+  /** The strip above the detail's tabs: name, facts, what it waits for and the actions. */
+  function renderIdentity(d) {
     const kind = d.waitingFor && d.waitingFor.kind;
-    const attrs = `data-project="${esc(d.project)}" data-slug="${esc(d.slug)}"`;
-    if (kind) out.push(`<p><strong>Waiting:</strong> ${esc(d.waitingFor.reason)}</p>`);
-    if (kind === 'approve-spec') out.push(`<p><button type="button" data-action="approve" ${attrs}>Approve</button> <span data-error role="alert"></span></p>`);
-    if (kind === 'merge' || kind === 'merge-spec') out.push(`<p><button type="button" data-action="merge" ${attrs} data-kind="${kind === 'merge' ? 'feature' : 'spec'}">Merge</button> <span data-error role="alert"></span></p>`);
-    if (d.attach) out.push(`<p><button type="button" data-copy="${esc(d.attach)}">Copy attach command</button></p>`);
-    out.push('<h2>Questions</h2>');
-    const open = d.openQuestions || [];
-    out.push(open.length ? open.map((q) => `<form data-action="answer" ${attrs} data-id="${esc(q.id)}">
-<p><strong>${esc(q.id)}</strong> ${esc(q.text)}${q.assumption ? ` <em>assumption: ${esc(q.assumption)}</em>` : ''}</p>
-<label for="answer-${esc(q.id)}">Answer to ${esc(q.id)}</label>
+    const facts = [['State', stateBadge(d.status)], ['Issue', issueLink(d)], ['PR', prLink(d)], ['CI', ciWord(d.ci || d.checks)], ['Project', esc(d.projectName)]];
+    const actions = [];
+    if (kind === 'approve-spec') actions.push(`<button type="button" class="primary" data-action="approve" ${specAttrs(d)}>Approve</button>`);
+    if (kind === 'merge' || kind === 'merge-spec') actions.push(`<button type="button" class="primary" data-action="merge" ${specAttrs(d)} data-kind="${kind === 'merge' ? 'feature' : 'spec'}">Merge</button>`);
+    if (d.attach) actions.push(`<button type="button" data-copy="${esc(d.attach)}">Copy attach command</button>`);
+    // A spec that never ran has no run to report: its details only say that no session was found.
+    const why = ['draft', 'spec-pr'].includes(d.status) ? '' : d.details;
+    return `<h1>${esc(d.title || d.slug)}</h1>
+<p class="slug">${esc(d.slug)}</p>
+<dl>${facts.map(([name, value]) => `<div><dt>${name}</dt><dd>${value || '-'}</dd></div>`).join('')}</dl>
+${d.waitingFor ? `<p class="needs">${esc(d.waitingFor.reason)}</p>\n` : ''}${why ? `<p>Run: ${esc(why)}</p>\n` : ''}${actions.length ? `<p class="actions">${actions.join(' ')} <span data-error role="alert"></span></p>` : ''}`;
+  }
+
+  // Only the decision a blocked run stopped on can be answered from the page; the CLI refuses any other question.
+  function answerForm(d, q) {
+    return `<form data-action="answer" ${specAttrs(d)} data-id="${esc(q.id)}">
+<p><span class="id">${esc(q.id)}</span> ${prose(q.question)}</p>
+${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>\n` : ''}<label for="answer-${esc(q.id)}">Answer to ${esc(q.id)}</label>
 <textarea id="answer-${esc(q.id)}" name="answer"></textarea>
-<button type="submit">Answer</button> <span data-error role="alert"></span>
-</form>`).join('\n') : '<p>no open questions</p>');
+<p><button type="submit" class="primary">Answer</button> <span data-error role="alert"></span></p>
+</form>`;
+  }
+  const questionList = (list, body) => `<ol class="questions">${list.map((q) => `<li><span class="id">${esc(q.id)}</span><div>${body(q)}</div></li>`).join('\n')}</ol>`;
+  function renderQuestions(d) {
+    const decision = decisionOf(d);
+    const open = (d.openQuestions || []).filter((q) => !decision || q.id !== decision.id);
     const resolved = d.resolvedQuestions || [];
-    if (resolved.length) out.push('<ul>' + resolved.map((q) => `<li>${esc(q.id)}: ${esc(q.answer)} ${esc(q.date)}</li>`).join('\n') + '</ul>');
-    out.push('<h2>Tasks</h2>');
-    out.push((d.tasks || []).length ? table(['Task', 'Title', 'Done'], d.tasks.map((t) => `<tr>${rows([td(t.id), td(t.title), td(t.done ? 'yes' : 'no')])}</tr>`).join('\n')) : '<p>no tasks yet</p>');
-    out.push('<h2>Review</h2>');
-    out.push((d.findings || []).length ? d.findings.map((f) => `<h3>${esc(f.heading)}</h3>\n<p>${esc(f.text)}</p>`).join('\n') : '<p>no findings recorded</p>');
-    out.push(renderAnalysis(d.analysis));
+    const out = [];
+    if (decision) out.push('<h2>Decision the run waits for</h2>', answerForm(d, decision));
+    if (open.length) {
+      const command = `/tdd-flow:resolve-questions ${d.slug}`;
+      out.push(`<h2>Open <span class="dim">${open.length}</span></h2>`);
+      if (d.status === 'draft') out.push(`<p class="notice">Answer these in Claude: <code>${esc(command)}</code> <button type="button" data-copy="${esc(command)}">Copy command</button></p>`);
+      out.push(questionList(open, (q) => `<p>${prose(q.question)}</p>${q.assumption ? `<p class="dim">If unanswered: ${prose(q.assumption)}</p>` : ''}`));
+    }
+    if (!decision && !open.length) out.push('<p class="empty">no open questions</p>');
+    if (resolved.length) {
+      out.push(`<h2>Resolved <span class="dim">${resolved.length}</span></h2>`);
+      out.push(questionList(resolved, (q) => `${q.question ? `<p class="dim">${prose(q.question)}</p>` : ''}<p>${prose(q.answer)} <span class="dim">${esc(q.date)}</span></p>`));
+    }
     return out.join('\n');
+  }
+  const taskItem = (t) => `<li${t.done ? ' class="done"' : ''}><span class="mark">${t.done ? '✓' : ''}<span class="sr">${t.done ? 'done' : 'open'}</span></span><span class="id">${esc(t.id)}</span><p>${prose(t.title)}</p></li>`;
+
+  /** The detail page. tab: questions | tasks | review | analysis (default: questions when one is open or there are no tasks, else tasks). */
+  function renderDetail(d, tab) {
+    const tasks = d.tasks || [];
+    const findings = d.findings || [];
+    const decision = decisionOf(d);
+    const openCount = new Set((d.openQuestions || []).map((q) => q.id).concat(decision ? [decision.id] : [])).size;
+    const tabs = [
+      { id: 'questions', label: 'Questions', count: openCount, alert: openCount > 0, html: renderQuestions(d) },
+      { id: 'tasks', label: 'Tasks', count: `${tasks.filter((t) => t.done).length}/${tasks.length}`, html: tasks.length ? `<ol class="tasks">${tasks.map(taskItem).join('\n')}</ol>` : '<p class="empty">no tasks yet</p>' },
+      { id: 'review', label: 'Review', count: findings.length, html: findings.length ? findings.map((f) => `<h2>${esc(f.heading)}</h2>\n<div class="finding">${prose(f.text)}</div>`).join('\n') : '<p class="empty">no findings recorded</p>' },
+      { id: 'analysis', label: 'Analysis', count: ((d.analysis && d.analysis.runs) || []).length, html: renderAnalysis(d.analysis) },
+    ];
+    return `${BACK}\n<header class="identity" data-identity>${renderIdentity(d)}</header>\n${tabSet('detail', tabs, tab || (openCount || !tasks.length ? 'questions' : 'tasks'))}`;
   }
 
   // ---- timing ----
@@ -167,21 +248,32 @@
     const sum = entries.reduce((s, e) => s + e[1], 0);
     return entries.map(([group, ms], i) => ({ group, ms, share: sum ? ms / sum : 0, top: i === 0 }));
   }
+  const timeOf = (x) => bottlenecksOf(x || {}).reduce((sum, b) => sum + b.ms, 0);
   function timingBlock(x) {
     const list = bottlenecksOf(x);
-    if (!list.length) return '<p>no timing recorded</p>';
+    if (!list.length) return '<p class="empty">no timing recorded</p>';
     const top = list.find((b) => b.top) || list[0];
-    return `<p>Bottleneck: ${esc(top.group)} (${esc(dur(top.ms))})</p>\n${barRows(list)}`;
+    return `<p class="lead">Bottleneck: ${esc(top.group)} (${esc(dur(top.ms))})</p>\n${barRows(list)}`;
   }
-  function renderTiming(data) {
-    const projects = data.projects || [];
-    if (!projects.length) return '<p>no timing recorded yet</p>';
-    const out = ['<h2>Total</h2>', timingBlock(data.total || {})];
-    for (const p of projects) {
-      out.push(`<h2>${esc(p.name)}</h2>`, timingBlock((p.timing && p.timing.total) || {}));
-      for (const [slug, s] of Object.entries((p.timing && p.timing.specs) || {})) out.push(`<h3>${esc(slug)}</h3>`, timingBlock(s));
-    }
+  function projectTiming(p) {
+    const head = `<h2>${esc(p.name)}</h2>`;
+    if (p.reason) return `${head}\n<p class="notice">unavailable: ${esc(p.reason)}</p>`;
+    const specs = byTimeDesc(Object.entries((p.timing && p.timing.specs) || {}).map(([slug, x]) => ({ slug, x, ms: timeOf(x) })), 'ms');
+    const timed = specs.filter((s) => s.ms > 0);
+    const missing = specs.length - timed.length;
+    const out = [head];
+    if (timed.length) out.push(timingBlock(p.timing.total || {}));
+    for (const s of timed) out.push(`<details><summary>${esc(s.slug)} <span class="dim">${esc(dur(s.ms))}</span></summary>\n${timingBlock(s.x)}\n</details>`);
+    if (missing) out.push(`<p class="empty">no timing recorded for ${missing} ${missing === 1 ? 'spec' : 'specs'}: times are kept for runs started with tdd-flow 0.49.0 or newer</p>`);
+    if (!specs.length) out.push('<p class="empty">no timing recorded</p>');
     return out.join('\n');
+  }
+  /** Times in total, per project and per spec. isFiltered: one project is chosen, so the total over all projects is left out. */
+  function renderTiming(data, isFiltered) {
+    const projects = data.projects || [];
+    if (!projects.length) return '<p class="empty">no timing recorded yet</p>';
+    const total = !isFiltered && timeOf(data.total) > 0 ? ['<h2>Total</h2>', timingBlock(data.total)] : [];
+    return total.concat(projects.map(projectTiming)).join('\n');
   }
 
   // ---- merge confirmation dialog ----
@@ -189,8 +281,7 @@
     return `<div role="dialog" aria-modal="true" aria-labelledby="merge-title">
 <h2 id="merge-title">Merge ${esc(info.projectName)} PR #${esc(info.prNumber)}</h2>
 <p>${esc(info.title)}</p>
-<button type="button" data-merge-confirm>Confirm</button>
-<button type="button" data-merge-cancel>Cancel</button>
+<p class="actions"><button type="button" data-merge-confirm>Confirm</button> <button type="button" data-merge-cancel>Cancel</button></p>
 </div>`;
   }
 
@@ -221,14 +312,19 @@
   // ---- page controller ----
   const firstLine = (text) => String(text || '').split('\n').find((l) => l.trim()) || '';
   const JOB_PHASE = { running: 'pending', error: 'error', timeout: 'error' };
+  const COPIED_MS = 1500;
+  // What the detail takes from the spec's overview row: only the overview knows the pipeline (spec PR, CI, what it waits for).
+  const ROW_FIELDS = ['waitingFor', 'status', 'ci', 'prNumber', 'prUrl'];
 
-  // Wires the page: live overview, filter, detail, actions. View state lives here; the DOM is only written, never read back.
+  // Wires the page: live overview, tabs, filter, detail, actions. View state lives here; the DOM is only written, never read back.
   function startPage({ root, fetch: fetchFn, EventSource: EventSourceCtor, search }) {
     const token = tokenFromSearch(search);
     const headers = (extra) => Object.assign({ 'X-Console-Token': token }, extra);
-    const state = { view: 'overview', project: '', slug: '', filter: 'all', dialogOpen: false };
+    const state = { view: 'overview', project: '', slug: '', filter: 'all', tab: '' };
     let data = null;
     let detail = null;
+    let timing = null;
+    let identity = ''; // the detail's strip as last written
 
     const send = async (url, body) => {
       try {
@@ -239,11 +335,20 @@
         return { ok: false, error: String(err && err.message || err) };
       }
     };
+    const load = async (url) => {
+      try {
+        const res = await fetchFn(url, { headers: headers() });
+        if (res.ok) return { value: await res.json() };
+        return { error: firstLine(await res.text()) || `HTTP ${res.status}` };
+      } catch (err) {
+        return { error: String(err && err.message || err) };
+      }
+    };
     const showState = (button, kind, phase, error) => {
       const st = actionState(kind, phase, error);
       button.textContent = st.label;
       button.disabled = st.disabled;
-      const holder = button.closest('p, form');
+      const holder = button.closest('p');
       const line = holder && holder.querySelector('[data-error]');
       if (line) line.textContent = st.error;
     };
@@ -251,7 +356,7 @@
       button.disabled = true;
       const res = await send('/api/action/queue', { project: button.getAttribute('data-project'), slug: button.getAttribute('data-slug'), action: button.getAttribute('data-move') });
       button.disabled = false;
-      const line = button.closest('li') && button.closest('li').querySelector('[data-error]');
+      const line = button.closest('td').querySelector('[data-error]');
       if (line) line.textContent = res.ok ? '' : res.error;
     };
     const runAction = async (button, kind, url, body) => {
@@ -259,9 +364,48 @@
       const res = await send(url, body);
       showState(button, kind, res.ok ? 'idle' : 'error', res.error);
     };
+    const copy = async (button) => {
+      const label = button.textContent;
+      try { await navigator.clipboard.writeText(button.getAttribute('data-copy')); button.textContent = 'Copied'; } catch { button.textContent = 'Copy failed'; }
+      setTimeout(() => { button.textContent = label; }, COPIED_MS);
+    };
 
-    const renderOverviewPage = () => { if (data) root.innerHTML = renderOverview(data, state.filter); };
-    const renderDetailPage = () => { root.innerHTML = `${renderDetail(detail)}<div data-merge-host></div>`; };
+    // Selector that finds the focused element again after the overview is rendered anew.
+    const focusKey = () => {
+      const el = root.ownerDocument && root.ownerDocument.activeElement;
+      if (!el || !root.contains(el)) return '';
+      if (el.id) return `#${el.id}`;
+      const slug = el.getAttribute('data-move') ? `[data-move="${el.getAttribute('data-move')}"][data-project="${el.getAttribute('data-project')}"][data-slug="${el.getAttribute('data-slug')}"]`
+        : el.getAttribute('data-open-slug') ? `[data-open-project="${el.getAttribute('data-open-project')}"][data-open-slug="${el.getAttribute('data-open-slug')}"]` : '';
+      return slug && `[data-panel="${state.tab}"] ${slug}`;
+    };
+    const renderOverviewPage = () => {
+      if (!data) return;
+      // The tab of the first render stays chosen: a spec that starts waiting later only raises the number on its tab.
+      if (!state.tab) state.tab = (data.waiting || []).length ? 'waiting' : 'specs';
+      const key = focusKey();
+      root.innerHTML = renderOverview(data, state.filter, state.tab, timing);
+      const again = key && root.querySelector(key);
+      if (again) again.focus({ preventScroll: true });
+    };
+    const loadTiming = async () => {
+      const { value, error } = await load('/api/timing');
+      timing = value || { projects: [{ name: 'Times', reason: error }], total: {} };
+      if (state.view === 'overview' && state.tab === 'timing') renderOverviewPage();
+    };
+    const showTab = (group, id) => {
+      for (const b of root.querySelectorAll(`[role="tab"][data-tab-group="${group}"]`)) {
+        const isOn = b.getAttribute('data-tab') === id;
+        b.setAttribute('aria-selected', String(isOn));
+        b.setAttribute('tabindex', isOn ? '0' : '-1');
+        if (isOn) b.focus();
+      }
+      for (const panel of root.querySelectorAll(`[role="tabpanel"][data-tab-group="${group}"]`)) panel.hidden = panel.getAttribute('data-panel') !== id;
+      if (group !== 'main') return;
+      state.tab = id;
+      if (id === 'timing') loadTiming();
+    };
+
     const updateMergeButtons = () => {
       const jobs = (data && data.jobs) || [];
       for (const button of root.querySelectorAll('[data-action="merge"]')) {
@@ -269,6 +413,21 @@
         const job = mine[mine.length - 1];
         if (job) showState(button, 'merge', JOB_PHASE[job.state] || 'idle', job.error);
       }
+    };
+    const withRow = (d) => {
+      const p = ((data && data.projects) || []).find((x) => x.id === d.project);
+      const row = p && (p.rows || []).find((x) => x.slug === d.slug);
+      return row ? { ...d, ...Object.fromEntries(ROW_FIELDS.filter((k) => row[k] !== undefined).map((k) => [k, row[k]])) } : d;
+    };
+    // A live update changes the strip and its buttons only: the panels keep the typed answer, an open dialog keeps its button.
+    const updateDetail = () => {
+      if (!detail) return;
+      if (!root.querySelector('[role="dialog"]')) {
+        detail = withRow(detail);
+        const next = renderIdentity(detail);
+        if (next !== identity) { identity = next; root.querySelector('[data-identity]').innerHTML = next; }
+      }
+      updateMergeButtons();
     };
 
     const mergeHost = {
@@ -289,11 +448,14 @@
 
     const open = async (project, slug) => {
       Object.assign(state, { view: 'detail', project, slug });
-      const res = await fetchFn(detailUrl(project, slug), { headers: headers() });
-      const loaded = await res.json();
+      detail = null;
+      const { value, error } = await load(detailUrl(project, slug));
       if (state.view !== 'detail' || state.slug !== slug || state.project !== project) return;
-      detail = loaded;
-      renderDetailPage();
+      if (!value) { root.innerHTML = `${BACK}\n<p class="notice error">${esc(slug)} could not be read: ${esc(error)}</p>`; return; }
+      detail = withRow(value);
+      identity = renderIdentity(detail);
+      root.innerHTML = `${renderDetail(detail)}<div data-merge-host></div>`;
+      updateMergeButtons();
     };
 
     root.addEventListener('click', (ev) => {
@@ -301,13 +463,25 @@
       const openBtn = t.closest('[data-open-slug]');
       const approve = t.closest('[data-action="approve"]');
       const queueBtn = t.closest('[data-action="queue"]');
+      const tabBtn = t.closest('[role="tab"]');
+      const copyBtn = t.closest('[data-copy]');
       if (queueBtn) runQueue(queueBtn);
+      else if (tabBtn) showTab(tabBtn.getAttribute('data-tab-group'), tabBtn.getAttribute('data-tab'));
+      else if (copyBtn) copy(copyBtn);
       else if (openBtn) open(openBtn.getAttribute('data-open-project'), openBtn.getAttribute('data-open-slug'));
       else if (t.closest('[data-back]')) { state.view = 'overview'; renderOverviewPage(); }
       else if (approve) runAction(approve, 'approve', '/api/action/approve', { project: approve.getAttribute('data-project'), slug: approve.getAttribute('data-slug') });
-      state.dialogOpen = !!root.querySelector('[role="dialog"]');
     });
-    root.addEventListener('keydown', () => { state.dialogOpen = !!root.querySelector('[role="dialog"]'); });
+    // Left and right arrows move between the tabs of one set.
+    root.addEventListener('keydown', (ev) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[ev.key];
+      const tabBtn = step && ev.target.closest('[role="tab"]');
+      if (!tabBtn) return;
+      ev.preventDefault();
+      const group = tabBtn.getAttribute('data-tab-group');
+      const ids = [...root.querySelectorAll(`[role="tab"][data-tab-group="${group}"]`)].map((b) => b.getAttribute('data-tab'));
+      showTab(group, ids[(ids.indexOf(tabBtn.getAttribute('data-tab')) + step + ids.length) % ids.length]);
+    });
     root.addEventListener('change', (ev) => {
       const select = ev.target.closest('select');
       if (!select) return;
@@ -326,12 +500,12 @@
     return connect(EventSourceCtor, token, (next) => {
       if (next.data) {
         data = next.data;
-        if (state.view === 'overview') renderOverviewPage(); else updateMergeButtons();
-      } else if (next.banner && !data) root.innerHTML = `<p>${esc(next.banner)}</p>`;
+        if (state.view === 'overview') renderOverviewPage(); else updateDetail();
+      } else if (next.banner && !data) root.innerHTML = `<p class="empty">${esc(next.banner)}</p>`;
     });
   }
 
-  const api = { startPage, createMergeDialog, formatDuration,detailUrl, eventsUrl, tokenFromSearch, githubLine, actionState, createApi, connect, renderOverview, renderDetail, renderTiming };
+  const api = { startPage, createMergeDialog, formatDuration, detailUrl, eventsUrl, tokenFromSearch, githubLine, actionState, createApi, connect, renderOverview, renderDetail, renderTiming };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ConsoleRender = api;
 })(typeof window !== 'undefined' ? window : globalThis);

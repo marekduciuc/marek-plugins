@@ -217,11 +217,14 @@ const overviewData = () => ({
   ],
 });
 
+// The fields of consoleSpec in bin/tdd-flow plus those the page takes from the overview row (waitingFor, ci).
 const detailData = (over = {}) => ({
-  project: 'p1', projectName: 'Alpha', slug: 'a-spec', title: 'A spec', status: 'done', reason: 'run stopped: waiting for merge',
+  project: 'p1', projectName: 'Alpha', slug: 'a-spec', title: 'A spec', status: 'done', details: 'run stopped: waiting for merge',
+  issueUrl: 'https://github.com/o/r/issues/7', issueNumber: 7, ci: 'pass',
   waitingFor: { kind: 'merge', reason: 'PR #12 green, merge approval' },
-  openQuestions: [{ id: 'Q-1', kind: 'decision', text: 'Which database?', assumption: 'sqlite' }],
-  resolvedQuestions: [{ id: 'Q-2', answer: 'yes please', date: '14.12.2026' }],
+  decision: { id: 'Q-1', question: 'Which database?', recommendation: 'sqlite', options: [], tasks: [] },
+  openQuestions: [{ id: 'Q-1', kind: 'user', question: 'Which database?', assumption: 'sqlite' }],
+  resolvedQuestions: [{ id: 'Q-2', question: 'Is it fast?', answer: 'yes please', date: '14.12.2026', where: 'no change' }],
   tasks: [{ id: 'T-1', title: 'First task', done: true, kind: 'tdd' }, { id: 'T-2', title: 'Second task', done: false, kind: 'tdd' }],
   findings: [{ heading: 'T-1 round 1', text: 'looks fine' }],
   prNumber: 12, prUrl: 'https://github.com/o/r/pull/12', checks: 'pass', attach: 'claude attach abc',
@@ -291,7 +294,7 @@ test('AC-18 render functions and API client: overview, detail, timing, escaping 
   // escaping + no inline style + no external asset
   const evilOv = overviewData(); evilOv.projects[0].name = EVIL; evilOv.projects[0].rows[0].title = EVIL; evilOv.projects[0].rows[0].projectName = EVIL;
   evilOv.waiting[0].title = EVIL; evilOv.waiting[0].projectName = EVIL;
-  const evilDet = r.renderDetail(detailData({ projectName: EVIL, title: EVIL, openQuestions: [{ id: 'Q-1', kind: 'decision', text: EVIL, assumption: EVIL }], resolvedQuestions: [{ id: 'Q-2', answer: EVIL, date: '' }], findings: [{ heading: EVIL, text: EVIL }] }));
+  const evilDet = r.renderDetail(detailData({ projectName: EVIL, title: EVIL, decision: { id: 'Q-1', question: EVIL, recommendation: EVIL }, openQuestions: [{ id: 'Q-4', kind: 'user', question: EVIL, assumption: EVIL }], resolvedQuestions: [{ id: 'Q-2', question: EVIL, answer: EVIL, date: '' }], findings: [{ heading: EVIL, text: EVIL }] }));
   const evilTm = r.renderTiming({ projects: [{ id: 'p1', name: EVIL, timing: tm.projects[0].timing }], total: tm.total });
   for (const out of [r.renderOverview(evilOv, 'all'), evilDet, evilTm]) { assert.ok(!out.includes('<img'), 'markup escaped'); assert.ok(out.includes('&lt;img')); }
   for (const out of [html, only2, det, approve, th, evilDet]) { noStyle(out); assert.ok(!/(src|href)="https?:\/\/(?!github\.com)/.test(out)); assert.ok(!/<(script|link)[^>]*(src|href)="https?:/.test(out)); }
@@ -591,9 +594,9 @@ test('AC-36 page controller: view state, overview render on events, filter, deta
   assert.strictEqual(typeof r.startPage, 'function', 'render.js exports startPage');
   const OV = (extra = {}) => ({ ...overviewData(), ...extra });
   const details = {
-    'p1/untitled-spec': detailData({ slug: 'untitled-spec', title: '', waitingFor: null, openQuestions: [{ id: 'Q-3', kind: 'decision', text: 'Which queue?', assumption: '' }] }),
+    'p1/untitled-spec': detailData({ slug: 'untitled-spec', title: '', status: 'running', waitingFor: null, ci: 'none', prNumber: null, prUrl: '', decision: { id: 'Q-3', question: 'Which queue?', recommendation: 'one' }, openQuestions: [] }),
     'p1/a-spec': detailData(),
-    'p2/c-spec': detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'draft', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, openQuestions: [], prNumber: null, prUrl: '' }),
+    'p2/c-spec': detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'draft', waitingFor: { kind: 'approve-spec', reason: 'draft awaiting approval' }, ci: 'none', decision: '', openQuestions: [], prNumber: null, prUrl: '' }),
   };
   const session = (postReply = {}) => {
     const dom = miniDom();
@@ -781,4 +784,60 @@ test('AC-25 queue list per project in its order with wave and why, buttons on wa
   release();
   await tick();
   assert.strictEqual(down.disabled, false, 'enabled again after the answer');
+});
+
+test('page tabs: a click shows a tab without a root re-render, an event keeps it, Timing loads /api/timing, and the detail takes what it waits for from its overview row', async () => {
+  const r = page();
+  const dom = miniDom();
+  const calls = [];
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  // As bin/tdd-flow answers it: without waitingFor and ci, and with the details of a spec that never ran.
+  const { waitingFor, ci, ...fromCli } = detailData({ project: 'p2', projectName: 'Beta', slug: 'c-spec', title: 'C spec', status: 'stalled', details: 'no session found', decision: '', prNumber: null, prUrl: '',
+    openQuestions: [{ id: 'Q-5', kind: 'user', question: 'Use `sqlite`?', assumption: 'yes' }] });
+  const answers = { '/api/timing': { projects: [{ id: 'p1', name: 'Alpha', timing: { specs: { 'a-spec': { groups: { ci: 180000 } } }, total: { groups: { ci: 180000 } } } }], total: { groups: { ci: 180000 } } }, '/api/p/p2/spec/c-spec': fromCli };
+  const fetchFn = async (url) => { calls.push(url); return { ok: url in answers, status: url in answers ? 200 : 404, json: async () => answers[url], text: async () => 'no spec "gone"\n' }; };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async (data) => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) }); await tick(); };
+  const click = async (sel) => { const el = dom.$(sel); assert.ok(el, `element ${sel}`); dom.dispatch(el, 'click'); await tick(); };
+  const selected = () => dom.root.querySelectorAll('[role="tab"]').filter((b) => b.getAttribute('aria-selected') === 'true').map((b) => b.getAttribute('data-tab'));
+  await push(overviewData());
+  assert.deepStrictEqual(selected(), ['waiting'], 'something waits: its tab is first');
+  const sets = dom.rootSets;
+  await click('[data-tab="queue"]');
+  assert.deepStrictEqual([selected(), dom.rootSets], [['queue'], sets]);
+  await push(overviewData());
+  assert.deepStrictEqual(selected(), ['queue'], 'the tab stays on an event');
+  assert.deepStrictEqual(calls, []);
+  await click('[data-tab="timing"]');
+  assert.deepStrictEqual(calls, ['/api/timing']);
+  assert.ok(dom.$('[data-panel="timing"]').textContent.includes('3 min'));
+  // detail of a draft: questions readable, not answerable here, Approve from the row, no run line
+  await click('[data-open-slug="c-spec"]');
+  const text = dom.root.textContent;
+  for (const part of ['Use sqlite?', 'If unanswered: yes', '/tdd-flow:resolve-questions c-spec', 'draft awaiting approval']) assert.ok(text.includes(part), `detail shows ${part}`);
+  assert.ok(dom.$('[data-action="approve"]') && !dom.$('form') && !text.includes('no session found'));
+  // an approved spec loses its button on the next event, the panels stay
+  const before = dom.rootSets;
+  const next = overviewData();
+  Object.assign(next.projects[1].rows[0], { status: 'approved', waitingFor: null });
+  await push(next);
+  assert.deepStrictEqual([dom.$('[data-action="approve"]'), dom.rootSets], [null, before]);
+  // a detail that cannot be read says so
+  await click('[data-back]');
+  await click('[data-open-slug="a-spec"]');
+  assert.ok(dom.root.textContent.includes('no spec "gone"') && dom.$('[data-back]'));
+});
+
+test('issue links: every list row and the detail link the issue, a spec without one shows a dash', () => {
+  const r = page();
+  const data = overviewData();
+  const issue = { issueUrl: 'https://github.com/o/r/issues/7', issueNumber: 7 };
+  Object.assign(data.waiting[0], issue);
+  Object.assign(data.projects[0].rows[0], issue);
+  data.projects[0].queue = [{ slug: 'q-one', title: 'One', wave: 1, why: '', ...issue }, { slug: 'q-two', title: 'Two', wave: 1, why: '', issueUrl: '', issueNumber: null }];
+  const link = /<a[^>]*href="https:\/\/github\.com\/o\/r\/issues\/7"[^>]*>#7/g;
+  assert.strictEqual((r.renderOverview(data, 'all').match(link) || []).length, 3);
+  assert.ok(/<td class="c-issue">-<\/td>/.test(rowOf(r.renderOverview(data, 'all'), 'q-two')));
+  assert.strictEqual((r.renderDetail(detailData()).match(link) || []).length, 1);
+  assert.ok(!/javascript:/.test(r.renderDetail(detailData({ issueUrl: 'javascript:alert(1)' }))), 'only https links');
 });

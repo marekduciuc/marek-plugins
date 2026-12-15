@@ -2009,7 +2009,7 @@ function pipeline() {
   const plan = startPlan({});
   const { sel, prs } = plan;
   const merged = new Set(plan.merged);
-  const queue = queueEntries(plan);
+  const queue = queueEntries(plan).map((x) => ({ ...x, ...specIssue(sel.entry(x.slug).specText) }));
   const skipped = plan.skipped.filter((x) => sel.entry(x.slug).status === 'approved');
   const openPr = (branch) => prs.find((p) => p.headRefName === branch && p.state === 'OPEN');
   const awaiting = [];
@@ -2023,7 +2023,7 @@ function pipeline() {
     if (!specPr && parsed.status !== 'draft') continue;
     awaiting.push({
       slug, title: specTitle(spec), kind: specPr ? 'spec-pr' : 'draft', tasks: parseTasks(tasks).length, dependsOn: parsed.dependsOn || [],
-      openQuestions: openQuestionCount(spec), prNumber: specPr ? specPr.number : null, prUrl: specPr ? specPr.url : '', checks: specPr ? checksWord(specPr.number) : '',
+      openQuestions: openQuestionCount(spec), prNumber: specPr ? specPr.number : null, prUrl: specPr ? specPr.url : '', checks: specPr ? checksWord(specPr.number) : '', ...specIssue(spec),
     });
   }
   const openPrs = sel.all.map((slug) => ({ slug, pr: openPr(`feature/${slug}`) })).filter((x) => x.pr).map((x) => ({ slug: x.slug, prNumber: x.pr.number, prUrl: x.pr.url }));
@@ -2618,7 +2618,8 @@ function runReport(inp) {
 
 // ---------- answer-decision: apply the user's answer to a blocked spec and start it again ----------
 const SESSION_NAME = /^[a-z0-9][a-z0-9-]*$/;
-const ASSUMPTION = /\s+-\s+\*?assumption if unanswered:?\*?:?/i;
+// ` - assumption if unanswered: ...`; without the dash only in emphasis (`? *Assumption if unanswered:* ...`), so plain prose is never cut.
+const ASSUMPTION = /\s+-\s+\*?assumption if unanswered:?\*?:?|\s+\*assumption if unanswered(?::\*|\*:)/i;
 const ddMMyyyy = (d = new Date()) => `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}.${d.getFullYear()}`;
 
 /**
@@ -3210,7 +3211,7 @@ function boardRows(slugs, queued, root, sessions) {
     // Every task ticked while the session still runs: implement-spec is in its simplify / review / PR steps.
     const current = !p ? '' : p.open || (st.status === 'running' ? 'simplify / review / PR' : '');
     const row = { slug, status: st.status, done: p ? p.done : null, total: p ? p.total : null, current,
-      prUrl: st.prUrl || '', details: st.details || '', attach: st.attach || '', conflicts: withWhom[slug] || [], ...(st.waiting ? { waiting: st.waiting } : {}), ...(st.decision ? { decision: st.decision } : {}) };
+      prUrl: st.prUrl || '', details: st.details || '', attach: st.attach || '', conflicts: withWhom[slug] || [], ...(st.waiting ? { waiting: st.waiting, waitingDetail: st.waitingDetail || '' } : {}), ...(st.decision ? { decision: st.decision } : {}) };
     return { row, progress: p, base };
   });
 }
@@ -3240,14 +3241,19 @@ function status(inp) {
     const phase = !own ? '' : state.phase === 'REVIEW' ? 'review' : PHASES.includes(state.phase) && state.phase !== 'IDLE' ? state.phase
       : state.phase === 'IDLE' && row.status === 'running' && progress && progress.open ? 'review' : '';
     const spec = featureFile(row.slug, 'spec.md', root, base) || '';
-    const source = spec ? parseSpec(spec).source : '';
     const s = runSession(sessions, run, wt);
-    const issueUrl = /^https?:\/\/\S+$/.test(source) ? source : '';
-    return { ...row, task: own && state.task ? String(state.task) : '', phase, issueUrl,
+    return { ...row, task: own && state.task ? String(state.task) : '', phase, ...specIssue(spec),
       title: spec ? specTitle(spec) : '', session: s ? s.name || s.id || '' : '', sessionState: s ? s.state || s.status || '' : '', at: run.at || '',
-      position: progress ? progress.position : null, issueNumber: urlNumber(issueUrl, 'issues'), prNumber: urlNumber(row.prUrl, 'pull') };
+      position: progress ? progress.position : null, prNumber: urlNumber(row.prUrl, 'pull') };
   });
   return { rows, paneSeen };
+}
+
+/** {issueUrl, issueNumber} of a spec text: its Source when that is a URL, else the first issue URL the Source names (the epic of a prompt). */
+function specIssue(spec) {
+  const source = spec ? parseSpec(spec).source || '' : '';
+  const issueUrl = /^https?:\/\/\S+$/.test(source) ? source : (source.match(/https?:\/\/[^\s()]+\/issues\/\d+/) || [''])[0];
+  return { issueUrl, issueNumber: urlNumber(issueUrl, 'issues') };
 }
 
 /** The number after `/<part>/` of a GitHub URL (`/issues/25`, `/pull/24`); null when the URL has none. */
@@ -5019,7 +5025,7 @@ function consoleSpec(slug, root) {
   const pr = urlNumber(row.prUrl, 'pull');
   const analysis = readJSON(path.join(analysisDir(), `${slug}.json`)) || { runs: [] };
   return {
-    slug, title: spec ? specTitle(spec) : '',
+    slug, title: spec ? specTitle(spec) : '', ...specIssue(spec),
     openQuestions: spec ? parseOpenQuestions(spec) : [],
     resolvedQuestions: spec ? parseDecisions(spec).decisions : [],
     tasks: tasksMd ? parseTasks(tasksMd) : [],

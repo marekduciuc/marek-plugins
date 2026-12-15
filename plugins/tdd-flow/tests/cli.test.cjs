@@ -661,15 +661,37 @@ function pipelineGh(prs, checks = []) {
 }
 const pipeline = (dir, prs = [], sessions = [], checks = []) => run(dir, 'pipeline', {}, { ...pipelineGh(prs, checks), ...fakeClaude(sessions) });
 
+const NO_ISSUE = { issueUrl: '', issueNumber: null };
+test('pipeline gives queued specs and drafts the issue of their Source: its URL, or the first issue URL a prompt names', () => {
+  const { dir, write, read, g } = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'none', status: 'draft' } });
+  const source = (slug, text) => write(`.tdd-flow/features/${slug}/spec.md`, read(`.tdd-flow/features/${slug}/spec.md`).replace('- Slug:', `- Source: ${text}\n- Slug:`));
+  source('a', 'https://github.com/o/r/issues/12');
+  source('b', 'prompt (epic: https://github.com/o/r/issues/35, read via gh)');
+  source('c', 'https://dev.azure.com/o/p/_workitems/edit/25');
+  g('commit', '-qam', 'sources');
+  const r = pipeline(dir).result;
+  assert.deepStrictEqual(r.queue.map((x) => [x.slug, x.issueUrl, x.issueNumber]), [['a', 'https://github.com/o/r/issues/12', 12], ['b', 'https://github.com/o/r/issues/35', 35]]);
+  assert.deepStrictEqual(r.awaiting.map((x) => [x.slug, x.issueUrl, x.issueNumber]), [['c', 'https://dev.azure.com/o/p/_workitems/edit/25', null]]);
+});
+
+test('console-read spec splits an assumption without a dash only when it is emphasised, and carries the issue', () => {
+  const { dir, write, g } = queueRepo({ c: { depends: 'none', status: 'draft' } });
+  write('.tdd-flow/features/c/spec.md', '# Spec c\n\n- Source: https://github.com/o/r/issues/9\n- Slug: c\n- Status: draft\n\n## Open questions\n\n- Q-1 [user] Which one? *Assumption if unanswered:* the first\n- Q-2 [user] Keep the assumption if unanswered: or drop it?\n');
+  g('commit', '-qam', 'questions');
+  const spec = run(dir, 'console-read', { view: 'spec', slug: 'c' }, fakeClaude([])).result;
+  assert.deepStrictEqual(spec.openQuestions.map((q) => [q.id, q.question, q.assumption]), [['Q-1', 'Which one?', 'the first'], ['Q-2', 'Keep the assumption if unanswered: or drop it?', '']]);
+  assert.deepStrictEqual([spec.issueUrl, spec.issueNumber], ['https://github.com/o/r/issues/9', 9]);
+});
+
 test('pipeline puts approved specs that have not started into waves by Depends on', () => {
   const { dir } = queueRepo({ a: { depends: 'none' }, b: { depends: 'a' }, c: { depends: 'b' }, d: { depends: 'none' }, e: {} });
   const r = pipeline(dir);
   assert.strictEqual(r.ok, true, r.error);
   assert.deepStrictEqual(r.result.queue, [
-    { slug: 'a', title: 'Spec a', wave: 1, why: '' },
-    { slug: 'd', title: 'Spec d', wave: 1, why: '' },
-    { slug: 'b', title: 'Spec b', wave: 2, why: 'depends on a (not started)' },
-    { slug: 'c', title: 'Spec c', wave: 3, why: 'depends on b (not started)' },
+    { slug: 'a', title: 'Spec a', wave: 1, why: '', ...NO_ISSUE },
+    { slug: 'd', title: 'Spec d', wave: 1, why: '', ...NO_ISSUE },
+    { slug: 'b', title: 'Spec b', wave: 2, why: 'depends on a (not started)', ...NO_ISSUE },
+    { slug: 'c', title: 'Spec c', wave: 3, why: 'depends on b (not started)', ...NO_ISSUE },
   ]);
   assert.deepStrictEqual(r.result.skipped, [{ slug: 'e', why: 'no Depends on field' }]);
   assert.deepStrictEqual(r.result.awaiting, []);
@@ -703,8 +725,8 @@ test('pipeline lists drafts awaiting approval with tasks, dependencies and open 
   write('.tdd-flow/features/c/spec.md', '# Spec c\n\n- Status: draft\n- Depends on: none\n\n## Open questions\n\n- Q-1 [user] Which one? - *assumption if unanswered:* x\n- Q-2 [tech] Name? - *assumption if unanswered:* y\n\n## Resolved questions\n\n- Q-3 Old - **Answer:** z\n');
   const r = pipeline(dir).result;
   assert.deepStrictEqual(r.awaiting, [
-    { slug: 'b', title: 'Spec b', kind: 'draft', tasks: 2, dependsOn: ['a'], openQuestions: 0, prNumber: null, prUrl: '', checks: '' },
-    { slug: 'c', title: 'Spec c', kind: 'draft', tasks: 0, dependsOn: [], openQuestions: 2, prNumber: null, prUrl: '', checks: '' },
+    { slug: 'b', title: 'Spec b', kind: 'draft', tasks: 2, dependsOn: ['a'], openQuestions: 0, prNumber: null, prUrl: '', checks: '', ...NO_ISSUE },
+    { slug: 'c', title: 'Spec c', kind: 'draft', tasks: 0, dependsOn: [], openQuestions: 2, prNumber: null, prUrl: '', checks: '', ...NO_ISSUE },
   ]);
   // A draft is not in the queue and not among the skipped specs.
   assert.deepStrictEqual(r.queue.map((x) => x.slug), ['a']);
@@ -715,7 +737,7 @@ test('pipeline shows a draft with an open spec PR as spec-pr with its checks', (
   const { dir } = queueRepo({ b: { depends: 'none', status: 'draft' } });
   const specPr = { number: 12, state: 'OPEN', url: 'https://example.test/pr/12', headRefName: 'spec/b' };
   const green = pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'pass' }]).result.awaiting;
-  assert.deepStrictEqual(green, [{ slug: 'b', title: 'Spec b', kind: 'spec-pr', tasks: 1, dependsOn: [], openQuestions: 0, prNumber: 12, prUrl: 'https://example.test/pr/12', checks: 'pass' }]);
+  assert.deepStrictEqual(green, [{ slug: 'b', title: 'Spec b', kind: 'spec-pr', tasks: 1, dependsOn: [], openQuestions: 0, prNumber: 12, prUrl: 'https://example.test/pr/12', checks: 'pass', ...NO_ISSUE }]);
   assert.strictEqual(pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'pass' }, { name: 'e2e', bucket: 'pending' }]).result.awaiting[0].checks, 'pending');
   assert.strictEqual(pipeline(dir, [specPr], [], [{ name: 'ci', bucket: 'fail' }]).result.awaiting[0].checks, 'fail');
   assert.strictEqual(pipeline(dir, [specPr], [], []).result.awaiting[0].checks, 'none');
@@ -3377,7 +3399,7 @@ test('board shows the reason a stalled session waits, from its own session and n
   const hook = (fields) => runStateHook.record({ cwd: w.wt, session_id: 's-1abc-uuid', ...fields });
   assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting], ['stalled', 'session is blocked without a report', undefined]);
   hook({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm ci' } });
-  assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting], ['stalled', 'needs permission: Bash(npm ci)', 'permission']);
+  assert.deepStrictEqual([row(idle).status, row(idle).details, row(idle).waiting, row(idle).waitingDetail], ['stalled', 'needs permission: Bash(npm ci)', 'permission', 'Bash(npm ci)']);
   assert.match(run(w.dir, 'board', { slugs: ['12-csv'] }, fakeClaude(idle)).result.table, /\| 12-csv \| stalled \| 0\/3 · T-1 Docker compose \| needs permission: Bash\(npm ci\) · `claude attach s-1abc` \|/);
   // A working session is running whatever the note says; a gone session is not explained by a permission note.
   assert.deepStrictEqual([row([{ ...idle[0], state: 'working' }]).status, row([{ ...idle[0], state: 'working' }]).waiting], ['running', undefined]);

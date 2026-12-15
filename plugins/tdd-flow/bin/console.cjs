@@ -127,6 +127,7 @@ const overviewRows = (statusRows, pipeline, checks) => {
     ...statusRows.map((r) => ({ ...r, ci: !r.prUrl ? 'none' : pipeline ? ciWord((checks || {})[r.slug]) : 'unknown' })),
     ...awaiting.map((a) => ({
       slug: a.slug, title: a.title, status: a.kind, prNumber: a.prNumber, prUrl: a.prUrl, openQuestions: a.openQuestions,
+      issueUrl: a.issueUrl || '', issueNumber: a.issueNumber || null,
       ci: !a.prUrl ? 'none' : ciWord(a.checks),
     })),
   ].map((r) => ({ ...r, waitingFor: waitingFor(r) }));
