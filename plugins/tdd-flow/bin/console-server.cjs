@@ -17,6 +17,7 @@ const HEADERS = {
 };
 const SLUG = /^[a-z0-9][a-z0-9._-]*$/i; // same pattern as SLUG in bin/tdd-flow
 const MAX_BODY = 64 * 1024;
+const QUEUE_MOVES = ['top', 'up', 'down', 'bottom'];
 const ID = /^Q-\d+$/;
 const text = (res, status, body) => send(res, status, 'text/plain; charset=utf-8', body);
 // Action name -> the CLI input built from the body, or an error text; only the listed fields reach the CLI.
@@ -29,6 +30,12 @@ const ACTIONS = {
     return { slug: b.slug, id: b.id, answer: b.answer, ...(b.where === undefined ? {} : { where: b.where }) };
   },
   approve: (b) => (typeof b.slug === 'string' && SLUG.test(b.slug) ? { slug: b.slug } : 'invalid slug'),
+  queue: (b) => {
+    if (Object.keys(b).some((k) => !['project', 'slug', 'action'].includes(k))) return 'unknown field';
+    if (typeof b.slug !== 'string' || !SLUG.test(b.slug)) return 'invalid slug';
+    if (!QUEUE_MOVES.includes(b.action)) return 'invalid action';
+    return { action: b.action, slug: b.slug };
+  },
   merge: (b) => {
     if (b.confirm !== true) return 'confirm must be true';
     if (b.kind !== 'feature' && b.kind !== 'spec') return 'invalid kind';
@@ -140,7 +147,7 @@ function startServer({ port = 0 } = {}) {
         if (typeof input === 'string') return text(res, 400, `${input}\n`);
         const { status, body } = action[1] === 'merge'
           ? await (input.kind === 'spec' ? overview.action(got.body.project, 'merge-spec', { slug: input.slug }) : overview.startMerge(got.body.project, input.slug))
-          : await overview.action(got.body.project, action[1], input);
+          : await overview.action(got.body.project, action[1] === 'queue' ? 'queue-order' : action[1], input);
         return typeof body === 'string' ? text(res, status, body) : send(res, status, 'application/json; charset=utf-8', JSON.stringify(body) + '\n');
       }).catch((e) => text(res, 500, `${e.message}\n`));
     }

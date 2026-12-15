@@ -19,7 +19,7 @@
   const tokenFromSearch = (search) => new URLSearchParams(search || '').get('token') || '';
   const githubLine = (project) => (project && project.pipelineError ? 'GitHub unavailable' : '');
 
-  const LABELS = { answer: ['Answer', 'answering…'], approve: ['Approve', 'approving…'], merge: ['Merge', 'merging…'] };
+  const LABELS = { answer: ['Answer', 'answering…'], approve: ['Approve', 'approving…'], queue: ['Move', 'moving…'], merge: ['Merge', 'merging…'] };
   function actionState(kind, phase, error) {
     const [idle, pending] = LABELS[kind] || ['Run', 'working…'];
     if (phase === 'pending') return { label: pending, disabled: true, error: '' };
@@ -58,6 +58,23 @@
   const specHeads = (withProject) => ['Spec'].concat(withProject ? ['Project'] : [], ['Status', 'Phase', 'Done', 'Task', 'PR', 'CI', 'Waiting']);
   const specTable = (list, withProject) => table(specHeads(withProject), list.map((r) => specRow(r, withProject)).join('\n'));
 
+  function queueMoves(q, i, list) {
+    if (q.wave !== 1) return [];
+    const wave1 = list.filter((e) => e.wave === 1);
+    const at = wave1.indexOf(q);
+    if (wave1.length < 2) return [];
+    return at === 0 ? ['down'] : at === wave1.length - 1 ? ['top', 'up'] : ['top', 'up', 'down'];
+  }
+  function renderQueue(p) {
+    const list = p.queue || [];
+    if (!list.length) return '';
+    const items = list.map((q, i) => {
+      const buttons = queueMoves(q, i, list).map((m) => `<button type="button" data-action="queue" data-move="${m}" data-project="${esc(p.id)}" data-slug="${esc(q.slug)}" aria-label="${m} ${esc(q.slug)} in ${esc(p.name)}">${m}</button>`).join(' ');
+      return `<li>${esc(q.slug)} ${esc(q.title)} wave ${esc(q.wave)} ${esc(q.why)} ${buttons} <span data-error role="alert"></span></li>`;
+    });
+    return `<h3>Queue</h3>\n<ol>${items.join('')}</ol>`;
+  }
+
   function renderOverview(data, filter) {
     const all = filter === undefined || filter === 'all' || !filter;
     const projects = (data.projects || []).filter((p) => all || p.id === filter);
@@ -74,6 +91,8 @@
       if (gh) out.push(`<p>${esc(gh)}</p>`);
       if (p.available === false) out.push(`<p>unavailable: ${esc(p.reason)}</p>`);
       else out.push((p.rows || []).length ? specTable(p.rows, false) : '<p>no specs yet</p>');
+      const queue = renderQueue(p);
+      if (queue) out.push(queue);
     }
     return out.join('\n');
   }
@@ -228,6 +247,13 @@
       const line = holder && holder.querySelector('[data-error]');
       if (line) line.textContent = st.error;
     };
+    const runQueue = async (button) => {
+      button.disabled = true;
+      const res = await send('/api/action/queue', { project: button.getAttribute('data-project'), slug: button.getAttribute('data-slug'), action: button.getAttribute('data-move') });
+      button.disabled = false;
+      const line = button.closest('li') && button.closest('li').querySelector('[data-error]');
+      if (line) line.textContent = res.ok ? '' : res.error;
+    };
     const runAction = async (button, kind, url, body) => {
       showState(button, kind, 'pending');
       const res = await send(url, body);
@@ -274,7 +300,9 @@
       const t = ev.target;
       const openBtn = t.closest('[data-open-slug]');
       const approve = t.closest('[data-action="approve"]');
-      if (openBtn) open(openBtn.getAttribute('data-open-project'), openBtn.getAttribute('data-open-slug'));
+      const queueBtn = t.closest('[data-action="queue"]');
+      if (queueBtn) runQueue(queueBtn);
+      else if (openBtn) open(openBtn.getAttribute('data-open-project'), openBtn.getAttribute('data-open-slug'));
       else if (t.closest('[data-back]')) { state.view = 'overview'; renderOverviewPage(); }
       else if (approve) runAction(approve, 'approve', '/api/action/approve', { project: approve.getAttribute('data-project'), slug: approve.getAttribute('data-slug') });
       state.dialogOpen = !!root.querySelector('[role="dialog"]');

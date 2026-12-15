@@ -6354,3 +6354,93 @@ test('AC-9 R1-1 a merge job that reaches done drops the gh cache of its project,
     await stopConsole(c);
   }
 });
+
+test('AC-25 POST /api/action/queue runs tdd-flow queue-order with exactly {action, slug} in the main checkout of the project, the overview queue keeps the stored order and shows the move at once, edges answer 200 unchanged, a CLI refusal answers 409, an unknown project 404 and bad input 400 before the CLI', async () => {
+  const A = queueRepo({ a: { depends: 'none' }, b: { depends: 'none' }, c: { depends: 'a' } });
+  storeOrder(A.dir, ['b', 'a']);
+  const mainA = fs.realpathSync(A.dir);
+  const id = projectIdOf(mainA);
+  const cliLog = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA]);
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-'));
+  const env = { ...fakeGh([]), ...fakeClaude([]) };
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(outside, home));
+  const url = '/api/action/queue';
+  const queueOf = async () => (await consoleGet(c, '/api/overview')).json.projects[0].queue;
+  const post = (body) => consolePost(c, url, { body });
+  try {
+    const pip = run(mainA, 'pipeline', {}, env).result.queue;
+    const first = await queueOf();
+    assert.deepStrictEqual(first.map((q) => q.slug), ['b', 'a', 'c'], 'the stored order, b before a');
+    first.forEach((q, k) => assert.deepStrictEqual([q.slug, q.wave, q.why], [pip[k].slug, pip[k].wave, pip[k].why]));
+    // Rejected before the CLI.
+    for (const bad of [{ project: id, slug: 'a', action: 'sideways' }, { project: id, slug: 'a' }, { project: id, action: 'top' }, { project: id, slug: '../x', action: 'top' }, { project: id, slug: 'a', action: 'top', extra: 1 }]) {
+      assert.strictEqual((await post(bad)).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await post({ project: 'ffffffffffff', slug: 'a', action: 'top' })).status, 404);
+    assert.deepStrictEqual(actionCalls(cliLog), [], 'a rejected request reaches no CLI');
+    // The first of a wave moves nowhere: 200, the order is unchanged.
+    for (const action of ['top', 'up']) {
+      const r = await post({ project: id, slug: 'b', action });
+      assert.strictEqual(r.status, 200, r.body);
+    }
+    assert.deepStrictEqual((await queueOf()).map((q) => q.slug), ['b', 'a', 'c']);
+    // A move shows in the very next overview, whatever the gh knob says.
+    const moved = await post({ project: id, slug: 'b', action: 'down' });
+    assert.strictEqual(moved.status, 200, moved.body);
+    assert.deepStrictEqual((await queueOf()).map((q) => q.slug), ['a', 'b', 'c']);
+    const calls = actionCalls(cliLog);
+    assert.deepStrictEqual(calls.map((x) => [x.cmd, x.cwd, x.input]), [
+      ['queue-order', mainA, { action: 'top', slug: 'b' }], ['queue-order', mainA, { action: 'up', slug: 'b' }], ['queue-order', mainA, { action: 'down', slug: 'b' }],
+    ]);
+    // CLI refusals: the first error line, 409.
+    const waits = await post({ project: id, slug: 'c', action: 'top' });
+    assert.strictEqual(waits.status, 409, waits.body);
+    assert.match(waits.body, /waits on a/);
+    assert.ok(!waits.body.trim().includes('\n'), 'first line only');
+    assert.strictEqual((await post({ project: id, slug: 'nope', action: 'top' })).status, 409);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-9 a finished queue-order action (success or CLI error) drops the gh cache of its project only, a rejected one drops none', async () => {
+  const A = overviewRepo();
+  const B = overviewRepo();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-ghlog-'));
+  const log = path.join(tmp, 'gh.log');
+  const bucketFile = path.join(tmp, 'bucket');
+  fs.writeFileSync(bucketFile, 'pass');
+  const env = { TDD_FLOW_GH_BIN: bucketGh(log, bucketFile), ...fakeClaude([]) };
+  const home = tmpHome();
+  writeRegistry(home, [A.main, B.main]);
+  const cliLog = path.join(tmp, 'cli.log');
+  // The overview's reads only: queue-order itself runs one `gh pr list` (startPlan) in its project, so each CLI call is taken off that project's count.
+  const ghCalls = (main) => readLog(log).filter((l) => l.startsWith(`${main}|pr list`)).length
+    - actionCalls(cliLog).filter((x) => x.cwd === main).length;
+  const c = await withEnvVars({ ...env, TDD_FLOW_HOME: home, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: loggingCli(cliLog) }, () => startConsole(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-plain-')), home));
+  const post = (main, body) => consolePost(c, '/api/action/queue', { body: { project: projectIdOf(main), ...body } });
+  try {
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    fs.writeFileSync(bucketFile, 'fail');
+    assert.strictEqual((await post(A.main, { slug: 'a', action: 'sideways' })).status, 400);
+    assert.strictEqual((await consolePost(c, '/api/action/queue', { body: { project: 'ffffffffffff', slug: 'a', action: 'top' } })).status, 404);
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass', 'rejected requests drop no cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [1, 1]);
+    // A finished action in A (the CLI refuses an unknown slug): A is read again at once, B is not.
+    assert.strictEqual((await post(A.main, { slug: 'nope', action: 'top' })).status, 409);
+    const after = (await consoleGet(c, '/api/overview')).json;
+    assert.strictEqual(rowCi(after, A.main, 'c'), 'fail', 'A shows the new checks');
+    assert.strictEqual(rowCi(after, B.main, 'c'), 'pass', 'B keeps its cache');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [2, 1]);
+    // A successful action drops it again.
+    fs.writeFileSync(bucketFile, 'pass');
+    assert.strictEqual((await post(A.main, { slug: 'a', action: 'top' })).status, 200);
+    assert.strictEqual(rowCi((await consoleGet(c, '/api/overview')).json, A.main, 'c'), 'pass');
+    assert.deepStrictEqual([ghCalls(A.main), ghCalls(B.main)], [3, 1]);
+  } finally {
+    await stopConsole(c);
+  }
+});

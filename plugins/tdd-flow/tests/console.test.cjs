@@ -737,3 +737,48 @@ test('AC-36 page controller: view state, overview render on events, filter, deta
   assert.ok(/^(?:\w+\.)?startPage\(\{\s*root:\s*document\.getElementById\('app'\),\s*fetch,\s*EventSource,\s*search:\s*location\.search\s*\}\);?$/.test(boot), `console.js is one startPage call, got: ${boot}`);
   assert.ok(/id="app"/.test(fs.readFileSync(path.join(CONSOLE_DIR, 'index.html'), 'utf8')), 'index.html has id="app"');
 });
+
+test('AC-25 queue list per project in its order with wave and why, buttons on wave-1 specs only (first: down, middle: top up down, last: top up, alone or later waves: none), each named by action, project and slug, and a click posts {project, slug, action} with the token and shows pending until the answer', async () => {
+  const r = page();
+  const q = (project, slug, wave, why) => ({ slug, title: `Title of ${slug}`, wave, why, project });
+  const data = overviewData();
+  data.projects[0].queue = [q('p1', 'spec-x', 1, 'ready, no dependency'), q('p1', 'spec-y', 1, 'ready, second'), q('p1', 'spec-z', 1, 'ready, third'), q('p1', 'spec-w', 2, 'depends on spec-x (not started)')];
+  data.projects[1].queue = [q('p2', 'solo', 1, 'ready, alone'), q('p2', 'later', 2, 'depends on solo (not started)')];
+  const html = r.renderOverview(data, 'all');
+  const text = stripTags(html);
+  const pos = ['spec-x', 'spec-y', 'spec-z', 'spec-w'].map((s) => text.indexOf(s, text.indexOf('ready, no dependency') - 40));
+  assert.ok(pos.every((p) => p >= 0) && pos.every((p, k) => k === 0 || p > pos[k - 1]), 'queue entries in their order');
+  for (const why of ['ready, no dependency', 'ready, second', 'ready, third', 'depends on spec-x (not started)', 'ready, alone']) assert.ok(text.includes(why), `why shown: ${why}`);
+
+  const dom = miniDom();
+  const calls = [];
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const fetchFn = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body === undefined ? undefined : JSON.parse(opts.body) });
+    if (url === '/api/action/queue') { await gate; return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) }; }
+    return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) };
+  };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) });
+  await tick();
+  const buttons = dom.root.querySelectorAll('button').filter((b) => /\b(top|up|down|bottom)\b/i.test(b.getAttribute('aria-label') || ''));
+  const actionOf = (b) => /\b(top|up|down|bottom)\b/i.exec(b.getAttribute('aria-label'))[1].toLowerCase();
+  const slugOf = (b) => /spec-[xyzw]|solo|later/.exec(b.getAttribute('aria-label'))[0];
+  const by = {};
+  for (const b of buttons) (by[slugOf(b)] = by[slugOf(b)] || []).push(actionOf(b));
+  for (const k of Object.keys(by)) by[k].sort();
+  assert.deepStrictEqual(by, { 'spec-x': ['down'], 'spec-y': ['down', 'top', 'up'], 'spec-z': ['top', 'up'] });
+  for (const b of buttons) assert.ok(/Alpha|p1/.test(b.getAttribute('aria-label')), `named by project: ${b.getAttribute('aria-label')}`);
+
+  const down = buttons.find((b) => slugOf(b) === 'spec-y' && actionOf(b) === 'down');
+  assert.strictEqual(r.actionState('queue', 'pending', '').disabled, true, 'queue has a pending state');
+  dom.dispatch(down, 'click');
+  await tick();
+  assert.deepStrictEqual(calls.filter((c) => c.method === 'POST').map((c) => [c.url, c.body, c.headers['X-Console-Token']]), [['/api/action/queue', { project: 'p1', slug: 'spec-y', action: 'down' }, 't']]);
+  assert.strictEqual(down.disabled, true, 'pending until the answer');
+  release();
+  await tick();
+  assert.strictEqual(down.disabled, false, 'enabled again after the answer');
+});
