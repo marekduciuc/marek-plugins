@@ -138,7 +138,7 @@ const REFAC = {
 }
 const BRANCH = { type: 'object', required: ['branch'], properties: { branch: str, phaseReset: str } }
 const COMMIT = { type: 'object', required: ['committed'], properties: { committed: { type: 'boolean' }, nothingToCommit: { type: 'boolean' }, ticked: { type: 'boolean' }, specStatus: str, specStatusSkipped: str, sha: str, reason: str, unexpected: strs, extraStaged: strs, unstaged: strs, already: { type: 'boolean' } } }
-const SUITE = { type: 'object', required: ['ran', 'pass'], properties: { ran: { type: 'boolean' }, pass: { type: 'boolean' }, command: str, cached: { type: 'boolean' }, summary: str, areas: strs } }
+const SUITE = { type: 'object', required: ['ran', 'pass'], properties: { ran: { type: 'boolean' }, pass: { type: 'boolean' }, command: str, cached: { type: 'boolean' }, summary: str, areas: strs, cachedAreas: strs } }
 const BLOCK = { type: 'object', required: ['logged'], properties: { logged: { type: 'boolean' }, unticked: { type: 'boolean' }, alreadyCommitted: { type: 'boolean' } } }
 // A CLI call that runs the test suite returns `"again": true` every ~8.5 minutes while the suite still runs (a slow
 // suite is watched for hangs, not cut by a wall clock); the runner repeats it. 9 calls reach the CLI's 60-minute
@@ -704,7 +704,7 @@ try {
       const suite = checked && checked.ok && checked.result.ran ? checked.result : null
       review = await run(
         `Review task ${task.id} (${task.title}). ${ctx}\nScope: uncommitted changes (\`git diff HEAD\` plus untracked files). ${isUi ? uiScope() : ''}${scope}\n` +
-        (suite ? `The CLI ran ${suite.areas && suite.areas.length ? `the suite of the changed test areas ${suite.areas.join(', ')}` : 'the full suite'} on these files: ${suite.pass ? 'PASS' : 'FAIL'} (\`${suite.command}\`).${suite.pass ? '' : '\n' + suite.summary}\n` : '') +
+        (suite ? `The CLI ran ${suite.areas && suite.areas.length ? `the suite of the changed test areas ${suite.areas.filter((a) => !(suite.cachedAreas || []).includes(a)).join(', ') || 'none'}${suite.cachedAreas && suite.cachedAreas.length ? ` (${suite.cachedAreas.join(', ')} answered by an earlier pass on the same inputs)` : ''}` : 'the full suite'} on these files: ${suite.pass ? 'PASS' : 'FAIL'} (\`${suite.command}\`).${suite.pass ? '' : '\n' + suite.summary}\n` : '') +
         (testFixes.length ? `These tests were changed by the test-writer after the implementer reported them as wrong, so they were never seen failing in that form. Check each still asserts its behaviour fully (no weakened or removed assertion); a weakened one is a blocker with behavioural=true:\n${testFixes.map(f => '- ' + f).join('\n')}\n` : '') +
         `Write your review to ${dir}/review.md (append a "## ${task.id} round ${round}" section). Mark each finding behavioural=true if fixing it changes observable behaviour (needs a test), false for structure/naming/style. ` +
         'Put the proof of each finding in `evidence`: the quoted line(s) or the command output. A blocker or major finding you cannot prove is minor.',

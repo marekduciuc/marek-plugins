@@ -372,29 +372,74 @@ function readStack() {
   };
 }
 
-/** `test area (<path prefix>): \`<command>\`` lines of stack.md, in file order: the suite of one part of the repo. */
+/**
+ * `test area (<path prefix>): \`<command>\`` lines of stack.md, in file order: the suite of one part of the repo.
+ * `inputs`: the paths of the area's `test area inputs (<path prefix>): \`<path>\`, ...` line (a path ending in / is a
+ * directory) - files outside the area whose change needs a new run of it. A line naming no area counts for every area.
+ */
 function testAreas() {
   const txt = read('.tdd-flow/stack.md') || '';
+  const norm = (p) => p.trim().replace(/^\.\//, '');
+  const inputs = {};
+  const inRe = /^[ \t]*[-*]?[ \t]*test area inputs[ \t]*\(([^)]+)\)[ \t]*:(.*)$/gmi;
+  for (let m; (m = inRe.exec(txt));) {
+    const key = norm(m[1]).replace(/\/*$/, '/');
+    inputs[key] = [...(inputs[key] || []), ...[...m[2].matchAll(/`([^`]+)`/g)].map((x) => norm(x[1])).filter(Boolean)];
+  }
   const out = [];
   const re = /^[ \t]*[-*]?[ \t]*test area[ \t]*\(([^)]+)\)[ \t]*:[ \t]*`([^`]+)`/gmi;
   for (let m; (m = re.exec(txt));) {
     const prefix = m[1].trim().replace(/^\.\//, '').replace(/\/*$/, '/');
-    if (prefix !== '/' && !none(m[2])) out.push({ prefix, command: m[2].trim() });
+    if (prefix !== '/' && !none(m[2])) out.push({ prefix, command: m[2].trim(), inputs: inputs[prefix] || [] });
   }
+  // An inputs line naming no test area counts for every area: a typo causes a run, not a skipped one.
+  const strays = Object.keys(inputs).filter((k) => !out.some((a) => a.prefix === k)).flatMap((k) => inputs[k]);
+  for (const a of out) a.inputs = [...a.inputs, ...strays];
   return out;
 }
+
+const underPath = (f, p) => (p.endsWith('/') ? f.startsWith(p) : f === p);
+const inArea = (a, f) => f.startsWith(a.prefix) || a.inputs.some((i) => underPath(f, i));
 
 // Files a branch changes that no suite tests: tdd-flow's own notes, and Markdown documents (CHANGELOG, README, docs)
 // outside every test area. Markdown inside an area counts for it: prompts, plugin and docs-site repos test it.
 const SUITE_NEUTRAL = (p, areas) => p.startsWith('.tdd-flow/') || (/\.md$/i.test(p) && !areas.some((a) => p.startsWith(a.prefix)));
 
+// Passes per test area: a key of the area's command and the contents of its inputs (its directory and declared extra
+// inputs), so a change elsewhere does not need a new run. Kept apart from the PASS cache (that one holds only 20 entries).
+const AREA_PASS_ENTRIES = 200;
+function areaPasses() {
+  if (testCacheOff()) return null;
+  const top = gitOut('rev-parse', '--show-toplevel');
+  if (!top || fs.existsSync(path.join(top, '.gitmodules'))) return null;
+  const tree = worktreeHash(top);
+  if (!tree) return null;
+  const file = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-area-passes'));
+  const prefix = gitOut('rev-parse', '--show-prefix');
+  const keyOf = (a) => crypto.createHash('sha256').update([a.command, prefix, a.prefix, ...[a.prefix, ...a.inputs].map((p) => {
+    const r = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${tree}:${p.replace(/\/+$/, '')}`], { cwd: top, encoding: 'utf8' });
+    return r.status === 0 ? r.stdout.trim() : '-';
+  })].join('\0')).digest('hex');
+  return { file, keyOf, keys: new Set(((readJSON(file) || {}).keys) || []) };
+}
+
+function saveAreaPasses(ap, keys) {
+  const all = [...keys, ...[...ap.keys].filter((k) => !keys.includes(k))].slice(0, AREA_PASS_ENTRIES);
+  try { writeAtomic(ap.file, JSON.stringify({ keys: all }) + '\n'); } catch { /* the cache is optional */ }
+}
+
+const joinCommands = (list) => (list.length === 1 ? list[0].command : list.map((a) => `(${a.command})`).join(' && '));
+
 /**
  * The suite for what this branch changes: `test command (all)`, or, when stack.md lists `test area` lines and every
- * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands, each in a subshell and joined
- * with && (one area keeps its command text, so its cached pass stays valid). Changed = the diff from the merge base
- * with the base branch (commits and working tree; a rename counts as delete + add, so a moved file runs both areas)
- * plus untracked files. A file outside every area, a failing git call or no area touched falls back to the full
- * suite. Output: {command, areas, reason}.
+ * changed file outside SUITE_NEUTRAL lies in one of them (or in a declared input of one), only the commands of the
+ * areas it concerns and that have no pass on their current inputs, each in a subshell and joined with && (one area
+ * keeps its command text, so its cached pass stays valid). Changed = the diff from the merge base with the base
+ * branch (commits and working tree; a rename counts as delete + add, so a moved file runs both areas) plus untracked
+ * files. A file outside every area, a failing git call, no area touched or every area needing a run falls back to the
+ * full suite.
+ * Output: {command, areas (in scope), cachedAreas (in scope, with a pass), allCached, record, reason}; `record` holds
+ * what to store when `command` passes (see recordAreaPasses).
  */
 function suiteCommand(stack) {
   const all = stack && !none(stack.testAll) ? stack.testAll : '';
@@ -408,13 +453,35 @@ function suiteCommand(stack) {
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
   if (diff.code !== 0 || untracked.code !== 0) return { command: all, areas: [], reason: 'git diff failed' };
   const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f, areas));
-  const outside = files.find((f) => !areas.some((a) => f.startsWith(a.prefix)));
+  const outside = files.find((f) => !areas.some((a) => inArea(a, f)));
   if (outside) return { command: all, areas: [], reason: `${outside} is outside every test area` };
-  const hit = areas.filter((a) => files.some((f) => f.startsWith(a.prefix)));
+  const hit = areas.filter((a) => files.some((f) => inArea(a, f)));
   if (!hit.length) return { command: all, areas: [], reason: 'no test area changed' };
-  if (hit.length === areas.length) return { command: all, areas: hit.map((a) => a.prefix), reason: 'every test area changed' };
-  const command = hit.length === 1 ? hit[0].command : hit.map((a) => `(${a.command})`).join(' && ');
-  return { command, areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
+  const ap = areaPasses();
+  const keys = ap ? hit.map((a) => ap.keyOf(a)) : [];
+  const need = ap ? hit.filter((a, i) => !ap.keys.has(keys[i])) : hit;
+  if (need.length === areas.length) return { command: all, areas: [], reason: 'every test area needs a run' };
+  const cachedAreas = hit.filter((a) => !need.includes(a)).map((a) => a.prefix);
+  const scope = hit.map((a) => a.prefix);
+  const record = ap && need.length ? { ap, keys: need.map((a) => ap.keyOf(a)), areas: need } : null;
+  return { command: joinCommands(need.length ? need : hit), areas: scope, cachedAreas, allCached: !need.length, record,
+    reason: `changed: ${scope.join(', ')}` };
+}
+
+/** Stores the passes of the areas a scoped run covered, unless the run changed their inputs (lint --fix, snapshots). */
+function recordAreaPasses(scoped) {
+  const r = scoped.record;
+  if (!r) return;
+  const now = areaPasses();
+  if (now && r.areas.every((a, i) => now.keyOf(a) === r.keys[i])) saveAreaPasses(now, r.keys);
+}
+
+/** Runs the command of a suiteCommand result: nothing when every area in scope has a pass on the same inputs. */
+async function runScoped(scoped) {
+  if (scoped.allCached) return { command: scoped.command, pass: true, exitCode: 0, timedOut: false, cached: true, summary: `passed earlier on the same inputs: ${scoped.areas.join(', ')}` };
+  const t = await runTestsTwice(scoped.command);
+  if (!t.running && t.pass) recordAreaPasses(scoped);
+  return t;
 }
 
 function baseBranch() {
@@ -460,7 +527,13 @@ function worktreeHash(top) {
   const tmpIndex = path.join(tmpDir, 'index');
   try {
     const realIndex = path.resolve(gitOut('rev-parse', '--git-path', 'index'));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex); // keeps git's stat cache: only changed files are rehashed
+    if (fs.existsSync(realIndex)) {
+      fs.copyFileSync(realIndex, tmpIndex); // keeps git's stat cache: only changed files are rehashed
+      // The copy keeps the index's time (rounded down): with a newer one git takes a same-size edit made right after
+      // the last index write for unchanged, and the hash is the one of the old content.
+      const indexTimeS = Math.floor(fs.statSync(realIndex).mtimeMs / 1000);
+      fs.utimesSync(tmpIndex, indexTimeS, indexTimeS);
+    }
     const g = (...args) => spawnSync('git', args, { cwd: top, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: tmpIndex } });
     // No exclude pathspec for .tdd-flow/ in `add`: git refuses it ("paths are ignored") where .tdd-flow/ is gitignored.
     if (g('add', '-A', '--', ':/').status !== 0) return '';
@@ -1109,7 +1182,7 @@ async function commit(inp) {
     const stack = readStack();
     const scoped = suiteCommand(stack);
     if (scoped.command) {
-      const t = await runTestsTwice(scoped.command);
+      const t = await runScoped(scoped);
       const which = scoped.command === stack.testAll ? 'the full test suite' : `the test suite of ${scoped.areas.join(', ')}`;
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
       if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `${which} (\`${t.command}\`) is still running` };
@@ -4106,13 +4179,14 @@ async function suite(inp) {
   }
   const newFiles = () => (me ? exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], undefined, true).out.split('\0').filter(Boolean) : []);
   const before = newFiles();
-  const t = await runTestsTwice(cmd);
+  const t = scoped && !inp.e2e ? await runScoped(scoped) : await runTestsTwice(cmd);
   if (turn && !t.running) releaseE2eTurn(me);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
   // New files an e2e run leaves behind (a report, traces) that git does not ignore: they change the tree, so its pass is never cached.
   const wrote = t.running ? [] : newFiles().filter((p) => !before.includes(p) && !p.startsWith('.tdd-flow/'));
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}),
     ...(scoped && scoped.areas.length && scoped.command !== stack.testAll ? { areas: scoped.areas } : {}),
+    ...(scoped && !inp.e2e && scoped.cachedAreas && scoped.cachedAreas.length ? { cachedAreas: scoped.cachedAreas } : {}),
     ...(wrote.length ? { wrote: wrote.slice(0, 10), wroteCount: wrote.length } : {}), ...running };
 }
 
@@ -5171,15 +5245,17 @@ async function main(argv) {
     const dash = rest.indexOf('--');
     const stack = readStack();
     const given = dash >= 0 ? rest.slice(dash + 1) : [];
+    let scoped = null;
     const shq = (a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
-    const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : suiteCommand(stack).command;
+    const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : (scoped = suiteCommand(stack)).command;
     if (!command) { process.stdout.write('tdd-flow test: no test command (pass one after --, or set "test command (all)" in .tdd-flow/stack.md)\n'); return 2; }
     // A command the agent gives runs where the agent is; the stack.md command runs at the root.
     if (given.length) process.chdir(callerDir);
     // The e2e command, also with a spec file added inside its closing parenthesis, runs as `suite {e2e}` runs it.
     const e2eCmd = stack && !none(stack.testE2e) ? stack.testE2e.replace(/\)\s*$/, '') : '';
     e2eJob = Boolean(e2eCmd) && command.startsWith(e2eCmd);
-    const t = await runTests(command);
+    const t = scoped && scoped.allCached ? { pass: true, cached: true, summary: `passed earlier on the same inputs: ${scoped.areas.join(', ')}` } : await runTests(command);
+    if (scoped && t.pass && !t.running) recordAreaPasses(scoped);
     if (t.running) {
       process.stdout.write(`RUNNING (${t.elapsedS} s, no output for ${t.idleS} s) \`${command}\`\nThe tests still run in the background. Run the identical command again to keep waiting for this run; it does not start a second one.\n`);
       return 3;

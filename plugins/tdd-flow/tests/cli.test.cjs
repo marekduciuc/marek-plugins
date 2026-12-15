@@ -261,7 +261,9 @@ test('suite and test run only the test areas the branch changes, and the full su
   assert.match(t, /^PASS \(cached: .*\) `node -e "console\.log\(1\)"`/);
   // An untracked file in the other area too: every area changed, so the full suite.
   write('apps/api/b.ts', 'x\n');
-  assert.deepStrictEqual([suite().command, suite().areas], ['node -e 0 && node -e 1', undefined]);
+  // apps/web passed above on the same inputs, so only apps/api runs.
+  const api = suite();
+  assert.deepStrictEqual([api.command, api.areas], ['node -e "console.log(2)"', ['apps/web/', 'apps/api/']]);
   // A file outside every area: the full suite.
   fs.rmSync(path.join(dir, 'apps/api'), { recursive: true });
   write('package.json', '{}\n');
@@ -2710,6 +2712,45 @@ test('deploy: an older open PR whose head is not the local HEAD is blocked; a co
   const ok = (await open(true)).result;
   assert.deepStrictEqual([ok.status, ok.prUrl], ['pr_open', 'https://github.com/o/r/pull/9']);
   assert.match(ok.next, /\/steward 9/);
+});
+
+/** Runs workflows/tdd-implement.js with one setup task. CLI replies come by command; like the real relay agent, a reply keeps only the fields of the schema it is given. */
+async function runImplement({ cliOut, agents, args }) {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8').replace(/^export const meta/m, 'const meta');
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const prompts = {};
+  const agent = async (prompt, o) => {
+    prompts[o.label] = prompt;
+    if (o.agentType === 'tdd-flow:script-runner') {
+      const cmd = prompt.match(/tdd-flow (\S+) <</)[1];
+      const r = cliOut[cmd];
+      if (!r) return { ok: false, shape: '', error: `no scripted output for ${cmd}`, shapeHash: hashOf('') };
+      const props = o.schema.properties.result.properties;
+      const result = Object.fromEntries(Object.entries(r.result).filter(([k]) => k in props));
+      return { ok: true, result, shape: shapeOf(r.result).join(' '), shapeHash: hashOf(shapeOf(r.result).join(' ')) };
+    }
+    return agents[o.label];
+  };
+  const result = await new AsyncFunction('args', 'agent', 'phase', 'log', src)(args || { feature: '12-csv' }, agent, () => {}, () => {});
+  return { result, prompts };
+}
+
+test('R1-1 the review prompt names the test areas the suite answered from an earlier pass', async () => {
+  const task = { id: 'T-1', title: 'Setup', done: false, kind: 'setup', behaviours: [{ ref: 'AC-1', text: 'x' }], verify: [] };
+  const { result, prompts } = await runImplement({
+    cliOut: {
+      plan: { result: { slug: '12-csv', status: 'approved', approved: true, testAll: 'npm test', testSingle: 'npm test', baselinePass: true, taskCount: 1, openIds: ['T-1'], tasks: [task] } },
+      branch: { result: { branch: 'feature/12-csv' } },
+      suite: { result: { ran: true, pass: true, command: 'cmd-b', areas: ['a/', 'b/'], cachedAreas: ['a/'] } },
+      commit: { result: { committed: true, ticked: true, sha: 'abc1234' } },
+    },
+    agents: {
+      'T-1 SETUP': { suitePass: true, filesChanged: [], summary: 'done', verifyResults: [] },
+      'T-1 review 1': { verdict: 'APPROVE', testsPass: true, findings: [], uncoveredAcs: [] },
+    },
+  });
+  assert.strictEqual(result.status, 'implemented');
+  assert.match(prompts['T-1 review 1'], /a\/ answered by an earlier pass/);
 });
 
 test('ci-watch: pending returns again and keeps its state, a failure brings the log, review status and what merging runs', () => {
@@ -6744,4 +6785,179 @@ test('AC-6 POST /api/action/issue-labels runs issue-labels in the project and an
   } finally {
     await stopConsole(c);
   }
+});
+
+// ---------- per-area passes (T-1) ----------
+/** Repo with areas a/, b/ (and c/ when withC) whose commands count their runs in files; a/x.ts, b/y.ts, c/z.ts committed on main. */
+function passRepo({ withC = false, inputs = '' } = {}) {
+  const r = repo();
+  const marks = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-marks-'));
+  const cmd = (n) => `node -e "require('fs').appendFileSync('${path.join(marks, n)}','x')"`;
+  r.runs = (n) => (fs.existsSync(path.join(marks, n)) ? fs.readFileSync(path.join(marks, n), 'utf8').length : 0);
+  r.cmd = cmd;
+  r.stack = (a = cmd('a'), b = cmd('b')) => r.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\n' +
+    `- test area (a/): \`${a}\`\n- test area (b/): \`${b}\`\n` + (withC ? `- test area (c/): \`${cmd('c')}\`\n` : '') + inputs + 'default branch: main\n');
+  r.stack();
+  r.write('a/x.ts', 'x\n');
+  r.write('b/y.ts', 'y\n');
+  r.write('b/schema.d.ts', 's\n');
+  r.write('b/shared/s.ts', 's\n');
+  r.write('c/z.ts', 'z\n');
+  r.g('add', 'a', 'b', 'c');
+  r.g('commit', '-qm', 'areas');
+  r.g('switch', '-q', '-c', 'feature/x');
+  r.suite = () => run(r.dir, 'suite', {}).result;
+  return r;
+}
+
+test('AC-1 a gate runs only the areas whose inputs changed and answers the others from their pass', () => {
+  const r = passRepo({ withC: true });
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  assert.strictEqual(r.suite().pass, true);
+  r.write('b/y.ts', 'y3\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.command, res.cachedAreas, res.areas, res.pass], [r.cmd('b'), ['a/'], ['a/', 'b/'], true]);
+  assert.strictEqual(r.runs('a'), 1);
+  assert.strictEqual(res.cached, false);
+  assert.strictEqual(r.suite().cached, true);
+});
+
+test('AC-2 Markdown outside every area does not need a new run of the areas; a changed area command runs that area only', () => {
+  const r = passRepo();
+  r.write('a/x.ts', 'x2\n');
+  assert.strictEqual(r.suite().command, r.cmd('a'));
+  r.write('CHANGELOG.md', 'c\n');
+  r.write('.tdd-flow/features/12-csv/tdd-log.md', 'log\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.cached, r.runs('a'), r.runs('b')], [true, 1, 0]);
+  r.stack(r.cmd('a2'));
+  const changed = r.suite();
+  assert.deepStrictEqual([changed.command, r.runs('a2'), r.runs('b')], [r.cmd('a2'), 1, 0]);
+});
+
+test('AC-3 declared extra inputs put both areas in scope; the inputs line is no test area line', () => {
+  const r = passRepo({ withC: true, inputs: 'test area inputs (a/): `b/schema.d.ts`, `b/shared/`\n' });
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  assert.deepStrictEqual(r.suite().areas, ['a/', 'b/']);
+  const { stackAreas } = require('../hooks/scripts/push-gate.cjs');
+  assert.deepStrictEqual(stackAreas(r.dir).map((a) => a.prefix), ['a/', 'b/', 'c/']);
+  r.write('b/schema.d.ts', 's2\n');
+  const schema = r.suite();
+  assert.deepStrictEqual([schema.command, schema.areas], [`(${r.cmd('a')}) && (${r.cmd('b')})`, ['a/', 'b/']]);
+  r.write('b/shared/new.ts', 'n\n');
+  assert.strictEqual(r.suite().command, `(${r.cmd('a')}) && (${r.cmd('b')})`);
+  r.write('b/y.ts', 'y3\n');
+  assert.strictEqual(r.suite().command, r.cmd('b'));
+  assert.strictEqual(r.runs('c'), 0);
+});
+
+test('EC-1 without test area lines the command, fields and cache are as before', () => {
+  const { dir, write } = repo();
+  write('CHANGELOG.md', 'c\n');
+  const first = run(dir, 'suite', {}).result;
+  assert.deepStrictEqual({ ...first, summary: undefined }, { ran: true, pass: true, command: 'node -e 0', cached: false, summary: undefined });
+  write('CHANGELOG.md', 'd\n');
+  const second = run(dir, 'suite', {}).result;
+  assert.deepStrictEqual([second.cached, second.areas, second.cachedAreas], [false, undefined, undefined]);
+  assert.strictEqual(run(dir, 'suite', {}).result.cached, true);
+});
+
+test('EC-4 the area passes are still found after 25 other commands passed', () => {
+  const r = passRepo({ withC: true }); // c/ stays untouched, so the scope is not the whole suite
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  r.suite();
+  for (let i = 0; i < 25; i++) spawnSync(process.execPath, [CLI, 'test', '--', `node -e ${i}`], { cwd: r.dir, encoding: 'utf8' });
+  r.write('b/y.ts', 'y3\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.command, res.cachedAreas], [r.cmd('b'), ['a/']]);
+});
+
+test('EC-5 a file in two nested areas is an input of both', () => {
+  const r = repo();
+  const marks = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-marks-'));
+  const cmd = (n) => `node -e "require('fs').appendFileSync('${path.join(marks, n)}','x')"`;
+  const runs = (n) => (fs.existsSync(path.join(marks, n)) ? fs.readFileSync(path.join(marks, n), 'utf8').length : 0);
+  r.write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\n' +
+    `- test area (apps/): \`${cmd('apps')}\`\n- test area (apps/web/): \`${cmd('web')}\`\n- test area (c/): \`${cmd('c')}\`\ndefault branch: main\n`);
+  for (const f of ['apps/api.ts', 'apps/web/w.ts', 'c/z.ts']) r.write(f, 'v1\n');
+  r.g('add', 'apps', 'c');
+  r.g('commit', '-qm', 'areas');
+  r.g('switch', '-q', '-c', 'feature/x');
+  r.write('apps/api.ts', 'v2\n');
+  r.write('c/z.ts', 'v2\n');
+  assert.strictEqual(run(r.dir, 'suite', {}).result.pass, true);
+  r.write('apps/web/w.ts', 'v2\n');
+  const res = run(r.dir, 'suite', {}).result;
+  assert.deepStrictEqual([res.command, runs('apps'), runs('web'), runs('c')], [`(${cmd('apps')}) && (${cmd('web')})`, 2, 1, 1]);
+});
+
+test('EC-6 a test area inputs line naming no test area counts for every area; a path without a file is no error', () => {
+  const r = passRepo({ withC: true, inputs: 'test area inputs (zz/): `b/schema.d.ts`, `nothing/here.ts`\n' });
+  r.write('a/x.ts', 'x2\n');
+  assert.strictEqual(r.suite().pass, true);
+  r.write('b/schema.d.ts', 's2\n');
+  const res = r.suite();
+  // All three areas need a run, so the whole suite runs once (AC-1); without the stray line only b/ would run.
+  assert.deepStrictEqual([res.pass, res.command, res.areas, res.cachedAreas], [true, 'node -e 0', undefined, undefined]);
+  assert.deepStrictEqual([r.runs('a'), r.runs('b'), r.runs('c')], [1, 0, 0]);
+});
+
+test('EC-7 an older cache file holds no area passes, so the areas run', () => {
+  const r = passRepo({ withC: true }); // c/ stays untouched, so the scope is not the whole suite
+  const gitDir = path.resolve(r.dir, execFileSync('git', ['rev-parse', '--git-path', 'tdd-flow-test-cache'], { cwd: r.dir, encoding: 'utf8' }).trim());
+  fs.writeFileSync(gitDir, JSON.stringify({ entries: [{ key: 'old', summary: 'x' }] }) + '\n');
+  fs.writeFileSync(path.join(path.dirname(gitDir), 'tdd-flow-area-passes'), JSON.stringify({ entries: [{ key: 'old' }] }) + '\n');
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.pass, res.cachedAreas, res.cached, r.runs('a'), r.runs('b')], [true, undefined, false, 1, 1]);
+});
+
+test('a same-size edit in the second of the last index write is no cached pass', () => {
+  const r = repo();
+  const file = path.join(r.dir, 'same.txt');
+  const index = path.join(r.dir, '.git', 'index');
+  const at = Math.floor(Date.now() / 1000) - 60;
+  const stamp = () => { for (const f of [file, index]) fs.utimesSync(f, at, at); };
+  r.g('config', 'core.trustctime', 'false'); // size and time are then all git compares
+  r.write('same.txt', 'v1\n');
+  fs.utimesSync(file, at, at);
+  r.g('add', 'same.txt');
+  stamp();
+  assert.strictEqual(run(r.dir, 'suite', {}).result.cached, false);
+  stamp();
+  assert.strictEqual(run(r.dir, 'suite', {}).result.cached, true);
+  fs.writeFileSync(file, 'v2\n');
+  stamp();
+  assert.strictEqual(run(r.dir, 'suite', {}).result.cached, false);
+});
+
+test('EC-11 only Markdown outside every area changed: the whole suite runs as test command (all) and the areas do not', () => {
+  const r = passRepo();
+  r.write('CHANGELOG.md', 'c\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.command, res.areas, res.cachedAreas, res.cached, r.runs('a'), r.runs('b')], ['node -e 0', undefined, undefined, false, 0, 0]);
+  assert.strictEqual(r.suite().cached, true);
+});
+
+test('AC-1 when every area is in scope and needs a run, test command (all) runs once instead of the area commands', () => {
+  const r = passRepo();
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.command, res.areas, res.pass], ['node -e 0', undefined, true]);
+  assert.deepStrictEqual([r.runs('a'), r.runs('b')], [0, 0]);
+});
+
+test('AC-3 with only two areas a declared input change runs test command (all)', () => {
+  const r = passRepo({ inputs: 'test area inputs (a/): `b/schema.d.ts`, `b/shared/`\n' });
+  r.write('a/x.ts', 'x2\n');
+  assert.strictEqual(r.suite().command, r.cmd('a'));
+  r.write('b/schema.d.ts', 's2\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.command, res.areas, res.pass], ['node -e 0', undefined, true]);
+  assert.deepStrictEqual([r.runs('a'), r.runs('b')], [1, 0]);
 });
