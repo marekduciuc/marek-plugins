@@ -6630,3 +6630,118 @@ test('AC-4 issue-labels creates a missing label, uses the stored spelling, edits
     assert.deepStrictEqual(lines(log), [], JSON.stringify(input));
   }
 });
+
+// ---- Issues API (AC-5, AC-6) ----
+
+/** Node stub for TDD_FLOW_CONSOLE_CLI: logs {cwd, cmd, input}; `issues` fails in the cwd names of failFor, else answers canned issues; `issue-labels` fails for number 13 and takes 700 ms for number 5; any other command runs the real CLI. */
+function issuesCli(log, failFor = []) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-stub-')), 'cli.cjs');
+  fs.writeFileSync(f, `const fs = require('fs'); const { spawnSync } = require('child_process');
+const input = fs.readFileSync(0, 'utf8'); const cwd = fs.realpathSync(process.cwd()); const cmd = process.argv[2];
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd, cmd, input: input ? JSON.parse(input) : null }) + '\\n');
+const out = (o, code) => { process.stdout.write(JSON.stringify(o) + '\\n'); process.exit(code); };
+if (cmd === 'issues') {
+  if (${JSON.stringify(failFor)}.includes(require('path').basename(cwd))) out({ ok: false, error: 'issues exploded\\nsecond line' }, 1);
+  out({ ok: true, result: { issues: [{ number: 7, title: 'Seven', url: 'u', labels: [], group: 'now', waitsOn: [] }], labels: ['later'] } }, 0);
+}
+if (cmd === 'issue-labels') {
+  const n = JSON.parse(input).number;
+  if (n === 13) out({ ok: false, error: 'label exploded\\nsecond line' }, 1);
+  setTimeout(() => out({ ok: true, result: { number: n, added: ['later'], removed: [], created: [] } }, 0), n === 5 ? 700 : 0);
+} else {
+  const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, ...process.argv.slice(2)], { input, encoding: 'utf8' });
+  process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);
+}
+`);
+  return f;
+}
+const countCmd = (log, cmd, cwd) => readLog(log).map((l) => JSON.parse(l)).filter((x) => x.cmd === cmd && (!cwd || x.cwd === cwd)).length;
+/** A raw GET with explicit headers (no token by default), resolves the status. */
+function rawGet(c, p, headers) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port: c.port, path: p, method: 'GET', headers }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    r.on('error', reject);
+    r.end();
+  });
+}
+
+test('AC-5 GET /api/issues answers {projects} with issues and labels of a readable project and the reason of a missing or failing one, runs issues once per readable project for two requests within the refresh time, and never for overview, live events or a 403', async () => {
+  const A = queueRepo({ a: { depends: 'none' } });
+  const B = queueRepo({ b: { depends: 'none' } });
+  const mainA = fs.realpathSync(A.dir);
+  const mainB = fs.realpathSync(B.dir);
+  const missing = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-gone-')), 'gone');
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA, mainB, missing]);
+  const env = { TDD_FLOW_GH_BIN: fakeBin('gh', 'echo "[]"'), ...fakeClaude([]) };
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: issuesCli(log, [path.basename(mainB)]) }, home);
+  try {
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.strictEqual(await rawGet(c, '/api/issues', { Host: `127.0.0.1:${c.port}` }), 403, 'no token');
+    assert.strictEqual(await rawGet(c, '/api/issues', { Host: 'evil.test', 'X-Console-Token': c.token }), 403, 'foreign Host');
+    assert.strictEqual(countCmd(log, 'issues'), 0, 'overview and refused requests run no issues');
+    const first = await consoleGet(c, '/api/issues');
+    const second = await consoleGet(c, '/api/issues');
+    assert.strictEqual(first.status, 200, first.body);
+    assert.deepStrictEqual(second.json, first.json);
+    const byName = Object.fromEntries(first.json.projects.map((p) => [p.name, p]));
+    assert.deepStrictEqual(byName[path.basename(mainA)], { id: projectIdOf(mainA), name: path.basename(mainA), issues: [{ number: 7, title: 'Seven', url: 'u', labels: [], group: 'now', waitsOn: [] }], labels: ['later'] });
+    assert.deepStrictEqual(Object.keys(byName[path.basename(mainB)]).sort(), ['id', 'name', 'reason']);
+    assert.match(byName[path.basename(mainB)].reason, /issues exploded/);
+    assert.strictEqual(typeof byName.gone.reason, 'string');
+    assert.ok(byName.gone.reason);
+    assert.deepStrictEqual([countCmd(log, 'issues', mainA), countCmd(log, 'issues', mainB), countCmd(log, 'issues', missing)], [1, 1, 0]);
+  } finally {
+    await stopConsole(c);
+  }
+});
+
+test('AC-6 POST /api/action/issue-labels runs issue-labels in the project and answers 200 with its result, drops only the issues cache, answers 409 with the CLI first line, 400/404/403 without the CLI, and 409 for a second change of the same issue while one runs', async () => {
+  const A = queueRepo({ a: { depends: 'none' } });
+  const mainA = fs.realpathSync(A.dir);
+  const id = projectIdOf(mainA);
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-cli-log-')), 'cli.log');
+  const home = tmpHome();
+  writeRegistry(home, [mainA]);
+  const env = { TDD_FLOW_GH_BIN: fakeBin('gh', 'echo "[]"'), ...fakeClaude([]) };
+  const c = await consoleOf({ ...env, TDD_FLOW_CONSOLE_GH_REFRESH_MS: '60000', TDD_FLOW_CONSOLE_CLI: issuesCli(log) }, home);
+  const url = '/api/action/issue-labels';
+  const good = { project: id, number: 7, add: ['later'], remove: [] };
+  try {
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.strictEqual((await consoleGet(c, '/api/issues')).status, 200);
+    const pipelines = countCmd(log, 'pipeline');
+    assert.ok(pipelines > 0, 'pipeline cached by the overview');
+    // Rejected before the CLI.
+    for (const bad of [{ ...good, number: 0 }, { ...good, number: 1.5 }, { ...good, number: '7' }, { ...good, add: 'later' }, { ...good, add: [' '] }, { ...good, remove: [3] }, { ...good, add: [], remove: [] }, { ...good, add: undefined, remove: undefined }]) {
+      assert.strictEqual((await consolePost(c, url, { body: bad })).status, 400, JSON.stringify(bad));
+    }
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, project: 'ffffffffffff' } })).status, 404);
+    assert.strictEqual((await consolePost(c, url, { body: good, origin: 'http://evil.test' })).status, 403);
+    assert.strictEqual(await rawGet(c, url, { Host: `127.0.0.1:${c.port}` }), 403, 'no token');
+    assert.strictEqual(countCmd(log, 'issue-labels'), 0, 'no CLI call for a rejected request');
+    // A valid request.
+    const ok = await consolePost(c, url, { body: good });
+    assert.strictEqual(ok.status, 200, ok.body);
+    assert.deepStrictEqual(ok.json, { number: 7, added: ['later'], removed: [], created: [] });
+    assert.deepStrictEqual(readLog(log).map((l) => JSON.parse(l)).filter((x) => x.cmd === 'issue-labels').map((x) => [x.cwd, x.input]), [[mainA, { number: 7, add: ['later'], remove: [] }]]);
+    assert.strictEqual((await consoleGet(c, '/api/issues')).status, 200);
+    assert.strictEqual(countCmd(log, 'issues'), 2, 'issues read again');
+    assert.strictEqual((await consoleGet(c, '/api/overview')).status, 200);
+    assert.strictEqual(countCmd(log, 'pipeline'), pipelines, 'no new pipeline read');
+    // A CLI error.
+    const failed = await consolePost(c, url, { body: { ...good, number: 13 } });
+    assert.strictEqual(failed.status, 409);
+    assert.match(failed.body, /label exploded/);
+    assert.ok(!failed.body.trim().includes('\n'), 'first line only');
+    // The same issue twice at once.
+    const slow = consolePost(c, url, { body: { ...good, number: 5 } });
+    await sleep(250);
+    assert.strictEqual((await consolePost(c, url, { body: { ...good, number: 5 } })).status, 409);
+    assert.strictEqual((await slow).status, 200);
+  } finally {
+    await stopConsole(c);
+  }
+});
