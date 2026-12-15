@@ -841,3 +841,81 @@ test('issue links: every list row and the detail link the issue, a spec without 
   assert.strictEqual((r.renderDetail(detailData()).match(link) || []).length, 1);
   assert.ok(!/javascript:/.test(r.renderDetail(detailData({ issueUrl: 'javascript:alert(1)' }))), 'only https links');
 });
+
+test('AC-7 tab Issues sits between Specs and Queue, loads /api/issues only when opened, shows both groups with counts, links, reasons and empty texts, follows the filter and reloads on an event, escaped', async () => {
+  const r = page();
+  const dom = miniDom();
+  const calls = [];
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const issues = { projects: [
+    { id: 'p1', name: 'Alpha', labels: ['later'], issues: [
+      { number: 5, title: `Now ${EVIL}`, url: 'https://github.com/o/r/issues/5', labels: [EVIL, 'bug'], group: 'now', waitsOn: [] },
+      { number: 6, title: 'Waits', url: 'https://github.com/o/r/issues/6', labels: [], group: 'later', waitsOn: [{ ref: '#5', url: 'https://github.com/o/r/issues/5' }, { ref: 'some-spec', url: '' }] },
+    ] },
+    { id: 'p2', name: 'Beta', reason: 'origin is not on GitHub' },
+  ] };
+  const fetchFn = async (url) => { calls.push(url); return { ok: true, status: 200, json: async () => issues, text: async () => '' }; };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async (data) => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) }); await tick(); };
+  await push(overviewData());
+  const tabs = dom.root.querySelectorAll('[role="tab"]').map((b) => b.getAttribute('data-tab'));
+  const at = tabs.indexOf('issues');
+  assert.ok(at > 0 && tabs[at - 1] === 'specs' && tabs[at + 1] === 'queue', `Issues between Specs and Queue: ${tabs}`);
+  assert.ok(!calls.includes('/api/issues'), 'not requested before the tab opens');
+  dom.dispatch(dom.$('[data-tab="issues"]'), 'click');
+  await tick();
+  assert.deepStrictEqual(calls.filter((c) => c === '/api/issues').length, 1);
+  const panel = dom.$('[data-panel="issues"]');
+  const text = panel.textContent;
+  for (const part of ['Can be analyzed now', 'Later', 'Now <img src=x onerror=alert(1)>', 'Waits', 'bug', 'origin is not on GitHub', 'Beta', 'some-spec']) assert.ok(text.includes(part), `shows ${part}`);
+  assert.ok(/Can be analyzed now[^]*\b1\b[^]*Later[^]*\b1\b/.test(text), 'counts');
+  const hrefs = panel.querySelectorAll('a').map((a) => [a.getAttribute('href'), a.textContent]);
+  assert.ok(hrefs.some(([h, t]) => h === 'https://github.com/o/r/issues/6' && t.includes('6')), 'number links to GitHub');
+  assert.strictEqual(hrefs.filter(([h, t]) => h === 'https://github.com/o/r/issues/5' && t.includes('5')).length, 2, 'row number and dependency link');
+  assert.ok(!hrefs.some(([, t]) => t.includes('some-spec')), 'dependency without url is plain text');
+  assert.ok(!panel.innerHTML.includes(EVIL) && !dom.root.innerHTML.includes(EVIL), 'titles and labels escaped');
+  assert.ok(!dom.root.querySelector('img'), 'no injected element');
+  // filter applies
+  const select = dom.$('select');
+  select.value = 'p2';
+  dom.dispatch(select, 'change');
+  await tick();
+  const filtered = dom.$('[data-panel="issues"]').textContent;
+  assert.ok(filtered.includes('origin is not on GitHub') && !filtered.includes('Waits'), 'only the filtered project');
+  // empty group text: the readable project with no issues of one group
+  select.value = 'all';
+  dom.dispatch(select, 'change');
+  await tick();
+  // a live event reads the issues again while the tab is open
+  await push(overviewData());
+  assert.strictEqual(calls.filter((c) => c === '/api/issues').length, 2, 'event reloads issues');
+  issues.projects[0].issues = [issues.projects[0].issues[1]];
+  await push(overviewData());
+  assert.ok(/no issues|nothing/i.test(dom.$('[data-panel="issues"]').textContent), 'an empty group has its text');
+});
+
+test('AC-7 / EC-10 two overlapping issue reads: an older answer arriving late does not overwrite the newer one', async () => {
+  const r = page();
+  const dom = miniDom();
+  class FakeES { constructor() { this.l = {}; FakeES.last = this; } addEventListener(t, fn) { (this.l[t] = this.l[t] || []).push(fn); } }
+  const answer = (title) => ({ projects: [{ id: 'p1', name: 'Alpha', labels: [], issues: [{ number: 5, title, url: 'https://github.com/o/r/issues/5', labels: [], group: 'now', waitsOn: [] }] }] });
+  const gates = [];
+  const fetchFn = (url) => {
+    if (url !== '/api/issues') return Promise.resolve({ ok: true, status: 200, json: async () => ({}), text: async () => '' });
+    return new Promise((resolve) => gates.push((data) => resolve({ ok: true, status: 200, json: async () => data, text: async () => '' })));
+  };
+  r.startPage({ root: dom.root, fetch: fetchFn, EventSource: FakeES, search: '?token=t' });
+  const push = async (data) => { for (const fn of FakeES.last.l.overview) fn({ data: JSON.stringify(data) }); await tick(); };
+  await push(overviewData());
+  dom.dispatch(dom.$('[data-tab="issues"]'), 'click');
+  await tick();
+  await push(overviewData());
+  assert.strictEqual(gates.length, 2, 'two issue reads are in flight');
+  gates[1](answer('Newer answer'));
+  await tick();
+  gates[0](answer('Older answer'));
+  await tick();
+  const text = dom.$('[data-panel="issues"]').textContent;
+  assert.ok(text.includes('Newer answer'), 'newer data is shown');
+  assert.ok(!text.includes('Older answer'), 'older data did not overwrite it');
+});

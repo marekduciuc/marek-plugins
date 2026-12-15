@@ -120,8 +120,31 @@
     return `${projectHead(p, list.length)}\n${gh}${list.length ? specGrid('specs', SPEC_COLS, list) : '<p class="empty">no specs yet</p>'}`;
   }
 
-  /** The overview page. tab: waiting | specs | queue | timing (default: waiting when something waits, else specs); timing: the /api/timing answer, unset until it is loaded. */
-  function renderOverview(data, filter, tab, timing) {
+  // ---- issues ----
+  const ISSUE_GROUPS = [['now', 'Can be analyzed now'], ['later', 'Later']];
+  const issueNumber = (i) => outLink(i.url, `#${i.number}`, `Open issue #${i.number}`) || `#${esc(i.number)}`;
+  const waitsOn = (d) => (d.url ? outLink(d.url, d.ref, `Open ${d.ref}`) : esc(d.ref));
+  function issueRow(i) {
+    const labels = (i.labels || []).map((l) => `<span class="label">${esc(l)}</span>`).join(' ');
+    const waits = (i.waitsOn || []).length ? ` <span class="dim">waits on ${i.waitsOn.map(waitsOn).join(', ')}</span>` : '';
+    return `<li>${issueNumber(i)} ${esc(i.title)} ${labels}${waits}</li>`;
+  }
+  function projectIssues(p) {
+    if (p.reason) return `<h2>${esc(p.name)}</h2>\n<p class="notice">unavailable: ${esc(p.reason)}</p>`;
+    const groups = ISSUE_GROUPS.map(([group, title]) => {
+      const list = (p.issues || []).filter((i) => i.group === group);
+      return `<h3>${esc(title)} <span class="dim">${list.length}</span></h3>\n${list.length ? `<ul class="issues">\n${list.map(issueRow).join('\n')}\n</ul>` : '<p class="empty">no issues in this group</p>'}`;
+    });
+    return `<h2>${esc(p.name)}</h2>\n${groups.join('\n')}`;
+  }
+  function renderIssues(issues, shown) {
+    if (!issues) return '<p class="empty">loading issues…</p>';
+    const list = shown(issues.projects);
+    return list.length ? list.map(projectIssues).join('\n') : '<p class="empty">no projects</p>';
+  }
+
+  /** The overview page. tab: waiting | specs | issues | queue | timing (default: waiting when something waits, else specs); timing and issues: the /api/timing and /api/issues answers, unset until loaded. */
+  function renderOverview(data, filter, tab, timing, issues) {
     const known = data.projects || [];
     const all = !filter || filter === 'all';
     const shown = (list) => (list || []).filter((p) => all || p.id === filter);
@@ -136,6 +159,7 @@
     const tabs = [
       { id: 'waiting', label: 'Waiting for you', count: waiting.length, alert: waiting.length > 0, html: `<h2 class="sr">Waiting for you</h2>\n${waiting.length ? specGrid('waiting', WAITING_COLS, waiting) : '<p class="empty">nothing waiting for you</p>'}` },
       { id: 'specs', label: 'Specs', count: total('rows'), html: projects.map(projectSpecs).join('\n') },
+      { id: 'issues', label: 'Issues', html: renderIssues(issues, shown) },
       { id: 'queue', label: 'Queue', count: total('queue'), html: queued.length ? queued.map((p) => `${projectHead(p, p.queue.length)}\n${queueGrid(p)}`).join('\n') : '<p class="empty">no approved spec is waiting to start</p>' },
       { id: 'timing', label: 'Timing', html: timing ? renderTiming({ ...timing, projects: shown(timing.projects) }, !all) : '<p class="empty">loading times…</p>' },
     ];
@@ -324,6 +348,7 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
     let data = null;
     let detail = null;
     let timing = null;
+    let issues = null;
     let identity = ''; // the detail's strip as last written
 
     const send = async (url, body) => {
@@ -384,7 +409,7 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       // The tab of the first render stays chosen: a spec that starts waiting later only raises the number on its tab.
       if (!state.tab) state.tab = (data.waiting || []).length ? 'waiting' : 'specs';
       const key = focusKey();
-      root.innerHTML = renderOverview(data, state.filter, state.tab, timing);
+      root.innerHTML = renderOverview(data, state.filter, state.tab, timing, issues);
       const again = key && root.querySelector(key);
       if (again) again.focus({ preventScroll: true });
     };
@@ -392,6 +417,14 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       const { value, error } = await load('/api/timing');
       timing = value || { projects: [{ name: 'Times', reason: error }], total: {} };
       if (state.view === 'overview' && state.tab === 'timing') renderOverviewPage();
+    };
+    let issuesSeq = 0;
+    const loadIssues = async () => {
+      const mine = ++issuesSeq;
+      const { value, error } = await load('/api/issues');
+      if (mine !== issuesSeq) return; // a newer read is in flight or done
+      issues = value || { projects: [{ name: 'Issues', reason: error }] };
+      if (state.view === 'overview' && state.tab === 'issues') renderOverviewPage();
     };
     const showTab = (group, id) => {
       for (const b of root.querySelectorAll(`[role="tab"][data-tab-group="${group}"]`)) {
@@ -404,6 +437,7 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
       if (group !== 'main') return;
       state.tab = id;
       if (id === 'timing') loadTiming();
+      if (id === 'issues') loadIssues();
     };
 
     const updateMergeButtons = () => {
@@ -500,7 +534,7 @@ ${q.recommendation ? `<p class="dim">Recommended: ${prose(q.recommendation)}</p>
     return connect(EventSourceCtor, token, (next) => {
       if (next.data) {
         data = next.data;
-        if (state.view === 'overview') renderOverviewPage(); else updateDetail();
+        if (state.view === 'overview') { renderOverviewPage(); if (state.tab === 'issues') loadIssues(); } else updateDetail();
       } else if (next.banner && !data) root.innerHTML = `<p class="empty">${esc(next.banner)}</p>`;
     });
   }
