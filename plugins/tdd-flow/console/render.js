@@ -134,14 +134,14 @@
   function issueRow(p, i, ui) {
     const key = issueKey(p.id, i.number);
     const labels = (i.labels || []).map((l) => `<span class="label">${esc(l)}</span>`).join(' ');
-    const waits = (i.waitsOn || []).length ? ` <span class="dim">waits on ${i.waitsOn.map(waitsOn).join(', ')}</span>` : '';
+    const waits = (i.waitsOn || []).length ? `<span class="dim">waits on ${i.waitsOn.map(waitsOn).join(', ')}</span>` : '';
     const parked = !!laterLabel(i);
     const target = `data-project="${esc(p.id)}" data-number="${esc(i.number)}"`;
-    const actions = ` <span class="row-actions">${iconButton('later', 'Later', parked ? 'Remove the later label' : 'Park this issue with the later label', `data-issue-later ${target} aria-pressed="${parked}"`)}`
+    const actions = `<span class="row-actions">${iconButton('later', 'Later', parked ? 'Remove the later label' : 'Park this issue with the later label', `data-issue-later ${target} aria-pressed="${parked}"`)}`
       + `${iconButton('copy', 'Copy analyze command', 'Copy the analyze command', `data-issue-copy="/tdd-flow:analyze-requirements ${esc(i.number)}"`)}`
       + `${iconButton('tag', 'Edit labels', 'Edit labels', `data-issue-labels ${target}`)}</span>`;
-    const error = ui.errors && ui.errors[key] ? ` <span class="error" role="alert">${esc(ui.errors[key])}</span>` : '';
-    return `<li>${issueNumber(i)} ${esc(i.title)} ${labels}${waits}${actions}${error}</li>`;
+    const error = ui.errors && ui.errors[key] ? `<span class="error" role="alert">${esc(ui.errors[key])}</span>` : '';
+    return `<li><span class="i-num">${issueNumber(i)}</span> <span class="i-title" title="${esc(i.title)}">${esc(i.title)}</span> <span class="i-labels">${labels}</span> <span class="i-deps">${waits}</span> ${actions}${error}</li>`;
   }
   function projectIssues(ui) {
     return (p) => {
@@ -160,7 +160,9 @@
     const boxes = names.map((n, k) => `<label><input type="checkbox" id="dlg-label-${k}" data-dlg-label="${esc(n)}"${dlg.ticks.has(n) ? ' checked' : ''}> ${esc(n)}</label>`).join('\n');
     return `<div role="dialog" aria-modal="true" aria-labelledby="labels-title">
 <h2 id="labels-title">Labels of #${esc(dlg.number)}</h2>
+<div class="dlg-labels">
 ${boxes}
+</div>
 <span>New label</span> <input type="text" id="dlg-new" aria-label="New label" value="${esc(dlg.name)}">
 ${dlg.error ? `<p class="error" role="alert">${esc(dlg.error)}</p>` : ''}
 <p><button type="button" data-dlg="save"${dlg.saving ? ' disabled' : ''}>Save</button> <button type="button" data-dlg="cancel">Cancel</button></p>
