@@ -2581,6 +2581,18 @@ function dockerCheck() {
   return { name: 'docker', status: 'fail', details: `the tests need Docker, and \`docker info\` ${d.error ? 'timed out' : 'failed'}: the engine is not running`, fix: 'start Docker Desktop, then run the autopilot again' };
 }
 
+/** The `low power mode` check of `autopilot-check`: a warning on macOS while `pmset -g` reports `lowpowermode 1`, else none. */
+function lowPowerCheck() {
+  if ((process.env.TDD_FLOW_PLATFORM || process.platform) !== 'darwin') return null;
+  const r = spawnSync(process.env.TDD_FLOW_PMSET_BIN || 'pmset', ['-g'], { encoding: 'utf8', timeout: 10000 });
+  if (r.status !== 0 || !/^\s*lowpowermode\s+1\s*$/m.test(r.stdout || '')) return null;
+  return {
+    name: 'low power mode', status: 'warn',
+    details: 'macOS Low Power Mode is on, so test suites may take longer (measured on one machine: 345 s on mains, 580 s on battery; cause not proven)',
+    fix: 'turn it off: System Settings > Battery > Low Power Mode > Never (or `sudo pmset -a lowpowermode 0`)',
+  };
+}
+
 /** True while a watched run of this command already runs in this directory (a `plan` call that continues it). */
 function jobRunning(cmd) {
   const cwd = process.cwd();
@@ -2622,6 +2634,9 @@ async function autopilotCheck(inp) {
   const shared = stack ? stack.sharedPaths : [];
   const sharedCheck = sharedPathsCheck(root, shared, stack ? [...stack.sharedPathErrors, ...trackedSharedPaths(shared)] : []);
   if (sharedCheck) checks.push(sharedCheck);
+
+  const lowPower = lowPowerCheck();
+  if (lowPower) checks.push(lowPower);
 
   // Outside state the sessions share: what the tests need, and the shared paths' data.
   const why = [outside && `the tests need ${need}`, shared.length && `worktrees share ${shared.join(', ')}`].filter(Boolean).join(' and ');

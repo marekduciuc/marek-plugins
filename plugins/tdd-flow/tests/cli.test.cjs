@@ -2055,7 +2055,7 @@ function fakeBin(name, body) {
 function autopilotCheck(dir, input, { settings, version = '2.1.200', env = {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-home-'));
   if (settings) { fs.mkdirSync(path.join(home, '.claude')); fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify(settings)); }
-  const r = run(dir, 'autopilot-check', input, { HOME: home, ...fakeGh([]), TDD_FLOW_CLAUDE_BIN: fakeBin('claude', `echo '${version} (Claude Code)'`), ...env });
+  const r = run(dir, 'autopilot-check', input, { HOME: home, ...fakeGh([]), TDD_FLOW_CLAUDE_BIN: fakeBin('claude', `echo '${version} (Claude Code)'`), TDD_FLOW_PLATFORM: 'darwin', TDD_FLOW_PMSET_BIN: fakeBin('pmset', 'echo " lowpowermode 0"'), ...env });
   assert.strictEqual(r.ok, true, r.error);
   return { ...r.result, check: (name) => r.result.checks.find((c) => c.name === name) };
 }
@@ -2133,6 +2133,30 @@ test('autopilot-check: tests that need Docker check the engine and run one spec 
   assert.deepStrictEqual([plain.ok, plain.parallel, plain.check('docker'), plain.check('tests need')], [true, 3, undefined, undefined]);
   const bad = run(dir, 'autopilot-check', { parallel: 0 }, fakeGh([]));
   assert.match(bad.error, /parallel must be a positive whole number/);
+});
+
+test('autopilot-check: AC-10 warns when macOS Low Power Mode is on, calls only pmset -g, and stays silent otherwise', () => {
+  const { dir } = trackedRepo();
+  const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-pmlog-')), 'args');
+  const pmset = (out, code = 0) => fakeBin('pmset', `echo "$@" >> '${log}'\necho '${out}'\nexit ${code}`);
+  const check = (env) => autopilotCheck(dir, { runnable: 1 }, { settings: { permissions: { defaultMode: 'auto' } }, env });
+  const base = check({});
+  const on = check({ TDD_FLOW_PMSET_BIN: pmset(' lowpowermode         1') });
+  const c = on.checks.find((x) => x.status === 'warn' && /low power mode/i.test(`${x.name} ${x.details}`));
+  assert.ok(c, 'a warn check about Low Power Mode');
+  assert.match(c.details, /345 s/);
+  assert.match(c.details, /580 s/);
+  assert.ok(c.fix, 'has a fix');
+  assert.deepStrictEqual([on.ok, on.parallel], [base.ok, base.parallel]);
+  assert.deepStrictEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), ['-g']);
+  const none = (env) => !/low power mode/i.test(JSON.stringify(check(env).checks));
+  assert.ok(none({ TDD_FLOW_PMSET_BIN: pmset(' lowpowermode         0') }));
+  assert.ok(none({ TDD_FLOW_PMSET_BIN: pmset(' sleep 1') }));
+  assert.ok(none({ TDD_FLOW_PMSET_BIN: pmset(' lowpowermode 1', 1) }));
+  assert.ok(none({ TDD_FLOW_PMSET_BIN: '/nonexistent/pmset' }));
+  fs.rmSync(log);
+  assert.ok(none({ TDD_FLOW_PLATFORM: 'linux', TDD_FLOW_PMSET_BIN: pmset(' lowpowermode 1') }));
+  assert.strictEqual(fs.existsSync(log), false, 'pmset not called on other systems');
 });
 
 /** autopilot-check on a tracked repo with the given stack.md extra lines and tracked files ({path: text}), committed. */
