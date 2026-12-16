@@ -7184,3 +7184,71 @@ test('R2-1 EC-2 with the cache off a later baseline runs test command (all) agai
   assert.strictEqual(run(r.dir, 'plan', {}, env).result.baselinePass, true);
   assert.strictEqual(r.runs('all'), 2);
 });
+
+// ---------- plan: Docker check (faster runs, T-4) ----------
+const dockerStack = (marks, extra = '') => `test command (all): \`node -e "require('fs').appendFileSync('${marks}','x')"\`\ntests need: docker (Testcontainers)\ndefault branch: main\n${extra}`;
+const dockerSpy = (code, log) => fakeBin('docker', `echo called >> '${log}'\nexit ${code}`);
+
+test('plan stops when the tests need Docker and the engine is not running (AC-8)', () => {
+  for (const [label, bin, wording] of [
+    ['failing', (log) => dockerSpy(1, log), /the tests need Docker, and `docker info` failed: the engine is not running/],
+    ['not installed', () => path.join(os.tmpdir(), 'tdd-flow-no-such-docker-bin'), /the tests need Docker, and `docker` is not installed/],
+  ]) {
+    const { dir, write } = repo();
+    const marks = path.join(dir, 'ran.txt');
+    const log = path.join(dir, 'docker.log');
+    write('.tdd-flow/stack.md', dockerStack(marks));
+    const r = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: bin(log) });
+    assert.strictEqual(r.ok, false, `${label}: ${JSON.stringify(r.result)}`);
+    assert.match(r.error, wording, label);
+    assert.strictEqual(r.fallback, undefined, label);
+    assert.ok(!fs.existsSync(marks), `${label}: no test command started`);
+  }
+  // Docker not named: docker is never called, and plan goes on.
+  const { dir, write } = repo();
+  const log = path.join(dir, 'docker.log');
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ndefault branch: main\n');
+  const r = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: dockerSpy(1, log) });
+  assert.strictEqual(r.ok, true, r.error);
+  assert.ok(!fs.existsSync(log), 'docker not called');
+});
+
+test('a stopped Docker engine passes the repeat guard on the same run, other failures do not (AC-9)', () => {
+  const { dir, write } = repo();
+  const runInfo = { workflow: 'tdd-implement', args: { feature: '12-csv' } };
+  write('.tdd-flow/stack.md', dockerStack(path.join(dir, 'ran.txt')));
+  const down = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: dockerSpy(1, path.join(dir, 'd.log')) });
+  assert.strictEqual(run(dir, 'run-failed', { ...runInfo, error: down.error }).ok, true);
+  assert.strictEqual(run(dir, 'plan', { baseline: false, _run: runInfo }).repeatBlocked, undefined);
+  assert.strictEqual(run(dir, 'run-failed', { ...runInfo, error: 'context not relayed completely' }).ok, true);
+  assert.strictEqual(run(dir, 'plan', { baseline: false, _run: runInfo }).repeatBlocked, true);
+  const skill = fs.readFileSync(path.join(__dirname, '..', 'skills/implement-spec/SKILL.md'), 'utf8');
+  assert.match(skill, /Not for:[^\n]*(Docker|engine is not running)/);
+});
+
+test('plan does not ask Docker again while it continues a running baseline (EC-8)', () => {
+  const { dir, write } = repo();
+  const log = path.join(dir, 'docker.log');
+  write('.tdd-flow/stack.md', `test command (all): \`node -e "setTimeout(()=>{},4000)"\`\ntests need: docker (Testcontainers)\ndefault branch: main\n`);
+  const first = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: dockerSpy(0, log), TDD_FLOW_CALL_MS: '300' });
+  assert.strictEqual(first.result.running, true, JSON.stringify(first));
+  const again = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: dockerSpy(1, log), TDD_FLOW_CALL_MS: '300' });
+  assert.strictEqual(again.ok, true, again.error);
+  assert.strictEqual(again.result.running, true);
+  const asked = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length : 0;
+  assert.strictEqual(asked, 1, 'docker asked once');
+});
+
+test('plan goes on when the engine is up, and with baseline false does not ask Docker (EC-9)', () => {
+  const { dir, write } = repo();
+  const log = path.join(dir, 'docker.log');
+  write('.tdd-flow/stack.md', dockerStack(path.join(dir, 'ran.txt')));
+  const up = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: dockerSpy(0, log) });
+  assert.strictEqual(up.ok, true, up.error);
+  assert.strictEqual(up.result.baselinePass, true);
+  assert.ok(fs.existsSync(log), 'docker asked when the tests need it');
+  fs.rmSync(log, { force: true });
+  const off = run(dir, 'plan', { baseline: false }, { TDD_FLOW_DOCKER_BIN: dockerSpy(1, log) });
+  assert.strictEqual(off.ok, true, off.error);
+  assert.ok(!fs.existsSync(log), 'docker not called with baseline false');
+});

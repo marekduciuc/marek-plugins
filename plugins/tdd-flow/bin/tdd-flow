@@ -1115,6 +1115,10 @@ async function plan(inp) {
   if (!none(stack.devUrl)) res.devUrl = stack.devUrl;
   // A run with only synthetic refactor tasks ({refactors}) on a finished spec needs the baseline too.
   if (!noTestSuite && inp.baseline !== false && res.approved && (tasks.some((t) => !t.done) || inp.refactors)) {
+    if (DOCKER_RE.test(stack.testsNeed) && !jobRunning(stack.testAll)) {
+      const d = dockerCheck();
+      if (d.status !== 'ok') throw new Error(d.details);
+    }
     const t = await runBaseline(stack);
     res.baselinePass = t.pass;
     res.baselineSummary = t.cached ? `no test command started: the result comes from earlier passes (${t.summary})` : t.summary;
@@ -2569,6 +2573,20 @@ function sharedPathsCheck(root, shared, errors) {
   return { name: 'shared paths', status: 'ok', details: shared.length ? `worktrees share ${shared.join(', ')}` : 'no pinned compose file mounts a repo path' };
 }
 
+/** The `docker` check of `autopilot-check` and `plan`: the engine answers `docker info`, or the tests cannot run. */
+function dockerCheck() {
+  const d = spawnSync(process.env.TDD_FLOW_DOCKER_BIN || 'docker', ['info'], { encoding: 'utf8', stdio: 'ignore', timeout: DOCKER_TIMEOUT_MS });
+  if (d.status === 0) return { name: 'docker', status: 'ok', details: 'running' };
+  if (d.error && d.error.code === 'ENOENT') return { name: 'docker', status: 'fail', details: 'the tests need Docker, and `docker` is not installed', fix: 'install Docker Desktop (or another Docker engine)' };
+  return { name: 'docker', status: 'fail', details: `the tests need Docker, and \`docker info\` ${d.error ? 'timed out' : 'failed'}: the engine is not running`, fix: 'start Docker Desktop, then run the autopilot again' };
+}
+
+/** True while a watched run of this command already runs in this directory (a `plan` call that continues it). */
+function jobRunning(cmd) {
+  const cwd = process.cwd();
+  return jobFiles(jobsDir()).some((f) => { const j = readJSON(f); return j && j.cmd === cmd && j.cwd === cwd && j.status === 'running' && !isInterrupted(j); });
+}
+
 async function autopilotCheck(inp) {
   const root = mainRoot();
   const base = baseBranch();
@@ -2592,10 +2610,7 @@ async function autopilotCheck(inp) {
     });
   }
   if (DOCKER_RE.test(need)) {
-    const d = spawnSync(process.env.TDD_FLOW_DOCKER_BIN || 'docker', ['info'], { encoding: 'utf8', stdio: 'ignore', timeout: DOCKER_TIMEOUT_MS });
-    if (d.status === 0) checks.push({ name: 'docker', status: 'ok', details: 'running' });
-    else if (d.error && d.error.code === 'ENOENT') checks.push({ name: 'docker', status: 'fail', details: 'the tests need Docker, and `docker` is not installed', fix: 'install Docker Desktop (or another Docker engine)' });
-    else checks.push({ name: 'docker', status: 'fail', details: `the tests need Docker, and \`docker info\` ${d.error ? 'timed out' : 'failed'}: the engine is not running`, fix: 'start Docker Desktop, then run the autopilot again' });
+    checks.push(dockerCheck());
   }
 
   checks.push(permissionsCheck(root, base));
@@ -4961,6 +4976,7 @@ function afterMerge(slug, pr, waitingOnThis, root) {
 // fingerprint is the same: the run would fail the same way (session 7fc62725 ran a failed recheck again unchanged).
 // A change to the tree or the plugin lets it start; {retryReason: "<the cause found>"} in the args lets it start once
 // for a one-off cause (network, rate limit). Records live in <git common dir>/tdd-flow/failures/.
+const DOCKER_STOP = /^the tests need Docker, and `docker/;
 const RUN_ARGS_IGNORED = ['retryReason'];
 function runKey(workflow, args) {
   let a = args;
@@ -4984,6 +5000,8 @@ function repeatCheck(run) {
   const f = failureFile(runKey(run.workflow, run.args));
   const rec = readJSON(f);
   if (!rec || rec.fingerprint !== runFingerprint()) return null;
+  // A stopped Docker engine is the user's to start; the files stay the same, so the rerun is not the same failure.
+  if (DOCKER_STOP.test(rec.error)) return null;
   const a = run.args && typeof run.args === 'object' ? run.args : null;
   if (a && typeof a.retryReason === 'string' && a.retryReason.trim()) { fs.rmSync(f, { force: true }); return null; }
   return `tdd-flow: ${run.workflow} failed with these args on ${rec.at}, and nothing has changed since (same plugin ${rec.version || 'version'}, same HEAD, same uncommitted changes). ` +
