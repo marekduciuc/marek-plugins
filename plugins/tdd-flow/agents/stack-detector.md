@@ -41,6 +41,7 @@ test framework:
 test command (all):
 test command (single file / filter):
 test area (<path prefix>):  (optional, one line per part of a monorepo whose suite runs on its own, e.g. `test area (apps/web/): \`(cd apps/web && npm run lint && npm test)\``; together they cover `test command (all)`. A branch that changes only files under some areas (plus Markdown and .tdd-flow/) runs just those areas' suites per task, and the push-gate runs just the areas the pushed diff touches (docs, .gitignore and .github/ need none); a change outside every area runs `test command (all)`)
+test area inputs (<path prefix>):  (optional, one line per `test area`, paths in backticks: files outside that area, or in another area, that its tests read, e.g. test area inputs (apps/web/): `packages/schema/`, `openapi.yaml` (a path ending in / is a directory). Declare every file one area's tests read from another; a change there reruns that area. Without it only files under the area, and files outside every area, count)
 test command (e2e):  (end-to-end suite that is slower than the rest and not part of `test command (all)`, e.g. `npx playwright test`, or `none`)
 e2e isolated:       (yes | no) yes: the e2e suite starts its own database, backend and web on free ports, so several worktrees run it at once; no: tdd-flow runs one worktree's e2e suite at a time
 build command:
