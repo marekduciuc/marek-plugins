@@ -61,8 +61,13 @@ function repo() {
   return { dir, g, read: (p) => fs.readFileSync(path.join(dir, p), 'utf8'), write: (p, s) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), s); } };
 }
 
+/** A PATH directory with a no-op `caffeinate`, so an e2e job never starts the host's (which would wake the display). */
+const NOOP_CAFFEINATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-noop-caff-'));
+fs.writeFileSync(path.join(NOOP_CAFFEINATE_DIR, 'caffeinate'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
 function run(dir, cmd, input, env) {
-  const r = spawnSync(process.execPath, [CLI, cmd], { cwd: dir, input: JSON.stringify(input || {}), encoding: 'utf8', env: { ...process.env, ...env } });
+  const base = { ...process.env, PATH: `${NOOP_CAFFEINATE_DIR}${path.delimiter}${process.env.PATH}` };
+  const r = spawnSync(process.execPath, [CLI, cmd], { cwd: dir, input: JSON.stringify(input || {}), encoding: 'utf8', env: { ...base, ...env } });
   return JSON.parse(r.stdout.trim());
 }
 
@@ -7275,4 +7280,74 @@ test('plan goes on when the engine is up, and with baseline false does not ask D
   const off = run(dir, 'plan', { baseline: false }, { TDD_FLOW_DOCKER_BIN: dockerSpy(1, log) });
   assert.strictEqual(off.ok, true, off.error);
   assert.ok(!fs.existsSync(log), 'docker not called with baseline false');
+});
+
+/** A PATH directory with a fake `caffeinate` that records its arguments (and, when `linger`, its pid, then ignores -w and runs on). */
+function fakeCaffeinate(linger) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'tdd-flow-caff-'));
+  const rec = path.join(bin, 'args.txt');
+  const pidFile = path.join(bin, 'pid.txt');
+  fs.writeFileSync(path.join(bin, 'caffeinate'),
+    `#!/bin/sh\necho "$@" >> '${rec}'\n` + (linger ? `echo $$ > '${pidFile}'\nexec sleep 60\n` : 'exit 0\n'), { mode: 0o755 });
+  return { bin, rec, pidFile, env: { PATH: `${bin}${path.delimiter}${process.env.PATH}` } };
+}
+const darwin = { skip: process.platform !== 'darwin' && 'macOS only' };
+
+// AC-11
+test('an e2e job starts caffeinate once with -d -u -w <job shell pid>, and no other job does', darwin, () => {
+  const { dir, write } = repo();
+  const caff = fakeCaffeinate(false);
+  const pidOut = path.join(dir, 'shell-pid.txt');
+  write('.tdd-flow/stack.md', `test command (all): \`node -e 0\`\ntest command (e2e): \`echo $$ > '${pidOut}'\`\ne2e isolated: yes\ndefault branch: main\n`);
+  const r = run(dir, 'suite', { e2e: true }, caff.env).result;
+  assert.strictEqual(r.pass, true);
+  const pid = fs.readFileSync(pidOut, 'utf8').trim();
+  assert.deepStrictEqual(fs.readFileSync(caff.rec, 'utf8').trim().split('\n'), [`-d -u -w ${pid}`]);
+  // `tdd-flow test -- <e2e command>` does the same.
+  fs.rmSync(caff.rec, { force: true });
+  const cli = spawnSync(process.execPath, [CLI, 'test', '--', `echo $$ > '${pidOut}'`], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...caff.env, TDD_FLOW_TEST_CACHE: 'off' } });
+  assert.strictEqual(cli.status, 0);
+  const pid2 = fs.readFileSync(pidOut, 'utf8').trim();
+  assert.deepStrictEqual(fs.readFileSync(caff.rec, 'utf8').trim().split('\n'), [`-d -u -w ${pid2}`]);
+  // Not for the unit suite or another command.
+  fs.rmSync(caff.rec, { force: true });
+  assert.strictEqual(run(dir, 'suite', {}, caff.env).result.pass, true);
+  spawnSync(process.execPath, [CLI, 'test', '--', 'node -e 0'], { cwd: dir, encoding: 'utf8', env: { ...process.env, ...caff.env, TDD_FLOW_TEST_CACHE: 'off' } });
+  assert.ok(!fs.existsSync(caff.rec), 'caffeinate not started for a non-e2e job');
+});
+
+// AC-12
+test('the keep-awake process ends with the e2e job even when it ignores -w, and a silent job is still killed as hung', darwin, async () => {
+  const { dir, write } = repo();
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const gone = async (pid) => { for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 100)); return !alive(pid); };
+  for (const [cmd, extra] of [['node -e 0', {}], ['node -e "process.exit(3)"', {}], ['sleep 30', { TDD_FLOW_TEST_IDLE_MS: '1500', TDD_FLOW_CALL_MS: '20000' }]]) {
+    const caff = fakeCaffeinate(true);
+    write('.tdd-flow/stack.md', `test command (all): \`node -e 0\`\ntest command (e2e): \`${cmd}\`\ne2e isolated: yes\ndefault branch: main\n`);
+    const r = run(dir, 'suite', { e2e: true }, { ...caff.env, ...extra }).result;
+    assert.strictEqual(r.pass, cmd === 'node -e 0', `${cmd}: ${JSON.stringify(r)}`);
+    const pid = Number(fs.readFileSync(caff.pidFile, 'utf8').trim());
+    assert.ok(await gone(pid), `${cmd}: the keep-awake process ${pid} is gone`);
+    try { process.kill(pid); } catch { /* already gone */ }
+  }
+});
+
+// AC-12 (stopped because the files changed)
+test('a second suite call with changed files stops the running e2e job and its keep-awake process, even one that ignores -w', darwin, async () => {
+  const { dir, write } = repo();
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const caff = fakeCaffeinate(true);
+  write('.tdd-flow/stack.md', 'test command (all): `node -e 0`\ntest command (e2e): `sleep 30`\ne2e isolated: yes\ndefault branch: main\n');
+  const first = run(dir, 'suite', { e2e: true }, { ...caff.env, TDD_FLOW_CALL_MS: '500' }).result;
+  assert.strictEqual(first.running, true, JSON.stringify(first));
+  const pid = Number(fs.readFileSync(caff.pidFile, 'utf8').trim());
+  assert.ok(alive(pid), 'the keep-awake process runs with the job');
+  try {
+    write('changed.txt', 'edited\n');
+    run(dir, 'suite', { e2e: true }, { ...caff.env, TDD_FLOW_CALL_MS: '500' });
+    for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(!alive(pid), `the keep-awake process ${pid} is gone after the job was stopped`);
+  } finally {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  }
 });

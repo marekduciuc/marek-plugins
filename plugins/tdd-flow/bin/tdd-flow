@@ -667,6 +667,8 @@ function groupCpuS(pgid) {
   return Math.round(total * 100) / 100;
 }
 
+const AWAKE_GRACE_MS = 1500;
+
 /** `tdd-flow __watch <job file>`: runs the job's command, records its result, kills it when it hangs. */
 function runWatcher(file) {
   const job = readJSON(file);
@@ -685,6 +687,15 @@ function runWatcher(file) {
     const env = job.e2e ? { ...process.env, PLAYWRIGHT_HTML_OPEN: 'never' } : { ...process.env, CI: 'true' };
     const child = spawn('/bin/sh', ['-c', job.cmd], { cwd: job.cwd, env, detached: true, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
+    // An e2e job keeps the display awake (macOS): caffeinate is bound to the job's shell with -w, and killed with the job
+    // in case it ignores that. Without caffeinate, or on another system, the job runs as it does anyway.
+    let awake = null, awakeAt = 0;
+    if (job.e2e && process.platform === 'darwin' && child.pid) {
+      awake = spawn('caffeinate', ['-d', '-u', '-w', String(child.pid)], { detached: true, stdio: 'ignore' });
+      awake.on('error', () => { awake = null; });
+      awake.unref();
+      awake.on('spawn', () => { awakeAt = Date.now(); if (!done) save({ awakePid: awake.pid }); });
+    }
     let done = false;
     let logBytes = 0, cpuS = null, outputAt = job.startedAt, cpuAt = job.startedAt, sampledAt = job.startedAt, pausedMs = 0;
     // Ends the job once; the group is killed in every case, so nothing the command left in the background survives.
@@ -693,8 +704,23 @@ function runWatcher(file) {
       done = true;
       clearInterval(timer);
       killGroup(child.pid);
-      save({ ...fields, endedAt: Date.now() });
-      resolve(0);
+      // A job that ends in milliseconds would take caffeinate down before it started: the result waits until it had its time.
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (awake && awake.pid) { try { process.kill(awake.pid); } catch { /* gone */ } }
+        save({ ...fields, endedAt: Date.now() });
+        resolve(0);
+      };
+      const wait = () => {
+        if (!awakeAt) return void awake.once('spawn', wait);
+        // The caffeinate binary is running as soon as it has started; anything else (a wrapper script) is given its time.
+        const ps = spawnSync('ps', ['-o', 'comm=', '-p', String(awake.pid)], { encoding: 'utf8' }).stdout.trim();
+        const running = !ps || path.basename(ps) === 'caffeinate';
+        if (running || Date.now() - awakeAt >= AWAKE_GRACE_MS) finish(); else setTimeout(wait, 10);
+      };
+      if (awake) { awake.once('error', finish); wait(); } else finish();
     };
     child.on('error', (e) => { fs.appendFileSync(log, `${e.message}\n`); end({ status: 'failed', code: 127 }); });
     child.on('exit', (code, signal) => {
@@ -778,12 +804,17 @@ function attachableJob(dir, cmd, cwd, tree) {
 }
 
 /** Removes old finished job files, and stops the running jobs of this command and directory (they test an old tree). */
+/** Ends the keep-awake process of a job that is stopped from outside (it may ignore -w). */
+function killAwake(job) {
+  if (job.awakePid) { try { process.kill(job.awakePid); } catch { /* gone */ } }
+}
+
 function tidyJobs(dir, cmd, cwd) {
   for (const f of jobFiles(dir)) {
     const job = readJSON(f);
     if (!job) continue;
     if (job.cmd === cmd && job.cwd === cwd && job.status === 'running') {
-      if (!isInterrupted(job)) { try { process.kill(job.watcher, 'SIGKILL'); } catch { /* gone */ } killGroup(job.pid); }
+      if (!isInterrupted(job)) { try { process.kill(job.watcher, 'SIGKILL'); } catch { /* gone */ } killGroup(job.pid); killAwake(job); }
       removeJob(f);
     } else if (job.status !== 'running' || isInterrupted(job)) {
       if (Date.now() - (job.at || job.startedAt) > JOB_FILES_KEEP_MS) removeJob(f);
@@ -822,6 +853,7 @@ async function watchJob(cmd, tree, treeNow) {
     if (job && isInterrupted(job)) {
       // The group is ours while it has members (a pgid is not reused before that), so the kill hits only leftovers.
       killGroup(job.pid);
+      killAwake(job);
       const r = { code: null, out: out(), timedOut: false, interrupted: true, tree: job.tree };
       removeJob(file);
       return r;
