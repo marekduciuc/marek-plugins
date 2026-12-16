@@ -416,7 +416,15 @@ function areaPasses() {
   if (!tree) return null;
   const file = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-area-passes'));
   const prefix = gitOut('rev-parse', '--show-prefix');
-  const keyOf = (a) => crypto.createHash('sha256').update([a.command, prefix, a.prefix, ...[a.prefix, ...a.inputs].map((p) => {
+  // Files outside every area (and not neutral) are an input of every area: one ls-tree of the tree gives them all.
+  const areas = testAreas();
+  const ls = spawnSync('git', ['ls-tree', '-r', '-z', tree], { cwd: top, encoding: 'utf8', maxBuffer: 1 << 28 });
+  if (ls.status !== 0) return null;
+  const outside = crypto.createHash('sha256').update(ls.stdout.split('\0').filter((e) => {
+    const f = e.slice(e.indexOf('\t') + 1);
+    return e && !SUITE_NEUTRAL(f, areas) && !areas.some((a) => inArea(a, f));
+  }).join('\0')).digest('hex');
+  const keyOf = (a) => crypto.createHash('sha256').update([a.command, prefix, a.prefix, outside, ...[a.prefix, ...a.inputs].map((p) => {
     const r = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${tree}:${p.replace(/\/+$/, '')}`], { cwd: top, encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : '-';
   })].join('\0')).digest('hex');
@@ -429,6 +437,12 @@ function saveAreaPasses(ap, keys) {
 }
 
 const joinCommands = (list) => (list.length === 1 ? list[0].command : list.map((a) => `(${a.command})`).join(' && '));
+
+/** What a pass of `test command (all)` records: a pass of every test area, on the inputs from before the run. */
+function fullSuiteRecord(areas) {
+  const ap = areaPasses();
+  return ap ? { ap, keys: areas.map((a) => ap.keyOf(a)), areas } : null;
+}
 
 /**
  * The suite for what this branch changes: `test command (all)`, or, when stack.md lists `test area` lines and every
@@ -445,21 +459,22 @@ function suiteCommand(stack) {
   const all = stack && !none(stack.testAll) ? stack.testAll : '';
   const areas = testAreas();
   if (!all || !areas.length) return { command: all, areas: [], reason: areas.length ? 'no test command (all)' : 'no test areas in stack.md' };
+  const full = (reason) => ({ command: all, areas: [], reason, record: fullSuiteRecord(areas) });
   const base = baseBranch();
   const mb = branchMergeBase(base);
-  if (!mb) return { command: all, areas: [], reason: `no merge base with ${base}` };
+  if (!mb) return full(`no merge base with ${base}`);
   const diff = git('diff', '--name-only', '--no-renames', '-z', mb);
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
-  if (diff.code !== 0 || untracked.code !== 0) return { command: all, areas: [], reason: 'git diff failed' };
+  if (diff.code !== 0 || untracked.code !== 0) return full('git diff failed');
   const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f, areas));
   const outside = files.find((f) => !areas.some((a) => inArea(a, f)));
-  if (outside) return { command: all, areas: [], reason: `${outside} is outside every test area` };
+  if (outside) return full(`${outside} is outside every test area`);
   const hit = areas.filter((a) => files.some((f) => inArea(a, f)));
-  if (!hit.length) return { command: all, areas: [], reason: 'no test area changed' };
+  if (!hit.length) return full('no test area changed');
   const ap = areaPasses();
   const keys = ap ? hit.map((a) => ap.keyOf(a)) : [];
   const need = ap ? hit.filter((a, i) => !ap.keys.has(keys[i])) : hit;
-  if (need.length === areas.length) return { command: all, areas: [], reason: 'every test area needs a run' };
+  if (need.length === areas.length) return full('every test area needs a run');
   const cachedAreas = hit.filter((a) => !need.includes(a)).map((a) => a.prefix);
   const scope = hit.map((a) => a.prefix);
   const record = ap && need.length ? { ap, keys: need.map((a) => ap.keyOf(a)), areas: need } : null;
@@ -496,7 +511,7 @@ async function runScoped(scoped) {
   for (const [i, a] of need.entries()) {
     if (passed.includes(a.command)) continue;
     t = await runTestsTwice(a.command);
-      if (t.running || !t.pass) break;
+    if (t.running || !t.pass) break;
     recordAreaPasses({ record: scoped.record && { ap: scoped.record.ap, keys: [scoped.record.keys[i]], areas: [a] } });
     passed = [...passed, a.command];
     if (top) { try { writeJSON(chainFile, { tree: worktreeHash(top), passed }); } catch { /* optional */ } }
@@ -522,8 +537,12 @@ async function runBaseline(stack) {
     const scoped = suiteCommand(stack);
     if (scoped.areas.length && areaPasses()) return runScoped(scoped);
   }
+  const record = fullSuiteRecord(testAreas());
   const t = await runTests(stack.testAll);
-  if (!t.running && t.pass) { try { fs.writeFileSync(mark, state); } catch { /* optional */ } }
+  if (!t.running && t.pass) {
+    try { fs.writeFileSync(mark, state); } catch { /* optional */ }
+    recordAreaPasses({ record });
+  }
   return t;
 }
 
@@ -803,12 +822,12 @@ function attachableJob(dir, cmd, cwd, tree) {
   return null;
 }
 
-/** Removes old finished job files, and stops the running jobs of this command and directory (they test an old tree). */
 /** Ends the keep-awake process of a job that is stopped from outside (it may ignore -w). */
 function killAwake(job) {
   if (job.awakePid) { try { process.kill(job.awakePid); } catch { /* gone */ } }
 }
 
+/** Removes old finished job files, and stops the running jobs of this command and directory (they test an old tree). */
 function tidyJobs(dir, cmd, cwd) {
   for (const f of jobFiles(dir)) {
     const job = readJSON(f);
@@ -1045,10 +1064,10 @@ function setDepends(inp) {
 // `ui` must lead the marker or the Kind cell: "tdd (no ui)" and "build" are not ui tasks.
 const kindOf = (s) => (/refactor/i.test(s) ? 'refactor' : /setup/i.test(s) ? 'setup' : /^\W*ui\b/i.test(s) ? 'ui' : 'tdd');
 
-/** "| T-1 | title | tdd | AC-1, AC-2 | notes |" rows of the spec's task table: {id: {kind, refs}}. */
 const TASK_ID_CELL = /^T-\d+[a-z]?$/;
 const TASK_ID_FORM = 'T-<number> or T-<number><lower-case letter>, e.g. T-4 or T-4b';
 
+/** "| T-1 | title | tdd | AC-1, AC-2 | notes |" rows of the spec's task table: {id: {kind, refs}}. */
 function parseTaskTable(spec) {
   const rows = {};
   let cols = null;
@@ -5387,6 +5406,7 @@ async function main(argv) {
     let scoped = null;
     const shq = (a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
     const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : (scoped = suiteCommand(stack)).command;
+    if (!scoped && stack && !none(stack.testAll) && command === stack.testAll) scoped = { record: fullSuiteRecord(testAreas()) };
     if (!command) { process.stdout.write('tdd-flow test: no test command (pass one after --, or set "test command (all)" in .tdd-flow/stack.md)\n'); return 2; }
     // A command the agent gives runs where the agent is; the stack.md command runs at the root.
     if (given.length) process.chdir(callerDir);

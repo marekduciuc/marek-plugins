@@ -7509,3 +7509,51 @@ test('AC-17 the review prompt lists each handed-over test the test-writer change
   assert.ok(!keptReview.includes(OLD.testName) && !keptReview.includes(OLD.reason), 'an unchanged test is not listed');
   assert.doesNotMatch(keptReview, /criterion contradicts the old assertion/i);
 });
+
+// ---------- review fixes (F-1, F-2) ----------
+test('F-1 AC-5 a pass of test command (all) is recorded for the areas: after it only the area whose files changed runs', () => {
+  const r = passRepo();
+  const all = r.cmd('all');
+  r.write('.tdd-flow/stack.md', `test command (all): \`${all}\`\n- test area (a/): \`${r.cmd('a')}\`\n- test area (b/): \`${r.cmd('b')}\`\ndefault branch: main\n`);
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  const first = r.suite();
+  assert.deepStrictEqual([first.pass, first.command, r.runs('all')], [true, all, 1]);
+  r.write('b/y.ts', 'y3\n');
+  const res = r.suite();
+  assert.deepStrictEqual([res.pass, res.command, res.cachedAreas, r.runs('all'), r.runs('a'), r.runs('b')], [true, r.cmd('b'), ['a/'], 1, 0, 1]);
+});
+
+test('F-2 AC-2 a file outside every area is an input of all areas: merging a change of it from main needs a new run of the areas', () => {
+  const r = passRepo({ withC: true });
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  assert.strictEqual(r.suite().pass, true);
+  assert.deepStrictEqual([r.runs('a'), r.runs('b')], [1, 1]);
+  r.g('add', 'a', 'b');
+  r.g('commit', '-qm', 'branch work');
+  r.g('switch', '-q', 'main');
+  r.write('root.json', '{"v":1}\n');
+  r.g('add', 'root.json');
+  r.g('commit', '-qm', 'root file');
+  r.g('switch', '-q', 'feature/x');
+  r.g('merge', '-q', '--no-edit', 'main');
+  const res = r.suite();
+  assert.strictEqual(res.pass, true);
+  assert.deepStrictEqual([res.cached, r.runs('a'), r.runs('b'), r.runs('c')], [false, 2, 2, 0]);
+});
+
+test('F-3 each JSDoc stands directly above its own function, and the break in runScoped is indented like its loop body', () => {
+  const lines = fs.readFileSync(path.join(__dirname, '..', 'bin', 'tdd-flow'), 'utf8').split('\n');
+  const docAbove = (name) => {
+    const i = lines.findIndex((l) => l.startsWith(`function ${name}(`) || l.startsWith(`async function ${name}(`));
+    assert.ok(i > 0, `${name} found`);
+    return lines[i - 1];
+  };
+  assert.match(docAbove('parseTaskTable'), /^\/\*\*.*task table/, 'parseTaskTable has its JSDoc directly above');
+  assert.match(docAbove('tidyJobs'), /^\/\*\*.*old finished job files/, 'tidyJobs has its JSDoc directly above');
+  assert.match(docAbove('killAwake'), /^\/\*\*.*keep-awake/, 'killAwake has its JSDoc directly above');
+  const b = lines.findIndex((l) => l.includes('if (t.running || !t.pass) break;'));
+  assert.ok(b > 0);
+  assert.strictEqual(lines[b].match(/^ */)[0].length, lines[b - 1].match(/^ */)[0].length, 'break is indented like the statement before it');
+});
