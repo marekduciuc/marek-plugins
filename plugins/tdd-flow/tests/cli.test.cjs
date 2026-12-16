@@ -7086,3 +7086,101 @@ test('R1-2 with the cache off and three areas of which two changed, a slow last 
   assert.ok(calls.length > 1, 'the chain spans several calls');
   assert.deepStrictEqual([calls[calls.length - 1].pass, r.runs('a'), r.runs('b'), r.runs('c')], [true, 1, 0, 1]);
 });
+
+/** passRepo whose `test command (all)` is a counted command too (runs('all')), with areas a/, b/ and an untouched c/. */
+function baselineRepo() {
+  const r = passRepo({ withC: true });
+  const all = r.cmd('all');
+  r.stackWith = (a = r.cmd('a')) => r.write('.tdd-flow/stack.md', `test command (all): \`${all}\`\n- test area (a/): \`${a}\`\n- test area (b/): \`${r.cmd('b')}\`\n- test area (c/): \`${r.cmd('c')}\`\ndefault branch: main\n`);
+  r.stackWith();
+  r.plan = () => run(r.dir, 'plan', {}).result;
+  r.counts = () => [r.runs('all'), r.runs('a'), r.runs('b'), r.runs('c')];
+  return r;
+}
+
+test('AC-6 the first baseline runs test command (all) although every area has a pass; a restart or a base that moved on does not run it again', () => {
+  const r = baselineRepo();
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  assert.strictEqual(r.suite().pass, true);
+  assert.deepStrictEqual(r.counts(), [0, 1, 1, 0]);
+  const first = r.plan();
+  assert.deepStrictEqual([first.baselinePass, r.counts()], [true, [1, 1, 1, 0]]);
+  // Must not: a new process (run() starts one per call) or a moved base branch runs the full suite again.
+  r.g('add', '-A');
+  r.g('commit', '-qm', 'task');
+  r.g('switch', '-q', 'main');
+  r.write('other.txt', 'o\n');
+  r.g('add', 'other.txt');
+  r.g('commit', '-qm', 'main moved');
+  r.g('switch', '-q', 'feature/x');
+  const again = r.plan();
+  assert.deepStrictEqual([again.baselinePass, r.counts()], [true, [1, 1, 1, 0]]);
+});
+
+test('AC-6 a changed test command (all) runs the full suite again at the next baseline', () => {
+  const r = baselineRepo();
+  r.write('a/x.ts', 'x2\n');
+  assert.strictEqual(r.suite().pass, true);
+  assert.strictEqual(r.plan().baselinePass, true);
+  assert.deepStrictEqual(r.counts(), [1, 1, 0, 0]);
+  const stack = fs.readFileSync(path.join(r.dir, '.tdd-flow/stack.md'), 'utf8');
+  r.write('.tdd-flow/stack.md', stack.replace(/test command \(all\): `([^`]*)`/, 'test command (all): `$1 && node -e 0`'));
+  assert.strictEqual(r.plan().baselinePass, true);
+  assert.strictEqual(r.runs('all'), 2);
+});
+
+test('R1-1 AC-6 a base branch merged into the branch makes the next baseline run test command (all) again', () => {
+  const r = baselineRepo();
+  r.write('a/x.ts', 'x2\n');
+  assert.strictEqual(r.suite().pass, true);
+  assert.strictEqual(r.plan().baselinePass, true);
+  assert.strictEqual(r.runs('all'), 1);
+  r.g('add', '-A');
+  r.g('commit', '-qm', 'task');
+  r.g('switch', '-q', 'main');
+  r.write('other.txt', 'o\n');
+  r.g('add', 'other.txt');
+  r.g('commit', '-qm', 'main moved');
+  r.g('switch', '-q', 'feature/x');
+  r.g('merge', '-q', '--no-edit', 'main');
+  assert.strictEqual(r.plan().baselinePass, true);
+  assert.strictEqual(r.runs('all'), 2);
+});
+
+test('AC-7 a later baseline starts no test command when only passed areas changed; a changed area runs alone, its failure fails the baseline', () => {
+  const r = baselineRepo();
+  r.write('a/x.ts', 'x2\n');
+  r.write('b/y.ts', 'y2\n');
+  r.suite();
+  assert.strictEqual(r.plan().baselinePass, true);
+  assert.strictEqual(r.runs('all'), 1);
+  // A task that changed only b/: its gate passed, it was committed.
+  r.write('b/y.ts', 'y3\n');
+  assert.strictEqual(r.suite().pass, true);
+  r.g('add', '-A');
+  r.g('commit', '-qm', 'T-1');
+  const next = r.plan();
+  assert.deepStrictEqual([next.baselinePass, r.counts()], [true, [1, 1, 2, 0]]);
+  assert.match(next.baselineSummary, /earlier pass/i);
+  // One area changed since its last pass: only that area runs.
+  r.write('a/x.ts', 'x3\n');
+  const one = r.plan();
+  assert.deepStrictEqual([one.baselinePass, r.counts()], [true, [1, 2, 2, 0]]);
+  // Its failure fails the baseline, with its output.
+  r.stackWith(`node -e "console.log('area a broke');process.exit(1)"`);
+  const red = r.plan();
+  assert.strictEqual(red.baselinePass, false);
+  assert.match(red.baselineSummary, /area a broke/);
+  assert.deepStrictEqual(r.counts().filter((_, i) => i !== 1), [1, 2, 0]);
+});
+
+test('R2-1 EC-2 with the cache off a later baseline runs test command (all) again, not only the changed areas', () => {
+  const r = baselineRepo();
+  const env = { TDD_FLOW_TEST_CACHE: 'off' };
+  r.write('a/x.ts', 'x2\n');
+  assert.strictEqual(run(r.dir, 'plan', {}, env).result.baselinePass, true);
+  assert.strictEqual(r.runs('all'), 1);
+  assert.strictEqual(run(r.dir, 'plan', {}, env).result.baselinePass, true);
+  assert.strictEqual(r.runs('all'), 2);
+});

@@ -446,8 +446,7 @@ function suiteCommand(stack) {
   const areas = testAreas();
   if (!all || !areas.length) return { command: all, areas: [], reason: areas.length ? 'no test command (all)' : 'no test areas in stack.md' };
   const base = baseBranch();
-  const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
-  const mb = ref ? gitOut('merge-base', 'HEAD', ref) : '';
+  const mb = branchMergeBase(base);
   if (!mb) return { command: all, areas: [], reason: `no merge base with ${base}` };
   const diff = git('diff', '--name-only', '--no-renames', '-z', mb);
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
@@ -505,6 +504,33 @@ async function runScoped(scoped) {
   if (!(t && t.running)) { try { fs.rmSync(chainFile, { force: true }); } catch { /* optional */ } }
   if (!t) t = { command: scoped.command, pass: true, exitCode: 0, timedOut: false, summary: `passed earlier in this run: ${scoped.areas.join(', ')}` };
   return { ...t, command: scoped.command };
+}
+
+/**
+ * The baseline of `plan`: `test command (all)` at the first one (a pass is marked in the git dir), afterwards only the
+ * test areas without a pass on their current inputs (none: no command starts).
+ */
+async function runBaseline(stack) {
+  const mark = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-baseline-pass'));
+  // The mark holds the merge base with the base branch and the command: a base merged into the branch or a changed
+  // `test command (all)` makes the next baseline a first one again.
+  const mergeBase = branchMergeBase(baseBranch());
+  const state = JSON.stringify({ mergeBase, all: crypto.createHash('sha256').update(String(stack.testAll)).digest('hex') });
+  let marked = false;
+  try { marked = fs.readFileSync(mark, 'utf8') === state; } catch { /* no mark */ }
+  if (marked) {
+    const scoped = suiteCommand(stack);
+    if (scoped.areas.length && areaPasses()) return runScoped(scoped);
+  }
+  const t = await runTests(stack.testAll);
+  if (!t.running && t.pass) { try { fs.writeFileSync(mark, state); } catch { /* optional */ } }
+  return t;
+}
+
+/** Merge base of HEAD with the base branch; origin's copy first, because the local one is often behind. '' = none. */
+function branchMergeBase(base) {
+  const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
+  return ref ? gitOut('merge-base', 'HEAD', ref) : '';
 }
 
 function baseBranch() {
@@ -1089,9 +1115,9 @@ async function plan(inp) {
   if (!none(stack.devUrl)) res.devUrl = stack.devUrl;
   // A run with only synthetic refactor tasks ({refactors}) on a finished spec needs the baseline too.
   if (!noTestSuite && inp.baseline !== false && res.approved && (tasks.some((t) => !t.done) || inp.refactors)) {
-    const t = await runTests(stack.testAll);
+    const t = await runBaseline(stack);
     res.baselinePass = t.pass;
-    res.baselineSummary = t.summary;
+    res.baselineSummary = t.cached ? `no test command started: the result comes from earlier passes (${t.summary})` : t.summary;
     // Still running after one call: the identical call continues the same baseline run.
     if (t.running) Object.assign(res, { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS });
   }
