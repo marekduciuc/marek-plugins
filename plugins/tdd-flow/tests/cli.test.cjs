@@ -7351,3 +7351,51 @@ test('a second suite call with changed files stops the running e2e job and its k
     try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
   }
 });
+
+// ---------- task ids with a letter (faster runs, T-7) ----------
+test('AC-13 task ids with a letter are their own ids; unreadable and repeated ids end plan before Docker and the baseline', () => {
+  const lettered = '- [ ] T-4 Build (AC-1)\n- [ ] T-4b Extend\n';
+  const table = '| T-4 | Build | tdd | AC-1 | |\n| T-4b | Extend | setup | AC-2 | |\n';
+  const specWith = (rows) => SPEC.replace(/\| T-1 \|[\s\S]*$/, rows);
+  const { dir, g, read, write } = trackedRepo();
+  g('switch', '-q', '-c', 'feature/12-csv');
+  const tasks = '.tdd-flow/features/12-csv/tasks.md';
+  const spec = '.tdd-flow/features/12-csv/spec.md';
+  write(tasks, lettered);
+  write(spec, specWith(table));
+  const p = run(dir, 'plan', { baseline: false });
+  assert.strictEqual(p.ok, true, p.error);
+  assert.deepStrictEqual(p.result.tasks.map((t) => [t.id, t.title, t.kind]), [['T-4', 'Build', 'tdd'], ['T-4b', 'Extend', 'setup']]);
+  assert.deepStrictEqual(p.result.tasks[1].verify.map((v) => v.manual), [false, true], 'criteria of its own row (AC-2)');
+  // Only the named line is ticked.
+  write('a.js', 'x\n');
+  run(dir, 'commit', { message: 'feat(12-csv): T-4b Extend', files: ['a.js', tasks], tick: { file: tasks, task: 'T-4b' } });
+  assert.strictEqual(read(tasks), '- [ ] T-4 Build (AC-1)\n- [x] T-4b Extend\n');
+  write(tasks, '- [ ] T-4 Build (AC-1)\n- [ ] T-4b Extend\n');
+  write('b.js', 'x\n');
+  run(dir, 'commit', { message: 'feat(12-csv): T-4 Build', files: ['b.js', tasks], tick: { file: tasks, task: 'T-4' } });
+  assert.strictEqual(read(tasks), '- [x] T-4 Build (AC-1)\n- [ ] T-4b Extend\n');
+  // Unchanged readings.
+  assert.deepStrictEqual(parseTasks('- [ ] T-4: A\n- [ ] T-4. B\n- [ ] T-4 C\n- [ ] T-40 D\n').map((t) => [t.id, t.title]),
+    [['T-4', 'A'], ['T-4', 'B'], ['T-4', 'C'], ['T-40', 'D']]);
+  // Unreadable and repeated ids: an error naming file, line and valid form; no Docker, no baseline, no fallback.
+  const log = path.join(dir, 'docker.log');
+  const marks = path.join(dir, 'ran.txt');
+  write('.tdd-flow/stack.md', dockerStack(marks));
+  const bad = [
+    ['T-4B in tasks.md', '- [ ] T-4 Build (AC-1)\n- [ ] T-4B Extend\n', table, /tasks\.md.*line 2.*T-4B.*valid/is],
+    ['T-4.1 in tasks.md', '- [ ] T-4.1 Extend (AC-1)\n', table, /tasks\.md.*line 1.*T-4\.1.*valid/is],
+    ['repeated id', '- [ ] T-4 Build (AC-1)\n- [ ] T-4 Again (AC-1)\n', table, /tasks\.md.*line 2.*T-4.*valid/is],
+    ['T-4B in the table', lettered, table.replace('| T-4b |', '| T-4B |'), /spec\.md.*T-4B.*valid/is],
+  ];
+  for (const [label, t, rows, wording] of bad) {
+    write(tasks, t);
+    write(spec, specWith(rows));
+    const r = run(dir, 'plan', {}, { TDD_FLOW_DOCKER_BIN: dockerSpy(1, log) });
+    assert.strictEqual(r.ok, false, label);
+    assert.match(r.error, wording, label);
+    assert.strictEqual(r.fallback, undefined, label);
+    assert.ok(!fs.existsSync(log), `${label}: docker not called`);
+    assert.ok(!fs.existsSync(marks), `${label}: no baseline`);
+  }
+});

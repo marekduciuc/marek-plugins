@@ -1046,6 +1046,9 @@ function setDepends(inp) {
 const kindOf = (s) => (/refactor/i.test(s) ? 'refactor' : /setup/i.test(s) ? 'setup' : /^\W*ui\b/i.test(s) ? 'ui' : 'tdd');
 
 /** "| T-1 | title | tdd | AC-1, AC-2 | notes |" rows of the spec's task table: {id: {kind, refs}}. */
+const TASK_ID_CELL = /^T-\d+[a-z]?$/;
+const TASK_ID_FORM = 'T-<number> or T-<number><lower-case letter>, e.g. T-4 or T-4b';
+
 function parseTaskTable(spec) {
   const rows = {};
   let cols = null;
@@ -1053,7 +1056,7 @@ function parseTaskTable(spec) {
     if (!/^\s*\|/.test(line)) { cols = null; continue; }
     const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
     if (!cols && cells.some((c) => /^id$/i.test(c))) { cols = cells.map((c) => c.toLowerCase()); continue; }
-    const id = (cells[0] || '').match(/^T-\d+$/);
+    const id = (cells[0] || '').match(TASK_ID_CELL);
     if (!cols || !id) continue;
     const at = (name) => cells[cols.findIndex((c) => c.startsWith(name))] || '';
     rows[id[0]] = { kind: kindOf(at('kind')), refs: at('ac').match(CRIT_IDS) || [] };
@@ -1064,7 +1067,7 @@ function parseTaskTable(spec) {
 function parseTasks(md) {
   const out = [];
   for (const line of md.split(/\r?\n/)) {
-    const m = line.match(/^\s*[-*]\s*\[([ xX])\]\s*\**(T-\d+)\**(?![0-9])[\s:.\-–—]*(.*)$/);
+    const m = line.match(/^\s*[-*]\s*\[([ xX])\]\s*\**(T-\d+[a-z]?)\**(?![0-9A-Za-z]|\.\d)[\s:.\-–—]*(.*)$/);
     if (!m) continue;
     let rest = m[3].trim();
     // [ui] counts only at the end of the line: a title may mention it ("Fix the [ui] flag parser").
@@ -1077,6 +1080,26 @@ function parseTasks(md) {
   return out;
 }
 
+/** Unreadable ids (T-4B, T-4.1) and repeated ids in tasks.md and in the spec's task table, as messages naming file and line. */
+function taskIdErrors(dir, tasksMd, spec) {
+  const errs = [];
+  const seen = new Set();
+  tasksMd.split(/\r?\n/).forEach((line, i) => {
+    const m = line.match(/^\s*[-*]\s*\[[ xX]\]\s*\**(T-\d+[A-Za-z0-9]*(?:\.\d+)*)/);
+    if (!m) return;
+    const at = `${dir}/tasks.md line ${i + 1}`;
+    if (!TASK_ID_CELL.test(m[1])) errs.push(`${at}: task id ${m[1]} cannot be read; valid form: ${TASK_ID_FORM}`);
+    else if (seen.has(m[1])) errs.push(`${at}: task id ${m[1]} is used twice; valid form: ${TASK_ID_FORM}, each once`);
+    else seen.add(m[1]);
+  });
+  spec.split(/\r?\n/).forEach((line, i) => {
+    if (!/^\s*\|/.test(line)) return;
+    const cell = line.trim().replace(/^\|/, '').split('|')[0].trim();
+    if (/^T-\d/.test(cell) && !TASK_ID_CELL.test(cell)) errs.push(`${dir}/spec.md line ${i + 1}: task id ${cell} cannot be read; valid form: ${TASK_ID_FORM}`);
+  });
+  return errs;
+}
+
 /** Ids of the unticked tasks in the tasks.md next to a spec file; a missing tasks.md counts as one open entry. */
 function openTasksNextTo(specFile) {
   const md = read(path.join(path.dirname(specFile), 'tasks.md'));
@@ -1084,7 +1107,7 @@ function openTasksNextTo(specFile) {
   return parseTasks(md).filter((t) => !t.done).map((t) => t.id);
 }
 
-const taskLine = (id) => new RegExp(`^([ \\t]*[-*][ \\t]*\\[)([ xX])(\\][ \\t]*\\**${esc(id)}(?![0-9]))`, 'm');
+const taskLine = (id) => new RegExp(`^([ \\t]*[-*][ \\t]*\\[)([ xX])(\\][ \\t]*\\**${esc(id)}(?![0-9A-Za-z]))`, 'm');
 
 // ---------- commands ----------
 async function plan(inp) {
@@ -1095,6 +1118,8 @@ async function plan(inp) {
   const stack = readStack();
   if (spec == null || tasksMd == null) throw new Error(`${dir}/spec.md or tasks.md is missing - run /tdd-flow:analyze-requirements first`);
   if (!stack) throw new Fallback('.tdd-flow/stack.md is missing');
+  const idErrors = taskIdErrors(dir, tasksMd, spec);
+  if (idErrors.length) throw new Error(idErrors.join('; '));
   const s = parseSpec(spec);
   const table = parseTaskTable(spec);
   const problems = [];
