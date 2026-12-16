@@ -2747,9 +2747,10 @@ test('deploy: an older open PR whose head is not the local HEAD is blocked; a co
 async function runImplement({ cliOut, agents, args }) {
   const src = fs.readFileSync(path.join(__dirname, '..', 'workflows', 'tdd-implement.js'), 'utf8').replace(/^export const meta/m, 'const meta');
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-  const prompts = {};
+  const prompts = {}, calls = [], logs = [];
   const agent = async (prompt, o) => {
     prompts[o.label] = prompt;
+    calls.push(o.label);
     if (o.agentType === 'tdd-flow:script-runner') {
       const cmd = prompt.match(/tdd-flow (\S+) <</)[1];
       const r = cliOut[cmd];
@@ -2758,10 +2759,12 @@ async function runImplement({ cliOut, agents, args }) {
       const result = Object.fromEntries(Object.entries(r.result).filter(([k]) => k in props));
       return { ok: true, result, shape: shapeOf(r.result).join(' '), shapeHash: hashOf(shapeOf(r.result).join(' ')) };
     }
-    return agents[o.label];
+    // An array answers the calls with this label one after the other (the last answer repeats).
+    const a = agents[o.label];
+    return Array.isArray(a) ? (a.length > 1 ? a.shift() : a[0]) : a;
   };
-  const result = await new AsyncFunction('args', 'agent', 'phase', 'log', src)(args || { feature: '12-csv' }, agent, () => {}, () => {});
-  return { result, prompts };
+  const result = await new AsyncFunction('args', 'agent', 'phase', 'log', src)(args || { feature: '12-csv' }, agent, () => {}, (m) => logs.push(String(m)));
+  return { result, prompts, calls, logs };
 }
 
 test('R1-1 the review prompt names the test areas the suite answered from an earlier pass', async () => {
@@ -7398,4 +7401,88 @@ test('AC-13 task ids with a letter are their own ids; unreadable and repeated id
     assert.ok(!fs.existsSync(log), `${label}: docker not called`);
     assert.ok(!fs.existsSync(marks), `${label}: no baseline`);
   }
+});
+
+/** One tdd task with AC-1 (the batch) whose RED test fails; GREEN answers come per call. */
+const obsoleteRun = (agents, extraCli = {}) => {
+  const task = { id: 'T-1', title: 'Export', done: false, kind: 'tdd', behaviours: [{ ref: 'AC-1', text: 'the export has a header' }] };
+  return runImplement({
+    cliOut: {
+      plan: { result: { slug: '12-csv', status: 'approved', approved: true, testAll: 'npm test', testSingle: 'npm test', baselinePass: true, taskCount: 1, openIds: ['T-1'], tasks: [task] } },
+      branch: { result: { branch: 'feature/12-csv' } },
+      suite: { result: { ran: true, pass: true, command: 'npm test' } },
+      commit: { result: { committed: true, ticked: true, sha: 'abc1234' } },
+      block: { result: { logged: true } },
+      ...extraCli,
+    },
+    agents: {
+      'T-1 AC-1 RED': { tests: [{ ref: 'AC-1', result: 'FAIL', testFile: 't/new.test.js', testName: 'header', reason: 'no header' }] },
+      'T-1 review 1': { verdict: 'APPROVE', testsPass: true, findings: [], uncoveredAcs: [] },
+      ...agents,
+    },
+  });
+};
+const greenFail = (obsolete, extra = {}) => ({ tests: [{ ref: 'AC-1', pass: true }], suitePass: false, filesChanged: [], summary: 'old test fails', failures: 'old export test fails', obsoleteTests: obsolete, ...extra });
+const greenOk = { tests: [{ ref: 'AC-1', pass: true }], suitePass: true, filesChanged: [], summary: 'done' };
+const OLD = { testFile: 't/old.test.js', testName: 'exports without header', ref: 'AC-1', reason: 'AC-1 now requires a header line' };
+const fixedReply = { tests: [{ ref: 'AC-1', result: 'PASS', testFile: 't/old.test.js', testName: 'exports with header', reason: 'assertion now expects the header', verdict: 'fixed' }] };
+
+test('obsolete tests AC-14 an obsolete test the implementer reports goes to the test-writer before any retry, then GREEN runs again with the verdict', async () => {
+  const { calls, prompts } = await obsoleteRun({
+    'T-1 AC-1 GREEN': greenFail([OLD]),
+    'T-1 AC-1 TEST FIX': fixedReply,
+    'T-1 AC-1 GREEN (after test fix)': greenOk,
+  });
+  const i = calls.indexOf('T-1 AC-1 GREEN');
+  assert.deepStrictEqual(calls.slice(i, i + 3), ['T-1 AC-1 GREEN', 'T-1 AC-1 TEST FIX', 'T-1 AC-1 GREEN (after test fix)']);
+  assert.ok(!calls.includes('T-1 AC-1 GREEN retry') && !calls.includes('T-1 AC-1 GREEN ESCALATED'));
+  const fix = prompts['T-1 AC-1 TEST FIX'];
+  for (const part of [OLD.testFile, OLD.testName, OLD.ref, OLD.reason]) assert.ok(fix.includes(part), `TEST FIX prompt lacks ${part}`);
+  assert.ok(prompts['T-1 AC-1 GREEN (after test fix)'].includes('assertion now expects the header'));
+  assert.match(prompts['T-1 AC-1 GREEN'], /obsoleteTests/);
+  assert.doesNotMatch(prompts['T-1 AC-1 GREEN'], /you may (edit|change) (such|the|that) test/i);
+});
+
+test('obsolete tests AC-15 the TEST FIX prompt and the test-writer say how to judge an obsolete test; a kept one goes to the arbiter and is confirmed to the implementer', async () => {
+  const { calls, prompts } = await obsoleteRun({
+    'T-1 AC-1 GREEN': greenFail([OLD]),
+    'T-1 AC-1 TEST FIX': { tests: [{ ...fixedReply.tests[0], verdict: 'unchanged', reason: 'the criterion does not touch this assertion' }] },
+    'T-1 AC-1 test arbiter': { verdicts: [{ ref: 'AC-1', testWrong: false, reason: 'the criterion keeps this behaviour' }] },
+    'T-1 AC-1 GREEN (after test fix)': greenOk,
+  });
+  const fix = prompts['T-1 AC-1 TEST FIX'];
+  const rules = [/read the criterion in `?spec\.md/i, /change only the assertions it contradicts/i, /remove a test only when the criterion removes the behaviour it covers/i];
+  for (const re of rules) assert.match(fix, re);
+  const agentMd = fs.readFileSync(path.join(__dirname, '..', 'agents', 'test-writer.md'), 'utf8');
+  for (const re of rules) assert.match(agentMd, re);
+  assert.ok(calls.includes('T-1 AC-1 test arbiter'), 'the kept test goes to the arbiter');
+  assert.match(prompts['T-1 AC-1 GREEN (after test fix)'], /confirmed by an independent review[^]*Make production code satisfy this test/);
+});
+
+test('obsolete tests AC-16 reports without a criterion start no TEST FIX; they are logged and are part of the retry text and of the block details', async () => {
+  const stray = { testFile: 't/old.test.js', testName: 'stray old test', ref: 'old export behaviour', reason: 'looks obsolete to me' };
+  const report = greenFail([stray], { testDefects: [{ ref: 'AC-9', reason: 'defect of a test outside the batch' }] });
+  const { result, calls, prompts, logs } = await obsoleteRun({ 'T-1 AC-1 GREEN': report, 'T-1 AC-1 GREEN retry': report, 'T-1 AC-1 GREEN ESCALATED': report });
+  assert.ok(!calls.some((c) => c.includes('TEST FIX')));
+  assert.ok(calls.includes('T-1 AC-1 GREEN retry'));
+  assert.match(prompts['T-1 AC-1 GREEN retry'], /stray old test[^]*looks obsolete to me/);
+  assert.match(prompts['T-1 AC-1 GREEN retry'], /AC-9[^]*defect of a test outside the batch/);
+  assert.ok(logs.some((l) => l.includes('stray old test')), 'the report is logged');
+  assert.strictEqual(result.status, 'blocked');
+  assert.match(result.details, /stray old test[^]*looks obsolete to me/);
+  assert.match(result.details, /AC-9[^]*defect of a test outside the batch/);
+});
+
+test('obsolete tests EC-10 a second GREEN that reports another obsolete test gets no second TEST FIX; the report is in the block details', async () => {
+  const again = greenFail([{ testFile: 't/other.test.js', testName: 'another old test', ref: 'AC-1', reason: 'second obsolete one' }]);
+  const { result, calls } = await obsoleteRun({
+    'T-1 AC-1 GREEN': greenFail([OLD]),
+    'T-1 AC-1 TEST FIX': fixedReply,
+    'T-1 AC-1 GREEN (after test fix)': again,
+    'T-1 AC-1 GREEN (after test fix) retry': again,
+    'T-1 AC-1 GREEN (after test fix) ESCALATED': again,
+  });
+  assert.strictEqual(calls.filter((c) => c.includes('TEST FIX')).length, 1);
+  assert.strictEqual(result.status, 'blocked');
+  assert.match(result.details, /another old test[^]*second obsolete one/);
 });

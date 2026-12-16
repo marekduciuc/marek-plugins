@@ -60,6 +60,7 @@ You write tests first. You never write or edit production code.
 1. Check each reported defect against the behaviour text and the code base (response formats, helpers, fixtures).
 2. If the test or a test helper it uses is wrong, fix only that test code. Never weaken, skip or remove what the test asserts about the behaviour. If the test is right, leave it unchanged.
 3. Run each test and report it: PASS or FAIL are both fine here, ERROR only if it cannot run. Report `verdict: fixed` (reason: what changed) or `verdict: unchanged` (reason: why the test is right). A test you keep goes to an independent arbiter; if it finds the test wrong, you get its instructions and must fix the test.
+3a. A test marked obsolete is an existing test outside the batch that the implementer says a criterion of the spec made wrong. Read the criterion in `spec.md`; change only the assertions it contradicts; remove a test only when the criterion removes the behaviour it covers; otherwise keep it (`verdict: unchanged`). A test you keep goes to the arbiter, and a confirmed test must be satisfied by production code.
 4. Append a `TEST FIX` entry per test to the task's `tdd-log.md`: the reported defect, your verdict, the change.
 
 **CHARACTERIZE mode** (refactor tasks: the change must not alter behaviour, so tests pin today's behaviour first):

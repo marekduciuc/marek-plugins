@@ -97,6 +97,7 @@ const GREEN = {
     suitePass: { type: 'boolean' }, filesChanged: strs, summary: str, failures: str, concerns: str,
     testDefects: { type: 'array', items: { type: 'object', required: ['ref', 'reason'], properties: { ref: str, reason: str } } },
     fixturesUpdated: strs,
+    obsoleteTests: { type: 'array', items: { type: 'object', required: ['testFile', 'testName', 'ref', 'reason'], properties: { testFile: str, testName: str, ref: str, reason: str } } },
   },
 }
 const CODE = {
@@ -388,6 +389,17 @@ async function tddStep(task, items, structural = []) {
     ]
     // The implementer reports a test it believes is wrong instead of editing it or bending production code to it.
     const defectsIn = (r) => (r.testDefects || []).filter(d => failing.some(t => sameRef(t.ref, d.ref)))
+    // An obsolete test: an existing test outside the batch that a criterion of the spec made wrong. It is handed over
+    // only with a criterion id (AC-n / EC-n); one round per batch, so after it every report is only reported.
+    const hasCriterion = (ref) => /^(AC|EC)-\d+/.test(refKey(ref))
+    const obsoleteIn = (r) => (r.obsoleteTests || []).filter(o => hasCriterion(o.ref))
+    let roundSpent = false
+    const unhandledIn = (r) => [
+      ...(r.obsoleteTests || []).filter(o => roundSpent || !hasCriterion(o.ref))
+        .map(o => `${o.ref}: obsolete test ${o.testFile} :: ${o.testName} - ${o.reason}`),
+      ...(r.testDefects || []).filter(d => !failing.some(t => sameRef(t.ref, d.ref)))
+        .map(d => `${d.ref}: reported as a wrong test outside the batch - ${d.reason}`),
+    ]
     const greenRun = (verdicts, stop) => escalate(`${tag} GREEN${verdicts ? ' (after test fix)' : ''}`,
       (model, extra, label) => run(
         `GREEN step. ${ctx}\nTask ${task.id}: ${task.title}\nFailing tests, in order:\n` +
@@ -395,86 +407,98 @@ async function tddStep(task, items, structural = []) {
         'Make them pass one at a time, in this order, with minimal code, running each single test as you go. Then refactor the code changed in this step and run the suite (\`tdd-flow test\`).\n' +
         (withStructural ? `Also address these non-behavioural review findings without changing behaviour:\n${JSON.stringify(structural, null, 1)}\n` : '') +
         (verdicts ? `The test-writer has reviewed the tests you reported as wrong; the tests on disk are now authoritative:\n${verdicts}\n`
-          : 'If a test itself is wrong (it contradicts the behaviour, a test helper is broken, it reads the wrong field), do not edit it and do not bend production code to it: report it in testDefects with its ref and the reason (file:line, what is wrong, what the behaviour says), and stop.\n') +
+          : 'If an existing test outside this batch fails because a criterion of the spec changed what it asserts, do not edit it: report it in obsoleteTests with testFile, testName, the criterion id (AC-n or EC-n) and the reason; the test-writer judges it.\n' +
+            'If a test itself is wrong (it contradicts the behaviour, a test helper is broken, it reads the wrong field), do not edit it and do not bend production code to it: report it in testDefects with its ref and the reason (file:line, what is wrong, what the behaviour says), and stop.\n') +
         'If this change touches the schema or a migration, update the fixtures, seed data and schema assertions of other tests it breaks in this same step (never what they assert about behaviour) and list each in fixturesUpdated.\n' +
         `Append one entry per behaviour (RED + GREEN lines) and one REFACTOR line for ${task.id} to ${dir}/tdd-log.md. Report each test by ref.` + extra,
         { agentType: A('implementer'), model, schema: GREEN, label, phase: 'Implement' }),
       r => !greenProblems(r).length,
-      r => `Not done yet:\n${greenProblems(r).join('\n')}\n${r.failures || r.summary}\nThe work already done is on disk: inspect the current code first. Fix production code, never the tests (except fixtures a schema or migration change breaks, listed in fixturesUpdated).`,
+      r => `Not done yet:\n${greenProblems(r).join('\n')}\n${unhandledIn(r).map(l => l + '\n').join('')}${r.failures || r.summary}\nThe work already done is on disk: inspect the current code first. Fix production code, never the tests (except fixtures a schema or migration change breaks, listed in fixturesUpdated).`,
       stop)
     const logFixtures = (g) => {
       const fixtures = g.attempts.flatMap(a => a.fixturesUpdated || [])
       if (fixtures.length) log(`${tag}: fixtures updated for a schema change - ${fixtures.join('; ')}`)
+      g.attempts.forEach(a => unhandledIn(a).forEach(l => log(`${tag}: implementer report not handed over - ${l}`)))
     }
-    let green = await greenRun('', r => defectsIn(r).length > 0)
+    let green = await greenRun('', r => defectsIn(r).length > 0 || obsoleteIn(r).length > 0)
     files.push(...changedFiles(green.attempts))
     logFixtures(green)
     if (green.stopped) {
       // One test-fix round per batch: the test-writer fixes the named tests or confirms them. A test it leaves
       // unchanged goes to an arbiter (strong model, read-only); a test the arbiter finds wrong is fixed on the strong
       // model. GREEN then runs again with every verdict.
-      const defects = defectsIn(green.result).map(d => ({ ...d, test: failing.find(t => sameRef(t.ref, d.ref)) }))
-      log(`${tag}: implementer reports ${defects.length} wrong test(s) - ${defects.map(d => d.test.ref).join(', ')} back to the test-writer`)
-      const behaviourOf = (ref) => batch.find(b => sameRef(b.ref, ref)).text
-      const fixProblems = (fixRefs, mustFix) => (r) => [
-        ...fixRefs.filter(ref => !reportFor(r, ref)).map(ref => `${ref}: no test reported`),
-        ...fixRefs.map(ref => reportFor(r, ref)).filter(t => t && t.result === 'ERROR').map(t => `${t.ref}: ${t.reason}`),
-        ...(mustFix ? fixRefs.map(ref => reportFor(r, ref)).filter(t => t && t.verdict !== 'fixed').map(t => `${t.ref}: the test was not fixed`) : []),
+      // Handed over: wrong tests of the batch and obsolete tests (outside the batch) in one TEST FIX step.
+      const defects = [
+        ...defectsIn(green.result).map(d => ({ ...d, test: failing.find(t => sameRef(t.ref, d.ref)) })),
+        ...obsoleteIn(green.result).map(o => ({ ref: o.ref, reason: o.reason, obsolete: true, test: { ref: o.ref, testFile: o.testFile, testName: o.testName } })),
+      ]
+      roundSpent = true
+      log(`${tag}: implementer reports ${defects.length} wrong or obsolete test(s) - ${defects.map(d => d.test.ref).join(', ')} back to the test-writer`)
+      const behaviourOf = (ref) => { const b = batch.find(x => sameRef(x.ref, ref)); return b ? b.text : `see ${refKey(ref)} in spec.md` }
+      // The report of a handed-over test: same ref, the same test file first (an obsolete test may share a ref with the batch).
+      const reportOf = (r, d) => r && (r.tests.find(t => sameRef(t.ref, d.test.ref) && t.testFile === d.test.testFile) || r.tests.find(t => sameRef(t.ref, d.test.ref)))
+      const fixProblems = (items, mustFix) => (r) => [
+        ...items.filter(d => !reportOf(r, d)).map(d => `${d.test.ref}: no test reported`),
+        ...items.map(d => reportOf(r, d)).filter(t => t && t.result === 'ERROR').map(t => `${t.ref}: ${t.reason}`),
+        ...(mustFix ? items.map(d => reportOf(r, d)).filter(t => t && t.verdict !== 'fixed').map(t => `${t.ref}: the test was not fixed`) : []),
       ]
       const fixPrompt = (items, intro, rules) => `TEST FIX step. ${ctx}\nTask ${task.id}: ${task.title}\n${intro} Production code for them is already (partly) written; do not touch it.\n` +
         items.map(d => `- ${d.test.ref}: ${d.test.testFile} :: ${d.test.testName}\n  ${d.note}\n  Behaviour: ${behaviourOf(d.test.ref)}`).join('\n') + '\n' + rules +
         ' Never weaken what the test asserts about the behaviour. Run each test and report it (PASS or FAIL; ERROR only if it cannot run), with verdict "fixed" or "unchanged" and the reason. ' +
         `Append a "TEST FIX" entry per test to ${dir}/tdd-log.md: the reported defect, your verdict and the change.`
-      const fixRefs = defects.map(d => d.test.ref)
-      const firstProblems = fixProblems(fixRefs, false)
+      const obsoleteRules = defects.some(d => d.obsolete)
+        ? '\nA test marked obsolete is an existing test outside the batch that the implementer says a criterion of the spec made wrong: read the criterion in `spec.md`; change only the assertions it contradicts; remove a test only when the criterion removes the behaviour it covers; otherwise keep it (verdict "unchanged").'
+        : ''
+      const firstProblems = fixProblems(defects, false)
       const fix = await escalate(`${tag} TEST FIX`,
         (model, extra, label) => run(
-          fixPrompt(defects.map(d => ({ ...d, note: `Reported defect: ${d.reason}` })), 'The implementer reports these tests as wrong.',
-            'For each test, check the report against the behaviour and the code base. If the test (or a test helper it uses) is wrong, fix only that test code; if it is right, leave it unchanged.') + extra,
+          fixPrompt(defects.map(d => ({ ...d, note: `${d.obsolete ? 'Reported as obsolete' : 'Reported defect'}: ${d.reason}` })), 'The implementer reports these tests as wrong or obsolete.',
+            'For each test, check the report against the behaviour and the code base. If the test (or a test helper it uses) is wrong, fix only that test code; if it is right, leave it unchanged.' + obsoleteRules) + extra,
           { agentType: A('test-writer'), model, schema: REDS, label, phase: 'Implement' }),
         r => !firstProblems(r).length,
         r => `Not done:\n${firstProblems(r).join('\n')}`)
       fix.attempts.forEach(a => a.tests.forEach(t => t.testFile && files.push(t.testFile)))
+      const fixRefs = defects.map(d => d.test.ref)
       if (!fix.ok) return { ok: false, step: `TEST FIX ${fixRefs.join(', ')}`, details: fix.result ? firstProblems(fix.result).join('\n') : 'agent failed' }
-      const reports = new Map(fixRefs.map(ref => [ref, reportFor(fix.result, ref)]))
-      const verdicts = new Map(fixRefs.map(ref => [ref, `${reports.get(ref).verdict || 'reviewed'}: ${reports.get(ref).reason}`]))
+      const reports = new Map(defects.map(d => [d, reportOf(fix.result, d)]))
+      const verdicts = new Map(defects.map(d => [d, `${reports.get(d).verdict || 'reviewed'}: ${reports.get(d).reason}`]))
 
       // Disputed: the implementer says the test is wrong, the test-writer says it is right.
-      const disputed = defects.filter(d => reports.get(d.test.ref).verdict === 'unchanged')
+      const disputed = defects.filter(d => reports.get(d).verdict === 'unchanged')
       if (disputed.length) {
         log(`${tag}: test-writer kept ${disputed.map(d => d.test.ref).join(', ')} - asking an arbiter on ${M.strong}`)
         const arb = await run(
           `Arbitrate disputed tests. ${ctx}\nTask ${task.id}: ${task.title}\nThe implementer says these tests are wrong; the test-writer says they are right. ` +
           'The behaviour text (and the spec) is the authority, not the partly written production code. Read the test, its helpers and the code base conventions (response formats, fixtures); run the test if it helps. Do not edit files.\n' +
-          disputed.map(d => `- ${d.test.ref}: ${reports.get(d.test.ref).testFile || d.test.testFile} :: ${reports.get(d.test.ref).testName || d.test.testName}\n  Implementer: ${d.reason}\n  Test-writer: ${reports.get(d.test.ref).reason}\n  Behaviour: ${behaviourOf(d.test.ref)}`).join('\n') + '\n' +
+          disputed.map(d => `- ${d.test.ref}: ${reports.get(d).testFile || d.test.testFile} :: ${reports.get(d).testName || d.test.testName}\n  Implementer: ${d.reason}\n  Test-writer: ${reports.get(d).reason}\n  Behaviour: ${behaviourOf(d.test.ref)}`).join('\n') + '\n' +
           'For each ref: testWrong = true only if the test contradicts the behaviour or is broken (helper, fixture, wrong field). Give the reason; if testWrong, `fix` says exactly what to change in the test, without weakening what it asserts about the behaviour.',
           { agentType: A('code-reviewer'), model: M.strong, schema: ARBITER, label: `${tag} test arbiter`, phase: 'Implement' })
-        const ruling = (ref) => arb && arb.verdicts.find(v => sameRef(v.ref, ref))
+        const ruling = (d) => arb && arb.verdicts.find(v => sameRef(v.ref, d.test.ref))
         // A ref the arbiter left out keeps the test-writer's verdict.
-        disputed.filter(d => ruling(d.test.ref) && !ruling(d.test.ref).testWrong)
-          .forEach(d => verdicts.set(d.test.ref, `confirmed by an independent review: ${ruling(d.test.ref).reason}. Make production code satisfy this test.`))
-        const wrong = disputed.filter(d => ruling(d.test.ref) && ruling(d.test.ref).testWrong)
+        disputed.filter(d => ruling(d) && !ruling(d).testWrong)
+          .forEach(d => verdicts.set(d, `confirmed by an independent review: ${ruling(d).reason}. Make production code satisfy this test.`))
+        const wrong = disputed.filter(d => ruling(d) && ruling(d).testWrong)
         if (wrong.length) {
-          const wrongRefs = wrong.map(d => d.test.ref), mustFix = fixProblems(wrongRefs, true)
+          const wrongRefs = wrong.map(d => d.test.ref), mustFix = fixProblems(wrong, true)
           const refix = await run(
-            fixPrompt(wrong.map(d => ({ ...d, test: { ...d.test, ...reports.get(d.test.ref), ref: d.test.ref }, note: `An independent review found this test wrong: ${ruling(d.test.ref).reason}\n  Change: ${ruling(d.test.ref).fix || 'see the reason'}` })),
+            fixPrompt(wrong.map(d => ({ ...d, test: { ...d.test, ...reports.get(d), ref: d.test.ref }, note: `An independent review found this test wrong: ${ruling(d).reason}\n  Change: ${ruling(d).fix || 'see the reason'}` })),
               'An independent review found these tests wrong.', 'Fix each test (or the test helper it uses) as described.'),
             { agentType: A('test-writer'), model: M.strong, schema: REDS, label: `${tag} TEST FIX (arbiter)`, phase: 'Implement' })
           if (refix) refix.tests.forEach(t => t.testFile && files.push(t.testFile))
           if (!refix || mustFix(refix).length) return { ok: false, step: `TEST FIX ${wrongRefs.join(', ')}`,
-            details: `An independent review found the test(s) wrong, but they were not fixed:\n${refix ? mustFix(refix).join('\n') : 'agent failed'}\n` + wrong.map(d => `${d.test.ref}: ${ruling(d.test.ref).reason}`).join('\n') }
-          wrongRefs.forEach(ref => { reports.set(ref, reportFor(refix, ref)); verdicts.set(ref, `fixed after an independent review: ${reportFor(refix, ref).reason}`) })
+            details: `An independent review found the test(s) wrong, but they were not fixed:\n${refix ? mustFix(refix).join('\n') : 'agent failed'}\n` + wrong.map(d => `${d.test.ref}: ${ruling(d).reason}`).join('\n') }
+          wrong.forEach(d => { reports.set(d, reportOf(refix, d)); verdicts.set(d, `fixed after an independent review: ${reportOf(refix, d).reason}`) })
         }
       }
       // The rewritten tests replace the old entries (names may have changed); a fixed test may already pass.
-      failing = failing.map(t => { const n = reports.get(t.ref); return n ? { ...t, ...n, ref: t.ref } : t })
-      fixRefs.filter(ref => reports.get(ref).verdict !== 'unchanged')
-        .forEach(ref => { const n = reports.get(ref); testFixes.push(`${ref}: ${n.testFile} :: ${n.testName} - ${n.reason}`) })
-      green = await greenRun(fixRefs.map(ref => `- ${ref}: ${verdicts.get(ref)}`).join('\n'))
+      failing = failing.map(t => { const d = defects.find(x => !x.obsolete && x.test === t); const n = d && reports.get(d); return n ? { ...t, ...n, ref: t.ref } : t })
+      defects.filter(d => reports.get(d).verdict !== 'unchanged')
+        .forEach(d => { const n = reports.get(d); testFixes.push(`${d.test.ref}: ${n.testFile} :: ${n.testName} - ${n.reason}`) })
+      green = await greenRun(defects.map(d => `- ${d.test.ref}: ${verdicts.get(d)}`).join('\n'))
       files.push(...changedFiles(green.attempts))
       logFixtures(green)
     }
-    if (!green.ok) return { ok: false, step: `GREEN ${refs.join(', ')}`, details: green.result ? [...greenProblems(green.result), ...defectsIn(green.result).map(d => `${d.ref}: reported as a wrong test - ${d.reason}`)].join('\n') + '\n' + (green.result.failures || green.result.summary) : 'agent failed' }
+    if (!green.ok) return { ok: false, step: `GREEN ${refs.join(', ')}`, details: green.result ? [...greenProblems(green.result), ...defectsIn(green.result).map(d => `${d.ref}: reported as a wrong test - ${d.reason}`), ...unhandledIn(green.result)].join('\n') + '\n' + (green.result.failures || green.result.summary) : 'agent failed' }
     greenRan = true
     if (withStructural) structuralDone = true
   }
