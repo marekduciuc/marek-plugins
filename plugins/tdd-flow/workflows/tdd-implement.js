@@ -493,7 +493,7 @@ async function tddStep(task, items, structural = []) {
       // The rewritten tests replace the old entries (names may have changed); a fixed test may already pass.
       failing = failing.map(t => { const d = defects.find(x => !x.obsolete && x.test === t); const n = d && reports.get(d); return n ? { ...t, ...n, ref: t.ref } : t })
       defects.filter(d => reports.get(d).verdict !== 'unchanged')
-        .forEach(d => { const n = reports.get(d); testFixes.push(`${d.test.ref}: ${n.testFile} :: ${n.testName} - ${n.reason}`) })
+        .forEach(d => { const n = reports.get(d); testFixes.push(`${d.test.ref}: ${d.test.testFile} :: ${d.test.testName} (reported: ${d.reason}) - now ${n.testFile} :: ${n.testName}: ${n.reason}`) })
       green = await greenRun(defects.map(d => `- ${d.test.ref}: ${verdicts.get(d)}`).join('\n'))
       files.push(...changedFiles(green.attempts))
       logFixtures(green)
@@ -729,7 +729,7 @@ try {
       review = await run(
         `Review task ${task.id} (${task.title}). ${ctx}\nScope: uncommitted changes (\`git diff HEAD\` plus untracked files). ${isUi ? uiScope() : ''}${scope}\n` +
         (suite ? `The CLI ran ${suite.areas && suite.areas.length ? `the suite of the changed test areas ${suite.areas.filter((a) => !(suite.cachedAreas || []).includes(a)).join(', ') || 'none'}${suite.cachedAreas && suite.cachedAreas.length ? ` (${suite.cachedAreas.join(', ')} answered by an earlier pass on the same inputs)` : ''}` : 'the full suite'} on these files: ${suite.pass ? 'PASS' : 'FAIL'} (\`${suite.command}\`).${suite.pass ? '' : '\n' + suite.summary}\n` : '') +
-        (testFixes.length ? `These tests were changed by the test-writer after the implementer reported them as wrong, so they were never seen failing in that form. Check each still asserts its behaviour fully (no weakened or removed assertion); a weakened one is a blocker with behavioural=true:\n${testFixes.map(f => '- ' + f).join('\n')}\n` : '') +
+        (testFixes.length ? `These handed-over tests were changed or removed by the test-writer after the implementer reported them as wrong or obsolete, so they were never seen failing in that form. For each, confirm that the criterion contradicts the old assertion, and that nothing else in the test was weakened or removed. A change the criterion does not justify is a blocker with behavioural=true:\n${testFixes.map(f => '- ' + f).join('\n')}\n` : '') +
         `Write your review to ${dir}/review.md (append a "## ${task.id} round ${round}" section). Mark each finding behavioural=true if fixing it changes observable behaviour (needs a test), false for structure/naming/style. ` +
         'Put the proof of each finding in `evidence`: the quoted line(s) or the command output. A blocker or major finding you cannot prove is minor.',
         { agentType: A('code-reviewer'), model: M.worker, schema: REVIEW, label: `${task.id} review ${round}`, phase: 'Review' })

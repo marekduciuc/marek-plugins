@@ -7486,3 +7486,26 @@ test('obsolete tests EC-10 a second GREEN that reports another obsolete test get
   assert.strictEqual(result.status, 'blocked');
   assert.match(result.details, /another old test[^]*second obsolete one/);
 });
+
+test('AC-17 the review prompt lists each handed-over test the test-writer changed, with the checks to make, and none it left unchanged', async () => {
+  const changed = await obsoleteRun({
+    'T-1 AC-1 GREEN': greenFail([OLD]),
+    'T-1 AC-1 TEST FIX': fixedReply,
+    'T-1 AC-1 GREEN (after test fix)': greenOk,
+  });
+  const review = changed.prompts['T-1 review 1'];
+  for (const part of [OLD.testFile, OLD.testName, OLD.ref, OLD.reason]) assert.ok(review.includes(part), `review prompt lacks ${part}`);
+  assert.match(review, /criterion contradicts the old assertion/i);
+  assert.match(review, /nothing else[^]*weakened or removed/i);
+  assert.match(review, /not justif[^]*blocker[^]*behavioural\s*=?\s*true/i);
+
+  const kept = await obsoleteRun({
+    'T-1 AC-1 GREEN': greenFail([OLD]),
+    'T-1 AC-1 TEST FIX': { tests: [{ ...fixedReply.tests[0], verdict: 'unchanged', reason: 'the criterion does not touch this assertion' }] },
+    'T-1 AC-1 test arbiter': { verdicts: [{ ref: 'AC-1', testWrong: false, reason: 'the criterion keeps this behaviour' }] },
+    'T-1 AC-1 GREEN (after test fix)': greenOk,
+  });
+  const keptReview = kept.prompts['T-1 review 1'];
+  assert.ok(!keptReview.includes(OLD.testName) && !keptReview.includes(OLD.reason), 'an unchanged test is not listed');
+  assert.doesNotMatch(keptReview, /criterion contradicts the old assertion/i);
+});
