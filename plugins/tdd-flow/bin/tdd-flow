@@ -372,49 +372,184 @@ function readStack() {
   };
 }
 
-/** `test area (<path prefix>): \`<command>\`` lines of stack.md, in file order: the suite of one part of the repo. */
+/**
+ * `test area (<path prefix>): \`<command>\`` lines of stack.md, in file order: the suite of one part of the repo.
+ * `inputs`: the paths of the area's `test area inputs (<path prefix>): \`<path>\`, ...` line (a path ending in / is a
+ * directory) - files outside the area whose change needs a new run of it. A line naming no area counts for every area.
+ */
 function testAreas() {
   const txt = read('.tdd-flow/stack.md') || '';
+  const norm = (p) => p.trim().replace(/^\.\//, '');
+  const inputs = {};
+  const inRe = /^[ \t]*[-*]?[ \t]*test area inputs[ \t]*\(([^)]+)\)[ \t]*:(.*)$/gmi;
+  for (let m; (m = inRe.exec(txt));) {
+    const key = norm(m[1]).replace(/\/*$/, '/');
+    inputs[key] = [...(inputs[key] || []), ...[...m[2].matchAll(/`([^`]+)`/g)].map((x) => norm(x[1])).filter(Boolean)];
+  }
   const out = [];
   const re = /^[ \t]*[-*]?[ \t]*test area[ \t]*\(([^)]+)\)[ \t]*:[ \t]*`([^`]+)`/gmi;
   for (let m; (m = re.exec(txt));) {
     const prefix = m[1].trim().replace(/^\.\//, '').replace(/\/*$/, '/');
-    if (prefix !== '/' && !none(m[2])) out.push({ prefix, command: m[2].trim() });
+    if (prefix !== '/' && !none(m[2])) out.push({ prefix, command: m[2].trim(), inputs: inputs[prefix] || [] });
   }
+  // An inputs line naming no test area counts for every area: a typo causes a run, not a skipped one.
+  const strays = Object.keys(inputs).filter((k) => !out.some((a) => a.prefix === k)).flatMap((k) => inputs[k]);
+  for (const a of out) a.inputs = [...a.inputs, ...strays];
   return out;
 }
+
+const underPath = (f, p) => (p.endsWith('/') ? f.startsWith(p) : f === p);
+const inArea = (a, f) => f.startsWith(a.prefix) || a.inputs.some((i) => underPath(f, i));
 
 // Files a branch changes that no suite tests: tdd-flow's own notes, and Markdown documents (CHANGELOG, README, docs)
 // outside every test area. Markdown inside an area counts for it: prompts, plugin and docs-site repos test it.
 const SUITE_NEUTRAL = (p, areas) => p.startsWith('.tdd-flow/') || (/\.md$/i.test(p) && !areas.some((a) => p.startsWith(a.prefix)));
 
+// Passes per test area: a key of the area's command and the contents of its inputs (its directory and declared extra
+// inputs), so a change elsewhere does not need a new run. Kept apart from the PASS cache (that one holds only 20 entries).
+const AREA_PASS_ENTRIES = 200;
+function areaPasses() {
+  if (testCacheOff()) return null;
+  const top = gitOut('rev-parse', '--show-toplevel');
+  if (!top || fs.existsSync(path.join(top, '.gitmodules'))) return null;
+  const tree = worktreeHash(top);
+  if (!tree) return null;
+  const file = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-area-passes'));
+  const prefix = gitOut('rev-parse', '--show-prefix');
+  // Files outside every area (and not neutral) are an input of every area: one ls-tree of the tree gives them all.
+  const areas = testAreas();
+  const ls = spawnSync('git', ['ls-tree', '-r', '-z', tree], { cwd: top, encoding: 'utf8', maxBuffer: 1 << 28 });
+  if (ls.status !== 0) return null;
+  const outside = crypto.createHash('sha256').update(ls.stdout.split('\0').filter((e) => {
+    const f = e.slice(e.indexOf('\t') + 1);
+    return e && !SUITE_NEUTRAL(f, areas) && !areas.some((a) => inArea(a, f));
+  }).join('\0')).digest('hex');
+  const keyOf = (a) => crypto.createHash('sha256').update([a.command, prefix, a.prefix, outside, ...[a.prefix, ...a.inputs].map((p) => {
+    const r = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${tree}:${p.replace(/\/+$/, '')}`], { cwd: top, encoding: 'utf8' });
+    return r.status === 0 ? r.stdout.trim() : '-';
+  })].join('\0')).digest('hex');
+  return { file, keyOf, keys: new Set(((readJSON(file) || {}).keys) || []) };
+}
+
+function saveAreaPasses(ap, keys) {
+  const all = [...keys, ...[...ap.keys].filter((k) => !keys.includes(k))].slice(0, AREA_PASS_ENTRIES);
+  try { writeAtomic(ap.file, JSON.stringify({ keys: all }) + '\n'); } catch { /* the cache is optional */ }
+}
+
+const joinCommands = (list) => (list.length === 1 ? list[0].command : list.map((a) => `(${a.command})`).join(' && '));
+
+/** What a pass of `test command (all)` records: a pass of every test area, on the inputs from before the run. */
+function fullSuiteRecord(areas) {
+  const ap = areaPasses();
+  return ap ? { ap, keys: areas.map((a) => ap.keyOf(a)), areas } : null;
+}
+
 /**
  * The suite for what this branch changes: `test command (all)`, or, when stack.md lists `test area` lines and every
- * changed file outside SUITE_NEUTRAL lies in one of them, only those areas' commands, each in a subshell and joined
- * with && (one area keeps its command text, so its cached pass stays valid). Changed = the diff from the merge base
- * with the base branch (commits and working tree; a rename counts as delete + add, so a moved file runs both areas)
- * plus untracked files. A file outside every area, a failing git call or no area touched falls back to the full
- * suite. Output: {command, areas, reason}.
+ * changed file outside SUITE_NEUTRAL lies in one of them (or in a declared input of one), only the commands of the
+ * areas it concerns and that have no pass on their current inputs, each in a subshell and joined with && (one area
+ * keeps its command text, so its cached pass stays valid). Changed = the diff from the merge base with the base
+ * branch (commits and working tree; a rename counts as delete + add, so a moved file runs both areas) plus untracked
+ * files. A file outside every area, a failing git call, no area touched or every area needing a run falls back to the
+ * full suite.
+ * Output: {command, areas (in scope), cachedAreas (in scope, with a pass), allCached, record, reason}; `record` holds
+ * what to store when `command` passes (see recordAreaPasses).
  */
 function suiteCommand(stack) {
   const all = stack && !none(stack.testAll) ? stack.testAll : '';
   const areas = testAreas();
   if (!all || !areas.length) return { command: all, areas: [], reason: areas.length ? 'no test command (all)' : 'no test areas in stack.md' };
+  const full = (reason) => ({ command: all, areas: [], reason, record: fullSuiteRecord(areas) });
   const base = baseBranch();
-  const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
-  const mb = ref ? gitOut('merge-base', 'HEAD', ref) : '';
-  if (!mb) return { command: all, areas: [], reason: `no merge base with ${base}` };
+  const mb = branchMergeBase(base);
+  if (!mb) return full(`no merge base with ${base}`);
   const diff = git('diff', '--name-only', '--no-renames', '-z', mb);
   const untracked = git('ls-files', '--others', '--exclude-standard', '-z');
-  if (diff.code !== 0 || untracked.code !== 0) return { command: all, areas: [], reason: 'git diff failed' };
+  if (diff.code !== 0 || untracked.code !== 0) return full('git diff failed');
   const files = [...new Set([...diff.out.split('\0'), ...untracked.out.split('\0')].filter(Boolean))].filter((f) => !SUITE_NEUTRAL(f, areas));
-  const outside = files.find((f) => !areas.some((a) => f.startsWith(a.prefix)));
-  if (outside) return { command: all, areas: [], reason: `${outside} is outside every test area` };
-  const hit = areas.filter((a) => files.some((f) => f.startsWith(a.prefix)));
-  if (!hit.length) return { command: all, areas: [], reason: 'no test area changed' };
-  if (hit.length === areas.length) return { command: all, areas: hit.map((a) => a.prefix), reason: 'every test area changed' };
-  const command = hit.length === 1 ? hit[0].command : hit.map((a) => `(${a.command})`).join(' && ');
-  return { command, areas: hit.map((a) => a.prefix), reason: `changed: ${hit.map((a) => a.prefix).join(', ')}` };
+  const outside = files.find((f) => !areas.some((a) => inArea(a, f)));
+  if (outside) return full(`${outside} is outside every test area`);
+  const hit = areas.filter((a) => files.some((f) => inArea(a, f)));
+  if (!hit.length) return full('no test area changed');
+  const ap = areaPasses();
+  const keys = ap ? hit.map((a) => ap.keyOf(a)) : [];
+  const need = ap ? hit.filter((a, i) => !ap.keys.has(keys[i])) : hit;
+  if (need.length === areas.length) return full('every test area needs a run');
+  const cachedAreas = hit.filter((a) => !need.includes(a)).map((a) => a.prefix);
+  const scope = hit.map((a) => a.prefix);
+  const record = ap && need.length ? { ap, keys: need.map((a) => ap.keyOf(a)), areas: need } : null;
+  return { command: joinCommands(need.length ? need : hit), areas: scope, cachedAreas, allCached: !need.length, record, need,
+    reason: `changed: ${scope.join(', ')}` };
+}
+
+/** Stores the passes of the areas a scoped run covered, unless the run changed their inputs (lint --fix, snapshots). */
+function recordAreaPasses(scoped) {
+  const r = scoped.record;
+  if (!r) return;
+  const now = areaPasses();
+  if (now && r.areas.every((a, i) => now.keyOf(a) === r.keys[i])) saveAreaPasses(now, r.keys);
+}
+
+/** Runs the command of a suiteCommand result: nothing when every area in scope has a pass on the same inputs. */
+async function runScoped(scoped) {
+  if (scoped.allCached) return { command: scoped.command, pass: true, exitCode: 0, timedOut: false, cached: true, summary: `passed earlier on the same inputs: ${scoped.areas.join(', ')}` };
+  // One area after the other, each with its own repeat of a red run and its own pass: a failing area stops the chain
+  // and the next run starts at it.
+  const need = scoped.need || [];
+  if (need.length < 2) {
+    const t = await runTestsTwice(scoped.command);
+    if (!t.running && t.pass) recordAreaPasses(scoped);
+    return t;
+  }
+  // Areas passed in this chain whose pass cannot be recorded (cache off, an area rewrites a file) are kept in the git
+  // dir with the tree hash after the last one; a continuing call skips them while the tree is the same. It ends with the chain.
+  const top = gitOut('rev-parse', '--show-toplevel');
+  const chainFile = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-chain-passes'));
+  const saved = readJSON(chainFile) || {};
+  let passed = top && saved.tree && saved.tree === worktreeHash(top) ? saved.passed || [] : [];
+  let t;
+  for (const [i, a] of need.entries()) {
+    if (passed.includes(a.command)) continue;
+    t = await runTestsTwice(a.command);
+    if (t.running || !t.pass) break;
+    recordAreaPasses({ record: scoped.record && { ap: scoped.record.ap, keys: [scoped.record.keys[i]], areas: [a] } });
+    passed = [...passed, a.command];
+    if (top) { try { writeJSON(chainFile, { tree: worktreeHash(top), passed }); } catch { /* optional */ } }
+  }
+  if (!(t && t.running)) { try { fs.rmSync(chainFile, { force: true }); } catch { /* optional */ } }
+  if (!t) t = { command: scoped.command, pass: true, exitCode: 0, timedOut: false, summary: `passed earlier in this run: ${scoped.areas.join(', ')}` };
+  return { ...t, command: scoped.command };
+}
+
+/**
+ * The baseline of `plan`: `test command (all)` at the first one (a pass is marked in the git dir), afterwards only the
+ * test areas without a pass on their current inputs (none: no command starts).
+ */
+async function runBaseline(stack) {
+  const mark = path.resolve(gitOut('rev-parse', '--git-path', 'tdd-flow-baseline-pass'));
+  // The mark holds the merge base with the base branch and the command: a base merged into the branch or a changed
+  // `test command (all)` makes the next baseline a first one again.
+  const mergeBase = branchMergeBase(baseBranch());
+  const state = JSON.stringify({ mergeBase, all: crypto.createHash('sha256').update(String(stack.testAll)).digest('hex') });
+  let marked = false;
+  try { marked = fs.readFileSync(mark, 'utf8') === state; } catch { /* no mark */ }
+  if (marked) {
+    const scoped = suiteCommand(stack);
+    if (scoped.areas.length && areaPasses()) return runScoped(scoped);
+  }
+  const record = fullSuiteRecord(testAreas());
+  const t = await runTests(stack.testAll);
+  if (!t.running && t.pass) {
+    try { fs.writeFileSync(mark, state); } catch { /* optional */ }
+    recordAreaPasses({ record });
+  }
+  return t;
+}
+
+/** Merge base of HEAD with the base branch; origin's copy first, because the local one is often behind. '' = none. */
+function branchMergeBase(base) {
+  const ref = [`origin/${base}`, base].find((r) => git('rev-parse', '--verify', '--quiet', r).code === 0);
+  return ref ? gitOut('merge-base', 'HEAD', ref) : '';
 }
 
 function baseBranch() {
@@ -460,7 +595,13 @@ function worktreeHash(top) {
   const tmpIndex = path.join(tmpDir, 'index');
   try {
     const realIndex = path.resolve(gitOut('rev-parse', '--git-path', 'index'));
-    if (fs.existsSync(realIndex)) fs.copyFileSync(realIndex, tmpIndex); // keeps git's stat cache: only changed files are rehashed
+    if (fs.existsSync(realIndex)) {
+      fs.copyFileSync(realIndex, tmpIndex); // keeps git's stat cache: only changed files are rehashed
+      // The copy keeps the index's time (rounded down): with a newer one git takes a same-size edit made right after
+      // the last index write for unchanged, and the hash is the one of the old content.
+      const indexTimeS = Math.floor(fs.statSync(realIndex).mtimeMs / 1000);
+      fs.utimesSync(tmpIndex, indexTimeS, indexTimeS);
+    }
     const g = (...args) => spawnSync('git', args, { cwd: top, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: tmpIndex } });
     // No exclude pathspec for .tdd-flow/ in `add`: git refuses it ("paths are ignored") where .tdd-flow/ is gitignored.
     if (g('add', '-A', '--', ':/').status !== 0) return '';
@@ -545,6 +686,8 @@ function groupCpuS(pgid) {
   return Math.round(total * 100) / 100;
 }
 
+const AWAKE_GRACE_MS = 1500;
+
 /** `tdd-flow __watch <job file>`: runs the job's command, records its result, kills it when it hangs. */
 function runWatcher(file) {
   const job = readJSON(file);
@@ -563,6 +706,15 @@ function runWatcher(file) {
     const env = job.e2e ? { ...process.env, PLAYWRIGHT_HTML_OPEN: 'never' } : { ...process.env, CI: 'true' };
     const child = spawn('/bin/sh', ['-c', job.cmd], { cwd: job.cwd, env, detached: true, stdio: ['ignore', fd, fd] });
     fs.closeSync(fd);
+    // An e2e job keeps the display awake (macOS): caffeinate is bound to the job's shell with -w, and killed with the job
+    // in case it ignores that. Without caffeinate, or on another system, the job runs as it does anyway.
+    let awake = null, awakeAt = 0;
+    if (job.e2e && process.platform === 'darwin' && child.pid) {
+      awake = spawn('caffeinate', ['-d', '-u', '-w', String(child.pid)], { detached: true, stdio: 'ignore' });
+      awake.on('error', () => { awake = null; });
+      awake.unref();
+      awake.on('spawn', () => { awakeAt = Date.now(); if (!done) save({ awakePid: awake.pid }); });
+    }
     let done = false;
     let logBytes = 0, cpuS = null, outputAt = job.startedAt, cpuAt = job.startedAt, sampledAt = job.startedAt, pausedMs = 0;
     // Ends the job once; the group is killed in every case, so nothing the command left in the background survives.
@@ -571,8 +723,23 @@ function runWatcher(file) {
       done = true;
       clearInterval(timer);
       killGroup(child.pid);
-      save({ ...fields, endedAt: Date.now() });
-      resolve(0);
+      // A job that ends in milliseconds would take caffeinate down before it started: the result waits until it had its time.
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (awake && awake.pid) { try { process.kill(awake.pid); } catch { /* gone */ } }
+        save({ ...fields, endedAt: Date.now() });
+        resolve(0);
+      };
+      const wait = () => {
+        if (!awakeAt) return void awake.once('spawn', wait);
+        // The caffeinate binary is running as soon as it has started; anything else (a wrapper script) is given its time.
+        const ps = spawnSync('ps', ['-o', 'comm=', '-p', String(awake.pid)], { encoding: 'utf8' }).stdout.trim();
+        const running = !ps || path.basename(ps) === 'caffeinate';
+        if (running || Date.now() - awakeAt >= AWAKE_GRACE_MS) finish(); else setTimeout(wait, 10);
+      };
+      if (awake) { awake.once('error', finish); wait(); } else finish();
     };
     child.on('error', (e) => { fs.appendFileSync(log, `${e.message}\n`); end({ status: 'failed', code: 127 }); });
     child.on('exit', (code, signal) => {
@@ -655,13 +822,18 @@ function attachableJob(dir, cmd, cwd, tree) {
   return null;
 }
 
+/** Ends the keep-awake process of a job that is stopped from outside (it may ignore -w). */
+function killAwake(job) {
+  if (job.awakePid) { try { process.kill(job.awakePid); } catch { /* gone */ } }
+}
+
 /** Removes old finished job files, and stops the running jobs of this command and directory (they test an old tree). */
 function tidyJobs(dir, cmd, cwd) {
   for (const f of jobFiles(dir)) {
     const job = readJSON(f);
     if (!job) continue;
     if (job.cmd === cmd && job.cwd === cwd && job.status === 'running') {
-      if (!isInterrupted(job)) { try { process.kill(job.watcher, 'SIGKILL'); } catch { /* gone */ } killGroup(job.pid); }
+      if (!isInterrupted(job)) { try { process.kill(job.watcher, 'SIGKILL'); } catch { /* gone */ } killGroup(job.pid); killAwake(job); }
       removeJob(f);
     } else if (job.status !== 'running' || isInterrupted(job)) {
       if (Date.now() - (job.at || job.startedAt) > JOB_FILES_KEEP_MS) removeJob(f);
@@ -700,12 +872,13 @@ async function watchJob(cmd, tree, treeNow) {
     if (job && isInterrupted(job)) {
       // The group is ours while it has members (a pgid is not reused before that), so the kill hits only leftovers.
       killGroup(job.pid);
+      killAwake(job);
       const r = { code: null, out: out(), timedOut: false, interrupted: true, tree: job.tree };
       removeJob(file);
       return r;
     }
-    if (Date.now() + wait > deadline) break;
-    await sleep(wait);
+    if (Date.now() >= deadline) break;
+    await sleep(Math.min(wait, deadline - Date.now()));
   }
   if (treeNow) { try { fs.writeFileSync(jobPaths(file).seen, treeNow()); } catch { /* attaching then needs the same tree */ } }
   const now = Date.now();
@@ -891,6 +1064,9 @@ function setDepends(inp) {
 // `ui` must lead the marker or the Kind cell: "tdd (no ui)" and "build" are not ui tasks.
 const kindOf = (s) => (/refactor/i.test(s) ? 'refactor' : /setup/i.test(s) ? 'setup' : /^\W*ui\b/i.test(s) ? 'ui' : 'tdd');
 
+const TASK_ID_CELL = /^T-\d+[a-z]?$/;
+const TASK_ID_FORM = 'T-<number> or T-<number><lower-case letter>, e.g. T-4 or T-4b';
+
 /** "| T-1 | title | tdd | AC-1, AC-2 | notes |" rows of the spec's task table: {id: {kind, refs}}. */
 function parseTaskTable(spec) {
   const rows = {};
@@ -899,7 +1075,7 @@ function parseTaskTable(spec) {
     if (!/^\s*\|/.test(line)) { cols = null; continue; }
     const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
     if (!cols && cells.some((c) => /^id$/i.test(c))) { cols = cells.map((c) => c.toLowerCase()); continue; }
-    const id = (cells[0] || '').match(/^T-\d+$/);
+    const id = (cells[0] || '').match(TASK_ID_CELL);
     if (!cols || !id) continue;
     const at = (name) => cells[cols.findIndex((c) => c.startsWith(name))] || '';
     rows[id[0]] = { kind: kindOf(at('kind')), refs: at('ac').match(CRIT_IDS) || [] };
@@ -910,7 +1086,7 @@ function parseTaskTable(spec) {
 function parseTasks(md) {
   const out = [];
   for (const line of md.split(/\r?\n/)) {
-    const m = line.match(/^\s*[-*]\s*\[([ xX])\]\s*\**(T-\d+)\**(?![0-9])[\s:.\-–—]*(.*)$/);
+    const m = line.match(/^\s*[-*]\s*\[([ xX])\]\s*\**(T-\d+[a-z]?)\**(?![0-9A-Za-z]|\.\d)[\s:.\-–—]*(.*)$/);
     if (!m) continue;
     let rest = m[3].trim();
     // [ui] counts only at the end of the line: a title may mention it ("Fix the [ui] flag parser").
@@ -923,6 +1099,26 @@ function parseTasks(md) {
   return out;
 }
 
+/** Unreadable ids (T-4B, T-4.1) and repeated ids in tasks.md and in the spec's task table, as messages naming file and line. */
+function taskIdErrors(dir, tasksMd, spec) {
+  const errs = [];
+  const seen = new Set();
+  tasksMd.split(/\r?\n/).forEach((line, i) => {
+    const m = line.match(/^\s*[-*]\s*\[[ xX]\]\s*\**(T-\d+[A-Za-z0-9]*(?:\.\d+)*)/);
+    if (!m) return;
+    const at = `${dir}/tasks.md line ${i + 1}`;
+    if (!TASK_ID_CELL.test(m[1])) errs.push(`${at}: task id ${m[1]} cannot be read; valid form: ${TASK_ID_FORM}`);
+    else if (seen.has(m[1])) errs.push(`${at}: task id ${m[1]} is used twice; valid form: ${TASK_ID_FORM}, each once`);
+    else seen.add(m[1]);
+  });
+  spec.split(/\r?\n/).forEach((line, i) => {
+    if (!/^\s*\|/.test(line)) return;
+    const cell = line.trim().replace(/^\|/, '').split('|')[0].trim();
+    if (/^T-\d/.test(cell) && !TASK_ID_CELL.test(cell)) errs.push(`${dir}/spec.md line ${i + 1}: task id ${cell} cannot be read; valid form: ${TASK_ID_FORM}`);
+  });
+  return errs;
+}
+
 /** Ids of the unticked tasks in the tasks.md next to a spec file; a missing tasks.md counts as one open entry. */
 function openTasksNextTo(specFile) {
   const md = read(path.join(path.dirname(specFile), 'tasks.md'));
@@ -930,7 +1126,7 @@ function openTasksNextTo(specFile) {
   return parseTasks(md).filter((t) => !t.done).map((t) => t.id);
 }
 
-const taskLine = (id) => new RegExp(`^([ \\t]*[-*][ \\t]*\\[)([ xX])(\\][ \\t]*\\**${esc(id)}(?![0-9]))`, 'm');
+const taskLine = (id) => new RegExp(`^([ \\t]*[-*][ \\t]*\\[)([ xX])(\\][ \\t]*\\**${esc(id)}(?![0-9A-Za-z]))`, 'm');
 
 // ---------- commands ----------
 async function plan(inp) {
@@ -941,6 +1137,8 @@ async function plan(inp) {
   const stack = readStack();
   if (spec == null || tasksMd == null) throw new Error(`${dir}/spec.md or tasks.md is missing - run /tdd-flow:analyze-requirements first`);
   if (!stack) throw new Fallback('.tdd-flow/stack.md is missing');
+  const idErrors = taskIdErrors(dir, tasksMd, spec);
+  if (idErrors.length) throw new Error(idErrors.join('; '));
   const s = parseSpec(spec);
   const table = parseTaskTable(spec);
   const problems = [];
@@ -993,9 +1191,13 @@ async function plan(inp) {
   if (!none(stack.devUrl)) res.devUrl = stack.devUrl;
   // A run with only synthetic refactor tasks ({refactors}) on a finished spec needs the baseline too.
   if (!noTestSuite && inp.baseline !== false && res.approved && (tasks.some((t) => !t.done) || inp.refactors)) {
-    const t = await runTests(stack.testAll);
+    if (DOCKER_RE.test(stack.testsNeed) && !jobRunning(stack.testAll)) {
+      const d = dockerCheck();
+      if (d.status !== 'ok') throw new Error(d.details);
+    }
+    const t = await runBaseline(stack);
     res.baselinePass = t.pass;
-    res.baselineSummary = t.summary;
+    res.baselineSummary = t.cached ? `no test command started: the result comes from earlier passes (${t.summary})` : t.summary;
     // Still running after one call: the identical call continues the same baseline run.
     if (t.running) Object.assign(res, { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS });
   }
@@ -1109,7 +1311,7 @@ async function commit(inp) {
     const stack = readStack();
     const scoped = suiteCommand(stack);
     if (scoped.command) {
-      const t = await runTestsTwice(scoped.command);
+      const t = await runScoped(scoped);
       const which = scoped.command === stack.testAll ? 'the full test suite' : `the test suite of ${scoped.areas.join(', ')}`;
       // The steps above are idempotent, so the identical call that continues the run repeats them harmlessly.
       if (t.running) return { committed: false, ticked, again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS, reason: `${which} (\`${t.command}\`) is still running` };
@@ -2447,6 +2649,32 @@ function sharedPathsCheck(root, shared, errors) {
   return { name: 'shared paths', status: 'ok', details: shared.length ? `worktrees share ${shared.join(', ')}` : 'no pinned compose file mounts a repo path' };
 }
 
+/** The `docker` check of `autopilot-check` and `plan`: the engine answers `docker info`, or the tests cannot run. */
+function dockerCheck() {
+  const d = spawnSync(process.env.TDD_FLOW_DOCKER_BIN || 'docker', ['info'], { encoding: 'utf8', stdio: 'ignore', timeout: DOCKER_TIMEOUT_MS });
+  if (d.status === 0) return { name: 'docker', status: 'ok', details: 'running' };
+  if (d.error && d.error.code === 'ENOENT') return { name: 'docker', status: 'fail', details: 'the tests need Docker, and `docker` is not installed', fix: 'install Docker Desktop (or another Docker engine)' };
+  return { name: 'docker', status: 'fail', details: `the tests need Docker, and \`docker info\` ${d.error ? 'timed out' : 'failed'}: the engine is not running`, fix: 'start Docker Desktop, then run the autopilot again' };
+}
+
+/** The `low power mode` check of `autopilot-check`: a warning on macOS while `pmset -g` reports `lowpowermode 1`, else none. */
+function lowPowerCheck() {
+  if ((process.env.TDD_FLOW_PLATFORM || process.platform) !== 'darwin') return null;
+  const r = spawnSync(process.env.TDD_FLOW_PMSET_BIN || 'pmset', ['-g'], { encoding: 'utf8', timeout: 10000 });
+  if (r.status !== 0 || !/^\s*lowpowermode\s+1\s*$/m.test(r.stdout || '')) return null;
+  return {
+    name: 'low power mode', status: 'warn',
+    details: 'macOS Low Power Mode is on, so test suites may take longer (measured on one machine: 345 s on mains, 580 s on battery; cause not proven)',
+    fix: 'turn it off: System Settings > Battery > Low Power Mode > Never (or `sudo pmset -a lowpowermode 0`)',
+  };
+}
+
+/** True while a watched run of this command already runs in this directory (a `plan` call that continues it). */
+function jobRunning(cmd) {
+  const cwd = process.cwd();
+  return jobFiles(jobsDir()).some((f) => { const j = readJSON(f); return j && j.cmd === cmd && j.cwd === cwd && j.status === 'running' && !isInterrupted(j); });
+}
+
 async function autopilotCheck(inp) {
   const root = mainRoot();
   const base = baseBranch();
@@ -2470,10 +2698,7 @@ async function autopilotCheck(inp) {
     });
   }
   if (DOCKER_RE.test(need)) {
-    const d = spawnSync(process.env.TDD_FLOW_DOCKER_BIN || 'docker', ['info'], { encoding: 'utf8', stdio: 'ignore', timeout: DOCKER_TIMEOUT_MS });
-    if (d.status === 0) checks.push({ name: 'docker', status: 'ok', details: 'running' });
-    else if (d.error && d.error.code === 'ENOENT') checks.push({ name: 'docker', status: 'fail', details: 'the tests need Docker, and `docker` is not installed', fix: 'install Docker Desktop (or another Docker engine)' });
-    else checks.push({ name: 'docker', status: 'fail', details: `the tests need Docker, and \`docker info\` ${d.error ? 'timed out' : 'failed'}: the engine is not running`, fix: 'start Docker Desktop, then run the autopilot again' });
+    checks.push(dockerCheck());
   }
 
   checks.push(permissionsCheck(root, base));
@@ -2485,6 +2710,9 @@ async function autopilotCheck(inp) {
   const shared = stack ? stack.sharedPaths : [];
   const sharedCheck = sharedPathsCheck(root, shared, stack ? [...stack.sharedPathErrors, ...trackedSharedPaths(shared)] : []);
   if (sharedCheck) checks.push(sharedCheck);
+
+  const lowPower = lowPowerCheck();
+  if (lowPower) checks.push(lowPower);
 
   // Outside state the sessions share: what the tests need, and the shared paths' data.
   const why = [outside && `the tests need ${need}`, shared.length && `worktrees share ${shared.join(', ')}`].filter(Boolean).join(' and ');
@@ -4106,13 +4334,14 @@ async function suite(inp) {
   }
   const newFiles = () => (me ? exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], undefined, true).out.split('\0').filter(Boolean) : []);
   const before = newFiles();
-  const t = await runTestsTwice(cmd);
+  const t = scoped && !inp.e2e ? await runScoped(scoped) : await runTestsTwice(cmd);
   if (turn && !t.running) releaseE2eTurn(me);
   const running = t.running ? { again: true, running: true, elapsedS: t.elapsedS, idleS: t.idleS } : {};
   // New files an e2e run leaves behind (a report, traces) that git does not ignore: they change the tree, so its pass is never cached.
   const wrote = t.running ? [] : newFiles().filter((p) => !before.includes(p) && !p.startsWith('.tdd-flow/'));
   return { ran: true, pass: t.pass, command: t.command, cached: t.cached, summary: t.summary, ...(t.flaky ? { flaky: t.flaky } : {}),
     ...(scoped && scoped.areas.length && scoped.command !== stack.testAll ? { areas: scoped.areas } : {}),
+    ...(scoped && !inp.e2e && scoped.cachedAreas && scoped.cachedAreas.length ? { cachedAreas: scoped.cachedAreas } : {}),
     ...(wrote.length ? { wrote: wrote.slice(0, 10), wroteCount: wrote.length } : {}), ...running };
 }
 
@@ -4838,6 +5067,7 @@ function afterMerge(slug, pr, waitingOnThis, root) {
 // fingerprint is the same: the run would fail the same way (session 7fc62725 ran a failed recheck again unchanged).
 // A change to the tree or the plugin lets it start; {retryReason: "<the cause found>"} in the args lets it start once
 // for a one-off cause (network, rate limit). Records live in <git common dir>/tdd-flow/failures/.
+const DOCKER_STOP = /^the tests need Docker, and `docker/;
 const RUN_ARGS_IGNORED = ['retryReason'];
 function runKey(workflow, args) {
   let a = args;
@@ -4861,6 +5091,8 @@ function repeatCheck(run) {
   const f = failureFile(runKey(run.workflow, run.args));
   const rec = readJSON(f);
   if (!rec || rec.fingerprint !== runFingerprint()) return null;
+  // A stopped Docker engine is the user's to start; the files stay the same, so the rerun is not the same failure.
+  if (DOCKER_STOP.test(rec.error)) return null;
   const a = run.args && typeof run.args === 'object' ? run.args : null;
   if (a && typeof a.retryReason === 'string' && a.retryReason.trim()) { fs.rmSync(f, { force: true }); return null; }
   return `tdd-flow: ${run.workflow} failed with these args on ${rec.at}, and nothing has changed since (same plugin ${rec.version || 'version'}, same HEAD, same uncommitted changes). ` +
@@ -5171,15 +5403,18 @@ async function main(argv) {
     const dash = rest.indexOf('--');
     const stack = readStack();
     const given = dash >= 0 ? rest.slice(dash + 1) : [];
+    let scoped = null;
     const shq = (a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
-    const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : suiteCommand(stack).command;
+    const command = given.length === 1 ? given[0] : given.length ? given.map(shq).join(' ') : (scoped = suiteCommand(stack)).command;
+    if (!scoped && stack && !none(stack.testAll) && command === stack.testAll) scoped = { record: fullSuiteRecord(testAreas()) };
     if (!command) { process.stdout.write('tdd-flow test: no test command (pass one after --, or set "test command (all)" in .tdd-flow/stack.md)\n'); return 2; }
     // A command the agent gives runs where the agent is; the stack.md command runs at the root.
     if (given.length) process.chdir(callerDir);
     // The e2e command, also with a spec file added inside its closing parenthesis, runs as `suite {e2e}` runs it.
     const e2eCmd = stack && !none(stack.testE2e) ? stack.testE2e.replace(/\)\s*$/, '') : '';
     e2eJob = Boolean(e2eCmd) && command.startsWith(e2eCmd);
-    const t = await runTests(command);
+    const t = scoped && scoped.allCached ? { pass: true, cached: true, summary: `passed earlier on the same inputs: ${scoped.areas.join(', ')}` } : await runTests(command);
+    if (scoped && t.pass && !t.running) recordAreaPasses(scoped);
     if (t.running) {
       process.stdout.write(`RUNNING (${t.elapsedS} s, no output for ${t.idleS} s) \`${command}\`\nThe tests still run in the background. Run the identical command again to keep waiting for this run; it does not start a second one.\n`);
       return 3;

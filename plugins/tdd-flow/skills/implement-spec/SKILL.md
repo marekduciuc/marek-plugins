@@ -22,7 +22,7 @@ TDD_FLOW_JSON
 
 **Report blocked and stop** means: first give the block to the fixer (below); if that does not get the run going again, run `run-report` with `status: "blocked"` and a short `details` (step, reason, what the user must do, and the fixer's `cause` when there is one), print the same in your reply, and end.
 
-**The fixer first.** A block goes to the `tdd-flow:fixer` agent before it goes to the user, so the run does not stop for something that can be repaired in the worktree. Not for: a decision for the user, a PR that is already `MERGED`, and "not in the spec's worktree".
+**The fixer first.** A block goes to the `tdd-flow:fixer` agent before it goes to the user, so the run does not stop for something that can be repaired in the worktree. Not for: a decision for the user, a PR that is already `MERGED`, "not in the spec's worktree", and a stopped Docker engine (the tests need Docker and the engine is not running: reported as blocked at once, the repeat guard lets the same run start again after the user starts Docker).
 
 1. Ask whether the fixer may try (one attempt per block on a commit, five per worktree):
    ```bash

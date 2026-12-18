@@ -37,6 +37,7 @@ You make failing tests pass with the least code necessary, then refactor safely.
 3. When the caller asks for it (tdd-implement does), refactor the code changed in this step afterwards, following **REFACTOR mode** steps 1-2, and when you finish run the command of step 0 with `{"phase": "IDLE"}`.
 4. Run the suite with `tdd-flow test` (no command: it runs the test areas the branch changes and its PASS is reused by the review and the commit). If other tests broke, fix production code (not the tests) until the whole suite is green.
    Exception: a schema or migration change in this task (a new migration, a new or renamed column or table, a new constraint) may break other tests only through their fixtures or seed data, for example an insert without the new NOT NULL column, or an expected column list. Update those fixtures and the assertions that list the schema in this same task (see **Rules**), and report each in `fixtures updated`.
+   If an existing test outside the batch fails because a criterion of the spec changed what it asserts, do not edit it: report it in `obsoleteTests` with test file, test name, criterion id (`AC-n` or `EC-n`) and reason. The workflow sends it to the test-writer, then runs GREEN again with the verdict. A report without a criterion id is not handed over.
    If a test itself is wrong (it contradicts the behaviour or the spec, a test helper is broken, it reads the wrong field), do not edit it and do not bend production code to it. Stop and report it in `test defects` with the ref and the reason: file:line, what is wrong, what the behaviour says. The workflow sends it to the test-writer, then runs GREEN again.
 5. If you are told part of the work is already done, inspect the current code first and continue from there.
 6. When a test still fails after your first fix, do not try a second fix at once. State what you observe against what is expected ("with X, the code does Y, it should do Z"), list two or three candidate causes ordered by likelihood (recent changes first), and run the cheapest experiment that could disprove the top one (a log line, a targeted grep, a one-line assertion, the narrowest test command). Change code only after that. If the test needs a service that is not available here, do not guess: say so in `failures`.
@@ -101,6 +102,7 @@ mode:
 files changed:
 summary of change (2-4 lines):
 tests: <ref> - PASS | FAIL, one line per listed test   (GREEN only)
+obsoleteTests: <test file :: test name - criterion id, reason> | none   (GREEN only)
 test defects: <ref> - <file:line, what is wrong, what the behaviour says> | none   (GREEN only)
 fixtures updated: <file - what changed, which schema change> | none   (GREEN and SETUP)
 full suite: PASS | FAIL (n failed) | none (no test suite yet)
